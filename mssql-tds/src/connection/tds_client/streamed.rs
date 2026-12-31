@@ -915,17 +915,20 @@ impl TdsClient {
 
         // The withdrawal reply `[INFO*] DONE(DONE_ERROR)` has been validated
         // through EOM; clear inbound history recorded from reading that reply
-        // before `is_clean_peer_fin_without_payload` evaluates any trailing
-        // zero-length `DATA` + `FIN` (`MC-SMP 2.2.5`). Any subsequent failure
-        // still retires `mars` unconditionally via `MarsWithdrawalGuard::drop`.
+        // and detach `carrier_disposition` (matching `on_reset_connection_ack`)
+        // so neither trailing zero-length `DATA + FIN` nor a later clean
+        // request followed by a clean peer-`FIN` start refusal on this checkout
+        // is poisoned by obsolete carrier history. Any subsequent failure still
+        // retires `mars` unconditionally via `MarsWithdrawalGuard::drop`.
         if let Some(disp) = guard.client.mars_disposition() {
             disp.clear_inbound_for_clean_withdrawal();
         }
-        let Some(net) = guard.client.transport.as_network() else {
+        let Some(net) = guard.client.transport.as_network_mut() else {
             return Withdrawal::Failed(crate::error::Error::ProtocolError(
                 "MARS withdrawal requires an SMP network transport".to_string(),
             ));
         };
+        net.set_carrier_disposition(None);
         let settlement = net.smp_settlement();
         let clean_post_withdrawal =
             matches!(settlement, SmpSettlement::Clean | SmpSettlement::Ended)

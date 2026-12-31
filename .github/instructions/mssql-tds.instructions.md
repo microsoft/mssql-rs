@@ -394,45 +394,65 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   guard-first, including late disposal claims while blocked on `lifecycle` and between the `phase`
   check and `Armed` write) with unwind-safe RAII fail-closed guards; classify each disposed client
   strictly once (never re-classifying across transient I/O-cell contention and stranding
-  `InFlight`); probe `io.rx` strictly once per disposal/check-in (retiring immediately on
+  `InFlight`); never forget a positive `Some(true)` `io.rx` probe across disposal/check-in
+  boundaries (revalidating under a later lock such as `lifecycle` or `session_cache` is valid only
+  if inner push returns a typed outcome carrying any positive `Some(true)` probe or transport
+  fatal-scanner history straight to retirement without re-probing, retiring immediately on
   confirmed same-SID `Some(true)` prefixes across clean/no-send/cache-eviction and late
-  under-`lifecycle` cache-push paths without over-retiring clean sessions on contended `None`,
-  applying open-SID contended-`None` fail-closed uniformly across reverse drop, explicit
+  under-`lifecycle`/`session_cache` push paths without over-retiring clean sessions on contended
+  `None`, applying open-SID contended-`None` fail-closed uniformly across reverse drop, explicit
   settlement, child disposal, and rejected-cache disposal while never over-retiring contended
-  `FinReceived` sessions, and disqualifying `BrokenIdle` whenever `io.rx` held truncated bytes at
-  physical EOF); maintain one continuous byte-0-aligned incremental fatal scanner on the SMP
-  transport (recognizing both EOM `DONE_SRVERROR` and structurally valid message-prefix class-20+
-  `ERROR` per `MS-TDS 2.2.7.10` across chunk splits, buffer compactions, `ENVCHANGE 18`
-  acknowledgements, and `ATTENTION` sends while stopping at `COLMETADATA`/`ROW` and gating
-  `carrier_disposition` scanning strictly on attached reset carriers so ordinary children never
-  misframe split binary continuations); scope stale-dirty refusal tracking per request start
-  (`start_epoch` snapshotted before credit wait and `tracked_send_start_epoch` at enqueue,
-  consulting the tracked handle's dirty bit on awaited `ConnectionClosed` refusals before clearing
-  rollback state, and clearing stale-dirty history once a prior request verifies cleanly); and
-  treat zero-length `DATA` (`MC-SMP 2.2.5`) + `FIN` as zero skipped bytes consistently across
-  refusal, cached disposal, `settle_smp_session` no-skip provenance, withdrawal, and idle EOF.
+  `FinReceived` sessions, and tracking `io.rx` non-empty evidence across every terminal failure
+  publication path — polled EOF, inline read EOF, driver shutdown `Drop`, and direct `abort` — so
+  truncated bytes always disqualify `BrokenIdle` without misclassifying contended-lock empty
+  `io.rx` as truncated); maintain one continuous byte-0-aligned incremental fatal scanner on the
+  SMP transport (recognizing EOM `DONE_SRVERROR`, non-terminal `DONE_SRVERROR`, and structurally
+  valid message-prefix class-20+ `ERROR` per `MS-TDS 2.2.7.10` across chunk splits, multi-RPC
+  prefixes such as `RETURNSTATUS` `0x79`, `ENVCHANGE 0x0F` `PromoteTransaction` external
+  `L_VARBYTE` framing per `MS-TDS 2.2.7.9`, buffer compactions, `ENVCHANGE 18` acknowledgements,
+  and `ATTENTION` sends while stopping at `COLMETADATA`/`ROW`, supplementing it with verified
+  post-`COLMETADATA` token-boundary scanning that stops on `ROW`/`NBCROW`, enforcing it across
+  unparsed `ATTENTION` drains — on entry, partial-packet stalls, and complete packets without
+  read-ahead tail reseeding — low-level `checkin_session`, and post-`ENVCHANGE 18` carrier
+  settlement before waking waiting siblings, and gating `carrier_disposition` scanning strictly on
+  attached reset carriers so ordinary children never misframe split binary continuations and
+  validated withdrawals detach `carrier_disposition` in parity with `ENVCHANGE 18` ACK); scope
+  stale-dirty refusal tracking per request start (`start_epoch` snapshotted before credit wait and
+  `tracked_send_start_epoch` at enqueue, consulting the tracked handle's dirty bit on awaited
+  `ConnectionClosed` refusals before clearing rollback state, and clearing stale-dirty history once
+  a prior request verifies cleanly); treat zero-length `DATA` (`MC-SMP 2.2.5`) + `FIN` as zero
+  skipped bytes consistently across refusal, cached disposal, `settle_smp_session` no-skip
+  provenance, withdrawal, and idle EOF; and pause Tokio time (asserting positive window growth) in
+  window-growth cache-eviction tests.
   *Audit question:* can a guard release a reset barrier while disposal/invalidation is `InProgress`
   (including during `checkin_client` classification, while waiting on `lifecycle`, or between the
-  `phase` check and `Armed` write), can double classification or double `io.rx` probing downgrade
-  `Retire` or strand `InFlight`, can an unwinding disposal guard re-arm a deferred carrier, can a
-  no-send child, evicted cached entry, late cache push, or truncated-`io.rx` idle EOF skip a
-  same-SID prefix, can a non-reset start whose stale `DATA` was drained before `FIN` (or during
-  credit wait) freeze as clean, can an unfed carrier scanner misframe a split binary continuation,
-  can `ENVCHANGE 18` or `ATTENTION` drop a split `DONE_SRVERROR` or class-20+ `ERROR`, or can
-  `settle_smp_session` drop no-skip provenance on zero-length `DATA` + `FIN`? *Required test
-  shape:* deterministic hook-synchronized disposal-first, guard-first, blocked-on-`lifecycle`
-  late-claim, `phase`-held-across-`Armed`, `checkin_client`-classification-pause,
-  double-classification, double-probe (`Some(true) -> None`), late-cache-push, and `catch_unwind`
-  disposal-panic tests; non-reset consumed-before-`FIN` and credit-wait pre-enqueue rollback vs
-  0-byte controls; no-send and grown-session cache-eviction same-SID vs sibling `io.rx`-prefix
-  tests; all-four-order open-SID `io.rx`-prefix tests without an active transaction (with bounded
-  timeouts); split binary continuation vs real split `DONE_SRVERROR`, `ENVCHANGE 18` + split
-  `DONE_SRVERROR`, `ATTENTION` + compacted split `DONE_SRVERROR`, and class-20+ `ERROR` (queued,
-  consumed, `ENVCHANGE`-prefixed, vs class-16 and `COLMETADATA`-embedded controls); truncated
-  nonempty `DATA` + idle EOF vs 0-byte/clean EOF; queued multi-request clean-first-reply tests;
-  contended `FinReceived` probe tests; and empty-`DATA` + `FIN` vs `Attention`/1-byte controls
-  across cached `Client`/`Transport`, `settle_smp_session` -> `checkin_session`, withdrawal, and
-  idle EOF, falsifying each guard independently.
+  `phase` check and `Armed` write), can double classification or forgetting a positive inner
+  `io.rx` probe downgrade `Retire` or strand `InFlight`, can an unwinding disposal guard re-arm a
+  deferred carrier, can a no-send child, evicted cached entry, late cache push, or truncated-`io.rx`
+  EOF/shutdown/abort skip a same-SID prefix, can a non-reset start whose stale `DATA` was drained
+  before `FIN` (or during credit wait) freeze as clean, can an unfed or undetached carrier scanner
+  misframe a split binary continuation or poison a post-withdrawal clean-`FIN` refusal, can
+  `ENVCHANGE 18`, `ENVCHANGE 0x0F`, `RETURNSTATUS`, parsed `COLMETADATA`, or `ATTENTION`
+  (including stalled suffixes or read-ahead splits) drop or false-fire `DONE_SRVERROR` or class-20+
+  `ERROR` or wake siblings ahead of retirement, or can `settle_smp_session` drop no-skip provenance
+  on zero-length `DATA` + `FIN`? *Required test shape:* deterministic hook-synchronized
+  disposal-first, guard-first, blocked-on-`lifecycle` late-claim, `phase`-held-across-`Armed`,
+  `checkin_client`-classification-pause, double-classification, double-probe (`Some(true) -> None`),
+  late-cache-push with post-push I/O contention, and `catch_unwind` disposal-panic tests; non-reset
+  consumed-before-`FIN` and credit-wait pre-enqueue rollback (including isolated pre-`FIN` drain and
+  zero outgoing request bytes) vs 0-byte controls; no-send and paused-time grown-session
+  cache-eviction (asserting `granted_growth() > 0`) same-SID vs sibling `io.rx`-prefix tests;
+  all-four-order open-SID `io.rx`-prefix tests without an active transaction (with bounded
+  timeouts); real `COLMETADATA` + binary `ROW` split continuation vs real split `DONE_SRVERROR`,
+  `ENVCHANGE 18` + buffered fatal sibling-wake test before check-in, `ATTENTION` + read-ahead split
+  inside packet 2 payload + class-20 `ERROR` before `DONE_ATTN` and on stalled suffix, `checkin_session`
+  consumed class-20 `ERROR`, `ENVCHANGE 0x0F` embedded `ERROR(20)` vs trailing `DONE_SRVERROR`,
+  `RETURNSTATUS` + `DONEPROC` + `ERROR(20)` / non-terminal `DONE_SRVERROR`, post-`COLMETADATA`
+  `ERROR(20)` vs real binary `ROW`, withdrawal → clean request → clean `FIN` preserving active txn,
+  truncated nonempty `DATA` across EOF, driver shutdown, and direct abort vs empty-`io.rx` controls;
+  queued multi-request clean-first-reply tests; contended `FinReceived` probe tests; and empty-`DATA`
+  + `FIN` vs `Attention`/1-byte controls across cached `Client`/`Transport`, `settle_smp_session` ->
+  `checkin_session`, withdrawal, and idle EOF, falsifying each guard independently.
 
 ## Testing & Validation
 

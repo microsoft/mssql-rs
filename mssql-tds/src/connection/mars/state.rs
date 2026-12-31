@@ -959,7 +959,20 @@ pub(super) fn settle_carrier_guard(client: &mut TdsClient, guard: &mut Option<Re
             guard.release_withdrawn();
         }
     } else if client.mars_reset_was_acknowledged() {
-        if let Some(guard) = guard.as_mut() {
+        if client.has_unread_fatal_error() {
+            if let Some(mut guard) = guard.take() {
+                // Already-buffered/queued fatal `DONE_SRVERROR` or class-20+
+                // `ERROR` on the carrier session: retire before releasing
+                // `ResetPhase::InFlight` so no waiting sibling can be admitted
+                // between settlement and check-in.
+                client.disarm_mars_drop();
+                guard.mars.dispose_classified_client(
+                    client,
+                    Some(crate::connection::tds_client::MarsClientCheckin::Retire),
+                );
+                guard.disarm();
+            }
+        } else if let Some(guard) = guard.as_mut() {
             guard.mark_acknowledged();
         }
     } else if guard
@@ -1688,6 +1701,25 @@ pub(super) struct MarsSessionCache {
     capacity: usize,
 }
 
+/// Typed outcome of attempting to admit a session into [`MarsSessionCache`],
+/// carrying any confirmed `io.rx` prefix or known-fatal rejection straight to
+/// unlocked retirement so callers never re-probe across transient contention.
+pub(super) enum CachePushOutcome {
+    /// Entry was cached cleanly with no eviction.
+    Admitted,
+    /// Incoming entry was rejected or an older entry was evicted; dispose
+    /// unlocked using optional `rx_probe` (reused for incoming rejections to
+    /// avoid double-probing).
+    Dispose {
+        entry: CachedMarsSession,
+        rx_probe: Option<Option<Option<bool>>>,
+    },
+    /// Entry held a confirmed same-SID `io.rx` `DATA` prefix (`Some(true)`) or
+    /// known-fatal unread/scanned error; caller MUST retire immediately without
+    /// re-probing `io.rx`.
+    Retire(CachedMarsSession),
+}
+
 impl MarsSessionCache {
     pub(super) fn new(capacity: usize) -> Self {
         Self {
@@ -1762,35 +1794,104 @@ impl MarsSessionCache {
 
     /// Caches a clean transport, or hands back a dirty or unkept one, or the
     /// session it replaces, for the caller to drop once the lock is released.
-    pub(super) fn push(&mut self, mut transport: NetworkTransport) -> Option<CachedMarsSession> {
-        if !transport.is_smp_clean() || transport.probe_smp_rx_payload() == Some(Some(true)) {
-            return Some(CachedMarsSession::Transport(transport));
+    #[cfg(test)]
+    pub(super) fn push(&mut self, transport: NetworkTransport) -> Option<CachedMarsSession> {
+        match self.push_with_outcome(transport) {
+            CachePushOutcome::Admitted => None,
+            CachePushOutcome::Dispose { entry, .. } | CachePushOutcome::Retire(entry) => {
+                Some(entry)
+            }
+        }
+    }
+
+    /// As [`Self::push`], returning a typed [`CachePushOutcome`] so a confirmed
+    /// same-SID `io.rx` prefix or known-fatal session retires immediately
+    /// unlocked without re-probing.
+    pub(super) fn push_with_outcome(
+        &mut self,
+        mut transport: NetworkTransport,
+    ) -> CachePushOutcome {
+        let rx_probe = transport.probe_smp_rx_payload();
+        if transport.unread_has_fatal_error() || rx_probe == Some(Some(true)) {
+            return CachePushOutcome::Retire(CachedMarsSession::Transport(transport));
+        }
+        if !transport.is_smp_clean() {
+            return CachePushOutcome::Dispose {
+                entry: CachedMarsSession::Transport(transport),
+                rx_probe: Some(rx_probe),
+            };
         }
         let admission = self.admission(transport.smp_granted_growth());
-        if !matches!(admission, Admission::Reject) {
-            prepare_for_session_cache(&mut transport);
+        if matches!(admission, Admission::Reject) {
+            return CachePushOutcome::Dispose {
+                entry: CachedMarsSession::Transport(transport),
+                rx_probe: Some(rx_probe),
+            };
         }
-        self.admit(CachedMarsSession::Transport(transport), admission)
+        prepare_for_session_cache(&mut transport);
+        match self.admit(CachedMarsSession::Transport(transport), admission) {
+            None => CachePushOutcome::Admitted,
+            Some(evicted) => CachePushOutcome::Dispose {
+                entry: evicted,
+                rx_probe: None,
+            },
+        }
     }
 
     /// Caches a clean, already-reset child [`TdsClient`] whose settlement was
     /// already verified `Clean`, or hands back an unclean or unkept one, or the
     /// session it replaces, for the caller to drop once the lock is released.
+    #[cfg(test)]
     pub(super) fn push_clean_client(
         &mut self,
-        mut client: Box<TdsClient>,
+        client: Box<TdsClient>,
     ) -> Option<CachedMarsSession> {
+        match self.push_clean_client_with_outcome(client) {
+            CachePushOutcome::Admitted => None,
+            CachePushOutcome::Dispose { entry, .. } | CachePushOutcome::Retire(entry) => {
+                Some(entry)
+            }
+        }
+    }
+
+    /// As [`Self::push_clean_client`], returning a typed [`CachePushOutcome`]
+    /// so a confirmed same-SID `io.rx` prefix or known-fatal session retires
+    /// immediately unlocked without re-probing.
+    pub(super) fn push_clean_client_with_outcome(
+        &mut self,
+        mut client: Box<TdsClient>,
+    ) -> CachePushOutcome {
         let Some(transport) = client.transport.as_network_mut() else {
-            return Some(CachedMarsSession::Client(client));
+            return CachePushOutcome::Dispose {
+                entry: CachedMarsSession::Client(client),
+                rx_probe: None,
+            };
         };
-        if !transport.is_smp_clean() || transport.probe_smp_rx_payload() == Some(Some(true)) {
-            return Some(CachedMarsSession::Client(client));
+        let rx_probe = transport.probe_smp_rx_payload();
+        if transport.unread_has_fatal_error() || rx_probe == Some(Some(true)) {
+            return CachePushOutcome::Retire(CachedMarsSession::Client(client));
+        }
+        if !transport.is_smp_clean() {
+            return CachePushOutcome::Dispose {
+                entry: CachedMarsSession::Client(client),
+                rx_probe: Some(rx_probe),
+            };
         }
         let admission = self.admission(transport.smp_granted_growth());
-        if !matches!(admission, Admission::Reject) {
-            prepare_for_session_cache(transport);
+        if matches!(admission, Admission::Reject) {
+            return CachePushOutcome::Dispose {
+                entry: CachedMarsSession::Client(client),
+                rx_probe: Some(rx_probe),
+            };
         }
-        self.admit(CachedMarsSession::Client(client), admission)
+        prepare_for_session_cache(transport);
+        match self.admit(CachedMarsSession::Client(client), admission) {
+            None => CachePushOutcome::Admitted,
+            Some(evicted) => CachePushOutcome::Dispose {
+                entry: evicted,
+                rx_probe: None,
+            },
+        }
     }
 
     /// Empties the cache, handing the sessions back to be dropped unlocked.

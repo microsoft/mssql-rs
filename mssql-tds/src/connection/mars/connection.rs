@@ -28,9 +28,10 @@ use super::state::MarsSettlementCounts;
 #[cfg(test)]
 use super::state::command_deadline;
 use super::state::{
-    ActiveRequestToken, AdmittedMarsOp, CachedMarsSession, ConnectionLifecycleState, Lifecycle,
-    LifecycleGuard, MarsSessionCache, RequestInterval, ResetCarrierGuard, ResetPhase,
-    SharedEnvState, SharedPreparedState, TransactionState, bounded_wait,
+    ActiveRequestToken, AdmittedMarsOp, CachePushOutcome, CachedMarsSession,
+    ConnectionLifecycleState, Lifecycle, LifecycleGuard, MarsSessionCache, RequestInterval,
+    ResetCarrierGuard, ResetPhase, SharedEnvState, SharedPreparedState, TransactionState,
+    bounded_wait,
 };
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -105,6 +106,8 @@ pub(crate) struct MarsConnection {
     >,
     #[cfg(test)]
     pub(super) after_checkin_session_rx_probe_for_test: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    pub(super) after_cache_push_for_test: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl std::fmt::Debug for MarsConnection {
@@ -153,6 +156,8 @@ impl MarsConnection {
             before_lifecycle_lock_for_test: Mutex::new(None),
             #[cfg(test)]
             after_checkin_session_rx_probe_for_test: Mutex::new(None),
+            #[cfg(test)]
+            after_cache_push_for_test: Mutex::new(None),
         });
         Self::install_failure_hook(&conn, &multiplexer);
         conn
@@ -879,6 +884,26 @@ impl MarsConnection {
         }
     }
 
+    fn handle_cache_push_outcome(&self, outcome: CachePushOutcome) {
+        #[cfg(test)]
+        if let Some(hook) = lock_unpoisoned(&self.after_cache_push_for_test).take() {
+            hook();
+        }
+        match outcome {
+            CachePushOutcome::Admitted => {}
+            CachePushOutcome::Retire(entry) => {
+                entry.retire_if_request_may_be_active(
+                    "checked-in session holds fatal or confirmed inbound SMP prefix",
+                );
+                self.mark_unrecoverable();
+                drop(entry);
+            }
+            CachePushOutcome::Dispose { entry, rx_probe } => {
+                self.dispose_rejected_cached_session_with_probe(entry, rx_probe);
+            }
+        }
+    }
+
     /// Caches a clean transport (receiving arena release via
     /// `prepare_for_session_cache`), invalidates skipped unread responses, or
     /// retires active/unsettled sessions without `FIN` (`MC-SMP 3.1.4.4`).
@@ -890,38 +915,27 @@ impl MarsConnection {
         if let Some(hook) = lock_unpoisoned(&self.after_checkin_session_rx_probe_for_test).take() {
             hook();
         }
-        if rx_probe == Some(Some(true)) {
+        if transport.unread_has_fatal_error() || rx_probe == Some(Some(true)) {
             transport.retire_if_request_may_be_active(
-                "checked-in session holds confirmed inbound SMP prefix",
+                "checked-in session holds fatal or confirmed inbound SMP prefix",
             );
             self.mark_unrecoverable();
             drop(transport);
             return;
         }
         if transport.smp_settlement() == SmpSettlement::Clean {
-            let (rejected, late_confirmed_rx) = {
+            let outcome = {
                 let lc = self.lifecycle.lock();
                 if matches!(*lc, ConnectionLifecycleState::Live { .. }) {
-                    if transport.probe_smp_rx_payload() == Some(Some(true)) {
-                        (Some(CachedMarsSession::Transport(transport)), true)
-                    } else {
-                        (lock_unpoisoned(&self.session_cache).push(transport), false)
-                    }
+                    lock_unpoisoned(&self.session_cache).push_with_outcome(transport)
                 } else {
-                    (Some(CachedMarsSession::Transport(transport)), false)
+                    CachePushOutcome::Dispose {
+                        entry: CachedMarsSession::Transport(transport),
+                        rx_probe: Some(rx_probe),
+                    }
                 }
             };
-            if let Some(rejected) = rejected {
-                if late_confirmed_rx {
-                    rejected.retire_if_request_may_be_active(
-                        "checked-in session holds late confirmed inbound SMP prefix",
-                    );
-                    self.mark_unrecoverable();
-                    drop(rejected);
-                } else {
-                    self.dispose_rejected_cached_session(rejected);
-                }
-            }
+            self.handle_cache_push_outcome(outcome);
         } else {
             self.dispose_rejected_cached_session_with_probe(
                 CachedMarsSession::Transport(transport),
@@ -959,36 +973,18 @@ impl MarsConnection {
             return;
         }
         client.prepare_for_mars_cache();
-        let (rejected, late_confirmed_rx) = {
+        let outcome = {
             let lc = self.lifecycle.lock();
             if matches!(*lc, ConnectionLifecycleState::Live { .. }) {
-                let confirmed_rx = client
-                    .transport
-                    .as_network()
-                    .is_some_and(|net| net.probe_smp_rx_payload() == Some(Some(true)));
-                if confirmed_rx {
-                    (Some(CachedMarsSession::Client(client)), true)
-                } else {
-                    (
-                        lock_unpoisoned(&self.session_cache).push_clean_client(client),
-                        false,
-                    )
-                }
+                lock_unpoisoned(&self.session_cache).push_clean_client_with_outcome(client)
             } else {
-                (Some(CachedMarsSession::Client(client)), false)
+                CachePushOutcome::Dispose {
+                    entry: CachedMarsSession::Client(client),
+                    rx_probe: None,
+                }
             }
         };
-        if let Some(rejected) = rejected {
-            if late_confirmed_rx {
-                rejected.retire_if_request_may_be_active(
-                    "checked-in client holds late confirmed inbound SMP prefix",
-                );
-                self.mark_unrecoverable();
-                drop(rejected);
-            } else {
-                self.dispose_rejected_cached_session(rejected);
-            }
-        }
+        self.handle_cache_push_outcome(outcome);
         finish.completed = true;
         drop(finish);
     }

@@ -76,13 +76,17 @@ pub(super) struct SmpTransportIo {
     /// confirmed refused without writing wire bytes (awaited or reconciled
     /// after future drop).
     refused_start_clean: bool,
-    /// Continuous per-session incremental `DONE_SRVERROR` scanner fed every
+    /// Continuous per-session incremental fatal scanner (`DONE_SRVERROR` at EOM
+    /// and self-delimiting message-prefix class-20+ `ERROR` tokens) fed every
     /// non-empty chunk dequeued by [`Self::poll_read`] from byte 0 of the
-    /// session (`O(1)` 13-byte tail copy per chunk, zero locks/allocations).
-    /// Stays aligned across `ENVCHANGE 18` acknowledgements, buffer compactions,
-    /// and `ATTENTION` sends so `unframed_smp_message_has_server_error` and
-    /// `drain_unparsed_inner` never misframe continuations or drop split fatal
-    /// replies; reset only when caching a verified clean idle session.
+    /// session (zero heap allocations or locks: parses 8-byte TDS headers,
+    /// keeps a 13-byte rolling EOM tail, and walks non-row prefix tokens until
+    /// `COLMETADATA`/`ROW` disables prefix scanning until the next `EOM`).
+    /// Unverified reset carriers also mirror chunks into `carrier_disposition`
+    /// so reverse-order `ResetCarrierGuard::drop` can scan without owning
+    /// `&NetworkTransport`. Stays aligned across `ENVCHANGE 18` acknowledgements,
+    /// buffer compactions, and `ATTENTION` sends; reset only when caching a
+    /// verified clean idle session.
     inbound_fatal_scanner: UnframedTdsServerErrorScanner,
     /// Packets of the current response framed so far without `EOM`.
     unended_packets: u32,
@@ -538,13 +542,32 @@ enum ErrorSkipNext {
     Finish,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadLenKind {
+    Error,
+    EnvChange,
+    PlainU16,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum PrefixTokenState {
     #[default]
     ExpectToken,
     ReadLen {
-        is_error: bool,
+        kind: ReadLenKind,
         lo: Option<u8>,
+    },
+    /// First body byte of `ENVCHANGE` (`0xE3`, `MS-TDS 2.2.7.9`): subtype `0x0F`
+    /// (`PromoteTransaction`) places its `L_VARBYTE` DTC payload outside the
+    /// 2-byte outer length, so disable prefix walking on `0x0F` instead of
+    /// misreading DTC bytes as TDS tokens.
+    EnvChangeSubType {
+        body_len: usize,
+    },
+    /// 4-byte LE length of `SESSIONSTATE` (`0xE4`, `MS-TDS 2.2.7.21`).
+    ReadU32Len {
+        buf: [u8; 4],
+        read: usize,
     },
     SkipBytes {
         remaining: usize,
@@ -640,12 +663,17 @@ impl UnframedTdsServerErrorScanner {
         self.prefix = PrefixTokenState::ExpectToken;
     }
 
-    /// Walks self-delimiting prefix tokens (`ERROR`, `INFO`, `ENVCHANGE`,
+    /// Walks self-delimiting non-row prefix tokens (`ERROR`, `INFO`, `ENVCHANGE`
+    /// excluding `0x0F` `PromoteTransaction`, `SESSIONSTATE`, `RETURNSTATUS`,
+    /// `OFFSET`, `ORDER`, `TABNAME`, `COLINFO`, `LOGINACK`, `SSPI`, and
     /// `DONE`-family) across TDS payload slices, detecting structurally valid
-    /// class-20+ `ERROR` tokens (`MS-TDS 2.2.7.10`) across arbitrary chunk
-    /// boundaries and disabling immediately on any non-prefix token.
+    /// class-20+ `ERROR` tokens (`MS-TDS 2.2.7.10`) and complete `DONE_SRVERROR`
+    /// tokens across arbitrary chunk boundaries and disabling immediately on any
+    /// row/metadata/unsupported token.
     fn feed_prefix(&mut self, mut payload: &[u8]) {
         const MIN_ERROR_BODY_LEN: usize = 14;
+        const MAX_SESSION_STATE_LEN: usize = 1024 * 1024;
+        const ENVCHANGE_PROMOTE_TRANSACTION: u8 = 0x0F;
         while !payload.is_empty() && !self.found {
             match self.prefix {
                 PrefixTokenState::Inactive => return,
@@ -653,48 +681,119 @@ impl UnframedTdsServerErrorScanner {
                     let tok = payload[0];
                     payload = &payload[1..];
                     self.prefix = match tok {
+                        // MS-TDS 2.2.7.10 ERROR
                         0xAA => PrefixTokenState::ReadLen {
-                            is_error: true,
+                            kind: ReadLenKind::Error,
                             lo: None,
                         },
-                        0xAB | 0xE3 => PrefixTokenState::ReadLen {
-                            is_error: false,
+                        // MS-TDS 2.2.7.9 ENVCHANGE (subtype 0x0F needs special guard)
+                        0xE3 => PrefixTokenState::ReadLen {
+                            kind: ReadLenKind::EnvChange,
                             lo: None,
                         },
+                        // MS-TDS 2.2.7.13 INFO, 2.2.7.16 ORDER, 2.2.7.22 SSPI,
+                        // 2.2.7.14 LOGINACK, 2.2.7.23 TABNAME, 2.2.7.3 COLINFO
+                        0xAB | 0xA9 | 0xED | 0xAD | 0xA4 | 0xA5 => PrefixTokenState::ReadLen {
+                            kind: ReadLenKind::PlainU16,
+                            lo: None,
+                        },
+                        // MS-TDS 2.2.7.21 SESSIONSTATE (4-byte LE length + body)
+                        0xE4 => PrefixTokenState::ReadU32Len {
+                            buf: [0; 4],
+                            read: 0,
+                        },
+                        // MS-TDS 2.2.7.18 RETURNSTATUS (4 bytes) / 2.2.7.15 OFFSET (4 bytes)
+                        0x79 | 0x78 => PrefixTokenState::SkipBytes {
+                            remaining: 4,
+                            fatal_on_complete: false,
+                        },
+                        // MS-TDS 2.2.7.6 / 2.2.7.7 / 2.2.7.8 DONE / DONEPROC / DONEINPROC
                         0xFD..=0xFF => PrefixTokenState::ReadDoneStatus { lo: None },
                         _ => PrefixTokenState::Inactive,
                     };
                 }
-                PrefixTokenState::ReadLen { is_error, lo: None } => {
+                PrefixTokenState::ReadLen { kind, lo: None } => {
                     self.prefix = PrefixTokenState::ReadLen {
-                        is_error,
+                        kind,
                         lo: Some(payload[0]),
                     };
                     payload = &payload[1..];
                 }
-                PrefixTokenState::ReadLen {
-                    is_error,
-                    lo: Some(lo),
-                } => {
+                PrefixTokenState::ReadLen { kind, lo: Some(lo) } => {
                     let len = usize::from(u16::from_le_bytes([lo, payload[0]]));
                     payload = &payload[1..];
-                    self.prefix = if is_error {
-                        if len < MIN_ERROR_BODY_LEN {
-                            PrefixTokenState::Inactive
-                        } else {
-                            PrefixTokenState::ErrorHeader {
-                                body_rem: len,
-                                read: 0,
+                    self.prefix = match kind {
+                        ReadLenKind::Error => {
+                            if len < MIN_ERROR_BODY_LEN {
+                                PrefixTokenState::Inactive
+                            } else {
+                                PrefixTokenState::ErrorHeader {
+                                    body_rem: len,
+                                    read: 0,
+                                }
                             }
                         }
-                    } else if len == 0 {
+                        ReadLenKind::EnvChange => {
+                            if len == 0 {
+                                PrefixTokenState::Inactive
+                            } else {
+                                PrefixTokenState::EnvChangeSubType { body_len: len }
+                            }
+                        }
+                        ReadLenKind::PlainU16 => {
+                            if len == 0 {
+                                PrefixTokenState::ExpectToken
+                            } else {
+                                PrefixTokenState::SkipBytes {
+                                    remaining: len,
+                                    fatal_on_complete: false,
+                                }
+                            }
+                        }
+                    };
+                }
+                PrefixTokenState::EnvChangeSubType { body_len } => {
+                    let sub_type = payload[0];
+                    payload = &payload[1..];
+                    let rest = body_len - 1;
+                    self.prefix = if sub_type == ENVCHANGE_PROMOTE_TRANSACTION {
+                        // MS-TDS 2.2.7.9: PromoteTransaction carries L_VARBYTE +
+                        // 0x00 outside the 2-byte outer length; stop prefix walking
+                        // until next EOM so DTC bytes are never parsed as tokens.
+                        PrefixTokenState::Inactive
+                    } else if rest == 0 {
                         PrefixTokenState::ExpectToken
                     } else {
                         PrefixTokenState::SkipBytes {
-                            remaining: len,
+                            remaining: rest,
                             fatal_on_complete: false,
                         }
                     };
+                }
+                PrefixTokenState::ReadU32Len { mut buf, read } => {
+                    let need = 4 - read;
+                    let take = payload.len().min(need);
+                    buf[read..read + take].copy_from_slice(&payload[..take]);
+                    payload = &payload[take..];
+                    let next_read = read + take;
+                    if next_read < 4 {
+                        self.prefix = PrefixTokenState::ReadU32Len {
+                            buf,
+                            read: next_read,
+                        };
+                    } else {
+                        let len = u32::from_le_bytes(buf) as usize;
+                        self.prefix = if len > MAX_SESSION_STATE_LEN {
+                            PrefixTokenState::Inactive
+                        } else if len == 0 {
+                            PrefixTokenState::ExpectToken
+                        } else {
+                            PrefixTokenState::SkipBytes {
+                                remaining: len,
+                                fatal_on_complete: false,
+                            }
+                        };
+                    }
                 }
                 PrefixTokenState::SkipBytes {
                     remaining,
@@ -1611,6 +1710,15 @@ impl NetworkTransport {
             .is_some_and(|status| status.contains(DoneStatus::SERVER_ERROR))
     }
 
+    /// True when the continuous byte-0-aligned `inbound_fatal_scanner` has
+    /// already observed a fatal `DONE_SRVERROR` or class-20+ `ERROR` token.
+    pub(super) fn inbound_fatal_scanner_found(&self) -> bool {
+        matches!(
+            self.stream.as_ref(),
+            Some(TransportIo::Smp(smp)) if smp.inbound_fatal_scanner.found
+        )
+    }
+
     /// Resets the continuous inbound fatal scanner before caching a verified
     /// clean idle session for reuse.
     pub(crate) fn reset_inbound_fatal_scanner(&mut self) {
@@ -1641,6 +1749,61 @@ impl NetworkTransport {
             }
             scanner.found
         })
+    }
+
+    /// Scans unread TDS bytes starting from a **verified token boundary** in
+    /// `tds_read_buffer` (such as immediately after `execute()` parsed
+    /// `COLMETADATA` and stopped before reading rows, when `buffer_length > 0`)
+    /// through any remaining packets in `pending_bytes`, `smp.pending`, and
+    /// `session.recv_queue`, detecting structurally valid class-20+ `ERROR` or
+    /// `DONE_SRVERROR` tokens while stopping immediately on `ROW`/`NBCROW` so
+    /// row column payloads can never false-positive.
+    pub(crate) fn unread_from_token_boundary_has_fatal_error(&self) -> bool {
+        if self.tds_read_buffer.buffer_length == 0 {
+            return false;
+        }
+        let mut scanner = UnframedTdsServerErrorScanner::default();
+        let rem_start = self.tds_read_buffer.buffer_position;
+        let rem_end = self.tds_read_buffer.buffer_length;
+        if rem_start < rem_end {
+            let rem = &self.tds_read_buffer.working_buffer[rem_start..rem_end];
+            push_trailing_bytes(&mut scanner.last, &mut scanner.last_len, rem);
+            scanner.feed_prefix(rem);
+            if scanner.found {
+                return true;
+            }
+        }
+        if self.tds_read_buffer.end_of_message {
+            scanner.check_eom();
+            return scanner.found;
+        }
+        // `!end_of_message`: continue across any unframed subsequent TDS packets
+        // in `pending_bytes`, `smp.pending`, and `session.recv_queue`.
+        if self.tds_read_buffer.pending_bytes > 0 {
+            let start = self.tds_read_buffer.pending_bytes_offset;
+            let end = start + self.tds_read_buffer.pending_bytes;
+            scanner.feed(&self.tds_read_buffer.working_buffer[start..end]);
+            if scanner.found || scanner.malformed {
+                return scanner.found;
+            }
+        }
+        if let Some(TransportIo::Smp(smp)) = self.stream.as_ref() {
+            if smp.pending_offset < smp.pending.len() {
+                scanner.feed(&smp.pending[smp.pending_offset..]);
+                if scanner.found || scanner.malformed {
+                    return scanner.found;
+                }
+            }
+            smp.session.inspect_recv_queue(|recv_queue| {
+                for frame in recv_queue {
+                    scanner.feed(frame);
+                    if scanner.found || scanner.malformed {
+                        break;
+                    }
+                }
+            });
+        }
+        scanner.found
     }
 
     /// Whether unread buffered or queued state on this transport carries a
@@ -2103,8 +2266,8 @@ impl NetworkTransport {
         }
         self.drain_unparsed(deadline, UnparsedEnd::Withdrawal)
             .await?;
-        if let Some(TransportIo::Smp(smp)) = self.stream.as_ref()
-            && let Some(disp) = smp.carrier_disposition.as_ref()
+        if let Some(TransportIo::Smp(smp)) = self.stream.as_mut()
+            && let Some(disp) = smp.carrier_disposition.take()
         {
             disp.clear_inbound_for_clean_withdrawal();
         }
@@ -2224,28 +2387,18 @@ impl NetworkTransport {
         }
         let mut last = [0u8; DONE_TOKEN_LEN];
         let mut last_len = 0usize;
-        if end == UnparsedEnd::AttentionAck {
-            if self.tds_read_buffer.buffer_length > 0 && !self.tds_read_buffer.end_of_message {
-                // Keep the trailing bytes of the buffered non-EOM packet so a
-                // `DONE_SRVERROR` split across it and the EOM packet (or followed
-                // by an empty EOM) is still recognized at EOM.
-                let buffered =
-                    &self.tds_read_buffer.working_buffer[..self.tds_read_buffer.buffer_length];
-                push_trailing_bytes(&mut last, &mut last_len, buffered);
-            } else if let Some(TransportIo::Smp(smp)) = self.stream.as_ref()
-                && smp.inbound_fatal_scanner.last_len > 0
-            {
-                // When a `Pending` refill already compacted `tds_read_buffer`
-                // after reading a non-EOM packet, seed `last` from the
-                // continuous `inbound_fatal_scanner` tail so a split
-                // `DONE_SRVERROR` completing on EOM still retires immediately
-                // (`message_len` stays 0, so seeded bytes never spoof `DONE_ATTN`).
-                push_trailing_bytes(
-                    &mut last,
-                    &mut last_len,
-                    &smp.inbound_fatal_scanner.last[..smp.inbound_fatal_scanner.last_len],
-                );
-            }
+        if end == UnparsedEnd::AttentionAck
+            && self.tds_read_buffer.buffer_length > 0
+            && !self.tds_read_buffer.end_of_message
+        {
+            // Keep the trailing bytes of the buffered non-EOM packet so a
+            // `DONE_SRVERROR` split across it and the EOM packet (or followed
+            // by an empty EOM) is still recognized at EOM. On `[MC-SMP]`,
+            // `inbound_fatal_scanner_found()` already tracks every dequeued
+            // byte once (without read-ahead duplication) across buffer resets.
+            let buffered =
+                &self.tds_read_buffer.working_buffer[..self.tds_read_buffer.buffer_length];
+            push_trailing_bytes(&mut last, &mut last_len, buffered);
         }
         let mut guard = DrainUnparsedGuard {
             transport: self,
@@ -2257,6 +2410,14 @@ impl NetworkTransport {
         let mut answer = Vec::new();
         let mut packets = 0u32;
         loop {
+            if guard.transport.inbound_fatal_scanner_found() {
+                if let Some(session) = guard.transport.smp_session() {
+                    Self::retire_for_fatal_error(session);
+                }
+                return Err(crate::error::Error::ConnectionClosed(
+                    "Server reported a fatal error while settling MARS session".to_string(),
+                ));
+            }
             // A server that keeps packets ready never parks the read, so neither
             // the timeout nor other tasks would get a turn otherwise.
             if Instant::now() >= deadline {
@@ -2268,7 +2429,7 @@ impl NetworkTransport {
             }
             guard.transport.tds_read_buffer.reset_to_length(0);
             let size = crate::connection::mars::bounded_wait(
-                guard.transport.get_new_tds_packet(),
+                guard.transport.get_new_tds_packet_for_unparsed_drain(),
                 Some(deadline),
                 None,
                 "reading the response",
@@ -2294,6 +2455,28 @@ impl NetworkTransport {
                 }
             }
             push_trailing_bytes(&mut last, &mut last_len, payload);
+            // Retire immediately if the continuous `inbound_fatal_scanner`
+            // observed a fatal class-20+ `ERROR` or `DONE_SRVERROR` while
+            // reading this packet (even before `EOM` or when `DONE_ATTN` is
+            // withheld), preserving `note_attention_acknowledged()` if this
+            // packet also completed a valid `DONE(ATTN)` EOM.
+            if guard.transport.inbound_fatal_scanner_found() {
+                if end == UnparsedEnd::AttentionAck
+                    && guard.transport.tds_read_buffer.end_of_message
+                    && message_len >= DONE_TOKEN_LEN
+                    && trailing_done_status(&last[..last_len]).is_some_and(|status| {
+                        status.contains(DoneStatus::ATTN) && !status.contains(DoneStatus::MORE)
+                    })
+                {
+                    guard.transport.note_attention_acknowledged();
+                }
+                guard.transport.mark_connection_broken();
+                guard.transport.tds_read_buffer.reset_to_length(0);
+                guard.completed = true;
+                return Err(crate::error::Error::ConnectionClosed(
+                    "Server reported a fatal error while settling MARS session".to_string(),
+                ));
+            }
             if !guard.transport.tds_read_buffer.end_of_message {
                 continue;
             }
@@ -2361,6 +2544,28 @@ impl NetworkTransport {
 
     #[inline(never)]
     pub(super) async fn get_new_tds_packet_smp(&mut self) -> TdsResult<usize> {
+        self.get_new_tds_packet_smp_inner(false).await
+    }
+
+    /// Reads one TDS packet for an unparsed settlement drain. Unlike parsed
+    /// token reads (which wait for the rest of a split packet so the caller
+    /// receives the full SQL `ErrorToken`), an unparsed drain retires the
+    /// shared connection immediately once `inbound_fatal_scanner` has latched a
+    /// class-20+ `ERROR` or `DONE_SRVERROR`, even if the remaining packet tail
+    /// stalls.
+    async fn get_new_tds_packet_for_unparsed_drain(&mut self) -> TdsResult<usize> {
+        if matches!(self.stream, Some(TransportIo::Smp(_))) {
+            self.get_new_tds_packet_smp_inner(true).await
+        } else {
+            self.get_new_tds_packet().await
+        }
+    }
+
+    #[inline(never)]
+    async fn get_new_tds_packet_smp_inner(
+        &mut self,
+        retire_on_pending_fatal: bool,
+    ) -> TdsResult<usize> {
         // One outer `poll_fn` gives each poll of this future a single shared
         // `MAX_INLINE_FRAMES` budget via `poll_new_tds_packet`, and parks any
         // partial packet on `Pending` so dropping mid-packet loses nothing.
@@ -2369,6 +2574,12 @@ impl NetworkTransport {
             Ok(Some(packet_size)) => Poll::Ready(Ok(packet_size)),
             Ok(None) => {
                 if let Some(TransportIo::Smp(smp)) = self.stream.as_ref() {
+                    if retire_on_pending_fatal && smp.inbound_fatal_scanner.found {
+                        Self::retire_for_fatal_error(&smp.session);
+                        return Poll::Ready(Err(crate::error::Error::ConnectionClosed(
+                            "Server reported a fatal error while settling MARS session".to_string(),
+                        )));
+                    }
                     read_wait.arm(&smp.session);
                 }
                 Poll::Pending

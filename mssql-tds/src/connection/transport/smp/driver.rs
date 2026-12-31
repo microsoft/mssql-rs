@@ -955,6 +955,7 @@ impl SmpDriver {
                 }
                 Poll::Ready(Ok(_)) => {
                     io.advance_rx(io.rx().len());
+                    self.shared.set_rx_non_empty(false);
                     reads += 1;
                 }
                 Poll::Ready(Err(err)) if err.kind() == ErrorKind::Interrupted => {
@@ -988,6 +989,7 @@ impl SmpDriver {
                         None,
                     );
                     io.advance_rx(frame_len);
+                    self.shared.set_rx_non_empty(!io.rx().is_empty());
                     if let Err(err) = dispatched {
                         self.fail_and_abort(FatalSmpError::protocol(err));
                         return LoopStep::Done;
@@ -1040,6 +1042,7 @@ impl SmpDriver {
                     return LoopStep::Done;
                 }
                 Poll::Ready(Ok(_)) => {
+                    self.shared.set_rx_non_empty(!io.rx().is_empty());
                     read_ops += 1;
                 }
                 Poll::Ready(Err(err)) if err.kind() == ErrorKind::Interrupted => {
@@ -1209,8 +1212,12 @@ impl SmpDriver {
 impl Drop for SmpDriver {
     fn drop(&mut self) {
         if !self.published {
+            let mut has_undispatched_rx = self.shared.rx_non_empty();
             if let Some(mut io) = self.cell.try_lock_io() {
                 io.stopped = true;
+                if !io.rx().is_empty() {
+                    has_undispatched_rx = true;
+                }
                 if !matches!(self.terminal, Some(Terminal::ShutDown { .. })) {
                     io.stream.abort();
                 }
@@ -1218,6 +1225,9 @@ impl Drop for SmpDriver {
                 if let WriteState::ShuttingDown { done_tx } = &mut io.write {
                     self.orphaned_done.extend(done_tx.take());
                 }
+            }
+            if has_undispatched_rx {
+                self.shared.note_truncated_rx_on_failure();
             }
             let terminal = self.terminal.take().unwrap_or(Terminal::Failed {
                 error: FatalSmpError::Closed("SMP driver task stopped".to_string()),

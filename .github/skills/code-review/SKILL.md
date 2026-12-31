@@ -929,7 +929,20 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   pending-start refusal, cached `Client`/`Transport` disposal, low-level `settle_smp_session`
   no-skip provenance (`ended_cleanly`), clean withdrawal, and idle EOF recovery eligibility; and
   check that withdrawal's final exact deadline check sits *after* `smp_settlement()` immediately
-  before disarming the guard (verified with deterministic pre-lock hooks, never `sleep`).
+  before disarming the guard (verified with deterministic pre-lock hooks, never `sleep`). Also
+  check that inner cache-push helpers return a typed outcome preserving any positive `Some(true)`
+  `io.rx` probe or transport fatal-scanner history straight to retirement (never discarding it into
+  a later re-probe); that `io.rx` non-empty evidence is preserved on every terminal failure
+  publication path (polled EOF, inline EOF, driver shutdown `Drop`, and direct `abort`) without
+  treating contended-lock empty `io.rx` as truncated; that unparsed `ATTENTION` drains enforce the
+  continuous fatal scanner on entry, partial-packet stall, and complete packets without read-ahead
+  tail reseeding; that low-level `checkin_session` and post-`ENVCHANGE 18` `settle_carrier_guard`
+  check fatal evidence before caching or waking siblings; that incremental token-prefix scanners
+  respect `MS-TDS 2.2.7.9` `ENVCHANGE 0x0F` external `L_VARBYTE` framing, skip `RETURNSTATUS`
+  (`0x79`) and catch non-terminal `DONE_SRVERROR`, and pair with verified post-`COLMETADATA`
+  token-boundary scanning (stopping on `ROW`/`NBCROW`); that validated withdrawals detach
+  `carrier_disposition` in parity with `ENVCHANGE 18` ACK; and that window-growth cache-eviction
+  tests pause Tokio time and assert positive growth.
 - **A configuration knob tested alone hides its interactions.** For each new or changed
   knob, list the other knobs acting on the same response or frame path and look for a
   cross-product test asserting both effects, or a documented exclusion that fails

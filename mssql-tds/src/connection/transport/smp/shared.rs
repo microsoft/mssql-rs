@@ -378,6 +378,10 @@ pub(crate) struct SmpShared {
     /// Commands queued for the driver task that it has not taken yet: frames are
     /// written inline only while there are none, so none waits behind them.
     queued_cmds: AtomicUsize,
+    /// Set while `SmpIo::rx` holds undispatched inbound bytes, so even a
+    /// direct `abort()` or contended `SmpDriver::drop` preserves truncated-frame
+    /// evidence before invoking the physical-failure hook.
+    rx_non_empty: AtomicBool,
     /// Set before publishing physical transport failure when `io.rx` still held
     /// undispatched/truncated bytes (an incomplete SMP header or `DATA` frame),
     /// disqualifying idle session recovery (`BrokenIdle`).
@@ -437,6 +441,7 @@ impl SmpShared {
             caught_up: AtomicU64::new(0),
             caught_up_notify: Notify::new(),
             queued_cmds: AtomicUsize::new(0),
+            rx_non_empty: AtomicBool::new(false),
             truncated_rx_on_failure: AtomicBool::new(false),
             spare_frames: Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -452,6 +457,14 @@ impl SmpShared {
 
     pub(crate) fn wake_driver(&self) {
         self.driver_waker.wake();
+    }
+
+    pub(crate) fn set_rx_non_empty(&self, non_empty: bool) {
+        self.rx_non_empty.store(non_empty, Ordering::Release);
+    }
+
+    pub(crate) fn rx_non_empty(&self) -> bool {
+        self.rx_non_empty.load(Ordering::Acquire)
     }
 
     pub(crate) fn note_truncated_rx_on_failure(&self) {

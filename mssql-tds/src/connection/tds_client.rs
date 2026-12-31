@@ -1345,6 +1345,32 @@ impl TdsClient {
         std::mem::replace(&mut self.transport, placeholder).into_network()
     }
 
+    /// Whether any buffered, parked, or queued unread data on this client
+    /// carries a fatal server error (`DONE_SRVERROR` or class-20+ `ERROR`),
+    /// including a verified post-`COLMETADATA`/post-`ROW` token boundary where
+    /// `inbound_fatal_scanner`'s raw prefix walker stopped at `0x81`.
+    pub(crate) fn has_unread_fatal_error(&self) -> bool {
+        let parked_fatal = self.parked_token.as_deref().is_some_and(|tok| match tok {
+            Tokens::Error(err) => err.severity >= FATAL_ERROR_SEVERITY,
+            Tokens::Done(d) | Tokens::DoneProc(d) | Tokens::DoneInProc(d) => {
+                d.status.contains(DoneStatus::SERVER_ERROR)
+            }
+            _ => false,
+        });
+        if parked_fatal {
+            return true;
+        }
+        let at_verified_post_colmetadata_boundary = self.current_metadata.is_some()
+            && !self.current_result_set_has_been_read_till_end
+            && matches!(self.active_row_read_state, ActiveRowReadState::Idle)
+            && !self.row_already_positioned;
+        self.transport.as_network().is_some_and(|net| {
+            net.unread_has_fatal_error()
+                || (at_verified_post_colmetadata_boundary
+                    && net.unread_from_token_boundary_has_fatal_error())
+        })
+    }
+
     /// Evaluates check-in disposition *before* `prepare_for_mars_cache` clears state.
     pub(crate) fn classify_for_mars_cache(&self) -> MarsClientCheckin {
         let settlement = self
@@ -1382,10 +1408,7 @@ impl TdsClient {
             || matches!(self.reset_state, ResetAckState::AwaitingAck)
             || fatal_carrier_history
             || rx_probe == Some(Some(true))
-            || self
-                .transport
-                .as_network()
-                .is_some_and(NetworkTransport::unread_has_fatal_error)
+            || self.has_unread_fatal_error()
             || matches!(
                 settlement,
                 Some(

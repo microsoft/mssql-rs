@@ -7670,47 +7670,6 @@ async fn no_send_same_sid_rx_prefix_retires_across_disposal_orders_and_cache_evi
         drop(token);
     }
 
-    // Genuine cache-eviction leg: a grown session displaces `oldest_sid` from a
-    // full cache while `io.rx` holds an 8-byte `DATA` prefix for `oldest_sid`,
-    // proving `dispose_rejected_cached_session` retires an evicted clean entry!
-    {
-        let (mux, mars, mut server) = growing_mars(1024);
-        let ungrown: Vec<_> = (0..DEFAULT_MARS_SESSION_CACHE_CAPACITY)
-            .map(|_| mux.open_session().unwrap())
-            .collect();
-        let oldest_sid = ungrown[0].sid();
-        let grown = mux.open_session().unwrap();
-        retrieve_fast(&mut server, &grown, 1, 64).await;
-        for session in ungrown {
-            mars.checkin_session(NetworkTransport::from_smp_session(
-                session,
-                &test_template(),
-            ));
-        }
-        assert_eq!(
-            mars.cached_session_count(),
-            DEFAULT_MARS_SESSION_CACHE_CAPACITY
-        );
-
-        let mut data_hdr = [0u8; SMP_HEADER_SIZE];
-        SmpHeader::data(oldest_sid, 21, 1, INITIAL_SMP_WINDOW)
-            .unwrap()
-            .encode(&mut data_hdr);
-        server.write_all(&data_hdr[..8]).await.unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while mux.probe_arrived() != crate::connection::transport::smp::ReuseProbe::Busy {
-            assert!(std::time::Instant::now() < deadline);
-            tokio::task::yield_now().await;
-        }
-        // `grown` itself has NO `io.rx` prefix, so it is admitted and EVICTS
-        // `oldest_sid` into `dispose_rejected_cached_session`, which must retire!
-        mars.checkin_session(NetworkTransport::from_smp_session(grown, &test_template()));
-        assert!(
-            mars.is_dead(),
-            "evicting cached session `oldest_sid` with same-SID io.rx prefix must retire"
-        );
-    }
-
     // Contended-I/O clean check-in control: holding the I/O cell must NOT retire a clean session.
     {
         let (client_stream, mut server) = duplex(1024);
@@ -8716,17 +8675,20 @@ async fn ordinary_child_split_binary_continuation_with_done_srverror_bytes_does_
         assert_eq!(fake_srverror_pkt.len(), 21);
 
         let (smp1, smp2) = if !is_real_fatal {
-            // Single valid 54-byte EOM TDS packet: `COLMETADATA (0x81)` + 11 bytes
-            // in SMP frame 1 (header + 12 bytes = 20 bytes), then 21 fake
-            // `DONE_SRVERROR` payload bytes + real ordinary 13-byte `DONE(0x0000)`
-            // in SMP frame 2 (34 bytes)!
-            let mut payload = vec![0x81u8];
-            payload.extend_from_slice(&[0x00; 11]);
+            // Real valid MS-TDS 2.2.7.4/2.2.7.19 `BIGVARBINARY(100)` COLMETADATA
+            // + `ROW (0xD1)` carrying the 21-byte fake `DONE_SRVERROR` packet inside
+            // its binary column value + real ordinary 13-byte `DONE(0x0000)`.
+            // Split right before the embedded fake `DONE_SRVERROR` bytes across SMP frames!
+            let mut payload = vec![
+                0x81, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xA5, 0x64, 0x00, 0x01, b'b',
+                0x00, 0xD1, 0x15, 0x00,
+            ];
+            let split_at =
+                crate::io::packet_writer::PacketWriter::PACKET_HEADER_SIZE + payload.len();
             payload.extend_from_slice(&fake_srverror_pkt);
             payload.extend_from_slice(&tds_done_token(0x0000, 0));
             let full_pkt = tds_tabular_packet(&payload);
-            assert_eq!(full_pkt.len(), 8 + 12 + 21 + 13);
-            (full_pkt[..20].to_vec(), full_pkt[20..].to_vec())
+            (full_pkt[..split_at].to_vec(), full_pkt[split_at..].to_vec())
         } else {
             // Real 21-byte EOM `DONE_SRVERROR` packet split at byte 4 across two SMP frames.
             (
@@ -9427,7 +9389,104 @@ async fn credit_wait_pre_enqueue_fin_with_rollback_data_retires_active_txn() {
                 0x55AA,
                 "{case}"
             );
+            // Prove zero outgoing `req5` `DATA` bytes ever hit the wire: the next
+            // frame emitted for `sid` on check-in is strictly `FIN`, never `DATA`.
+            let next = next_fin_or_data(&mut server).await;
+            assert_eq!(
+                (next.flags, next.sid),
+                (SmpFlags::Fin, sid),
+                "{case}: refused credit-wait send must emit zero outgoing DATA frames"
+            );
         }
+    }
+
+    // Isolated epoch-change leg: drain the stale rollback frame directly off
+    // `session_weak` WHILE `net.send(&req5)` is still parked on credit wait
+    // (BEFORE `FIN` arrives), so `has_queued_recv_bytes()` is FALSE at refusal
+    // time and ONLY `start_epoch != recv_payload_epoch()` detects it!
+    {
+        let (client_stream, mut server) = duplex(1024);
+        let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+        let mars = MarsConnection::new(
+            Arc::clone(&mux),
+            test_template(),
+            &create_test_negotiated_settings_internal(),
+            RecoveryContext::new(),
+        );
+        mars.txn_state
+            .lock()
+            .unwrap()
+            .apply_envchange(EnvChangeTokenSubType::BeginTransaction, 0, 0x55AA, true)
+            .unwrap();
+        let mut net = mars.checkout_session().unwrap();
+        let session_weak = net.smp_session_weak().unwrap();
+        let sid = net.smp_session_for_test().sid();
+        let mut syn = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut syn).await.unwrap();
+
+        for seq in 1..=INITIAL_SMP_WINDOW {
+            let mut req = tds_tabular_packet(b"q");
+            req[0] = PacketType::SqlBatch as u8;
+            net.send(&req).await.unwrap();
+            let (hdr, _) = read_peer_frame(&mut server).await;
+            assert_eq!((hdr.flags, hdr.sid, hdr.seqnum), (SmpFlags::Data, sid, seq));
+            let done = tds_done_token(0x0000, 0);
+            let reply = tds_tabular_packet(&done);
+            let mut h = [0u8; SMP_HEADER_SIZE];
+            SmpHeader::data(sid, reply.len(), seq, INITIAL_SMP_WINDOW)
+                .unwrap()
+                .encode(&mut h);
+            server.write_all(&h).await.unwrap();
+            server.write_all(&reply).await.unwrap();
+            for _ in 0..done.len() {
+                let _ = crate::io::packet_reader::TdsPacketReader::read_byte(&mut net)
+                    .await
+                    .unwrap();
+            }
+            crate::io::packet_reader::TdsPacketReader::note_response_done(&mut net);
+            assert_eq!(net.smp_settlement(), SmpSettlement::Clean);
+        }
+
+        let mut req5 = tds_tabular_packet(b"req5");
+        req5[0] = PacketType::SqlBatch as u8;
+        let next_recv_seq = INITIAL_SMP_WINDOW + 1;
+        let err = {
+            let send_fut = net.send(&req5);
+            tokio::pin!(send_fut);
+            assert!(futures::poll!(&mut send_fut).is_pending());
+
+            // Deliver rollback DATA and DRAIN it from `recv_queue` BEFORE peer FIN!
+            let mut h = [0u8; SMP_HEADER_SIZE];
+            SmpHeader::data(sid, 1, next_recv_seq, INITIAL_SMP_WINDOW)
+                .unwrap()
+                .encode(&mut h);
+            server.write_all(&h).await.unwrap();
+            server.write_all(&[0xE3]).await.unwrap();
+            assert!(mux.see_arrived().await);
+
+            let live_session = session_weak.upgrade().unwrap();
+            let drained = live_session.try_recv_data().unwrap();
+            assert_eq!(drained.as_deref(), Some(&[0xE3u8][..]));
+            assert!(
+                !live_session.has_queued_recv_bytes(),
+                "recv_queue must be empty before FIN so only start_epoch catches the stale DATA"
+            );
+
+            let mut fin = [0u8; SMP_HEADER_SIZE];
+            SmpHeader::fin(sid, next_recv_seq, INITIAL_SMP_WINDOW).encode(&mut fin);
+            server.write_all(&fin).await.unwrap();
+
+            tokio::time::timeout(Duration::from_secs(5), send_fut)
+                .await
+                .expect("credit-wait send must fail on peer FIN")
+                .unwrap_err()
+        };
+        assert!(matches!(err, Error::ConnectionClosed(_)));
+        mars.checkin_session(net);
+        assert!(
+            mars.is_dead(),
+            "isolated pre-FIN epoch drain during credit wait must retire active txn"
+        );
     }
 }
 
@@ -9450,7 +9509,8 @@ async fn fatal_class_20_error_token_without_done_srverror_retires_across_queued_
             0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
         ]
     };
-    let envchange_db: [u8; 6] = [0xE3, 0x03, 0x00, 0x0F, 0x00, 0x00];
+    // Real MS-TDS 2.2.7.9 Database (0x01) ENVCHANGE: new="d", old="m" (len = 7).
+    let envchange_db: [u8; 10] = [0xE3, 0x07, 0x00, 0x01, 0x01, b'd', 0x00, 0x01, b'm', 0x00];
 
     for case in [
         "queued_split_error20_reverse_drop",
@@ -9515,10 +9575,16 @@ async fn fatal_class_20_error_token_without_done_srverror_retires_across_queued_
                 body.extend_from_slice(&tds_done_token(0x0002, 0));
             }
             "colmetadata_row_embedded_error20_control" => {
-                // Leading COLMETADATA (0x81) disables prefix walking so an
-                // embedded ERROR(20) byte sequence inside a ROW never false-fires!
-                body.push(0x81);
-                body.extend_from_slice(&build_error_token(20));
+                // Real valid MS-TDS 2.2.7.4/2.2.7.19 `BIGVARBINARY(100)` COLMETADATA
+                // + `ROW (0xD1)` carrying an embedded `ERROR(20)` byte pattern inside
+                // its binary column value + `DONE(0x0000)`.
+                let err20 = build_error_token(20);
+                body.extend_from_slice(&[
+                    0x81, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xA5, 0x64, 0x00, 0x01,
+                    b'b', 0x00, 0xD1,
+                ]);
+                body.extend_from_slice(&(err20.len() as u16).to_le_bytes());
+                body.extend_from_slice(&err20);
                 body.extend_from_slice(&tds_done_token(0x0000, 0));
             }
             _ => unreachable!(),
@@ -9628,4 +9694,1073 @@ async fn rearm_keeps_phase_lock_held_across_reset_armed_transition() {
     drop(client);
     assert!(!mars.is_dead());
     assert!(mars.reset_pending());
+}
+
+fn build_error_token_for_test(class: u8) -> Vec<u8> {
+    // MS-TDS 2.2.7.10: 0xAA + len(u16 LE=18) + Number(u32) + State(u8) + Class(u8)
+    // + Msg("hi": 2 UTF-16LE chars) + Server("") + Proc("") + Line(u32).
+    vec![
+        0xAA, 0x12, 0x00, 0x50, 0xC3, 0x00, 0x00, 0x01, class, 0x02, 0x00, b'h', 0x00, b'i', 0x00,
+        0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+    ]
+}
+
+fn build_colmetadata_int4_for_test() -> Vec<u8> {
+    // MS-TDS 2.2.7.4: COLMETADATA (0x81), 1 col, UserType=0, Flags=0, INT4 (0x38), ColName="a".
+    vec![
+        0x81, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x38, 0x01, b'a', 0x00,
+    ]
+}
+
+fn build_colmetadata_bigvarbinary_for_test(max_len: u16) -> Vec<u8> {
+    // MS-TDS 2.2.7.4: COLMETADATA (0x81), 1 col, BIGVARBINARY(max_len), ColName="b".
+    let mut out = vec![0x81, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xA5];
+    out.extend_from_slice(&max_len.to_le_bytes());
+    out.extend_from_slice(&[0x01, b'b', 0x00]);
+    out
+}
+
+fn build_row_bigvarbinary_for_test(value: &[u8]) -> Vec<u8> {
+    // MS-TDS 2.2.7.19: ROW (0xD1) + u16 len + bytes.
+    let mut out = vec![0xD1];
+    out.extend_from_slice(&(value.len() as u16).to_le_bytes());
+    out.extend_from_slice(value);
+    out
+}
+
+/// Regression (Finding #9): deterministic paused-time cache-eviction test
+/// proving a grown session evicting `oldest_sid` with an 8-byte same-SID
+/// `io.rx` prefix retires the shared connection without wall-clock flakiness.
+#[tokio::test(start_paused = true)]
+async fn grown_session_cache_eviction_retires_when_oldest_has_same_sid_rx_prefix() {
+    use tokio::io::AsyncWriteExt;
+
+    let (mux, mars, mut server) = growing_mars(1024);
+    let ungrown: Vec<_> = (0..DEFAULT_MARS_SESSION_CACHE_CAPACITY)
+        .map(|_| mux.open_session().unwrap())
+        .collect();
+    let oldest_sid = ungrown[0].sid();
+    let grown = mux.open_session().unwrap();
+    retrieve_fast(&mut server, &grown, 1, 64).await;
+    assert!(
+        grown.granted_growth() > 0,
+        "newcomer must have positive window growth to evict oldest_sid"
+    );
+    for session in ungrown {
+        mars.checkin_session(NetworkTransport::from_smp_session(
+            session,
+            &test_template(),
+        ));
+    }
+    assert_eq!(
+        mars.cached_session_count(),
+        DEFAULT_MARS_SESSION_CACHE_CAPACITY
+    );
+
+    let mut data_hdr = [0u8; SMP_HEADER_SIZE];
+    SmpHeader::data(oldest_sid, 21, 1, INITIAL_SMP_WINDOW)
+        .unwrap()
+        .encode(&mut data_hdr);
+    server.write_all(&data_hdr[..8]).await.unwrap();
+    while mux.probe_arrived() != crate::connection::transport::smp::ReuseProbe::Busy {
+        tokio::task::yield_now().await;
+    }
+
+    mars.checkin_session(NetworkTransport::from_smp_session(grown, &test_template()));
+    assert!(
+        mars.is_dead(),
+        "evicting cached session `oldest_sid` with same-SID io.rx prefix must retire"
+    );
+}
+
+/// Regression (`5112908261` + Finding #1): unparsed `ATTENTION` drain MUST
+/// retire immediately when `inbound_fatal_scanner` latches a class-20+ `ERROR`
+/// — both when followed by a normal `DONE_ATTN(0x0020)` and when the remaining
+/// packet suffix stalls — while class-16 `ERROR` + `DONE_ATTN` stays live.
+#[tokio::test]
+async fn attention_drain_retires_on_scanner_class_20_error_before_done_attn_and_on_stalled_suffix()
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for case in [
+        "error20_then_done_attn",
+        "error20_stalled_packet_suffix",
+        "error16_then_done_attn_control",
+    ] {
+        let (client_stream, mut server) = duplex(1024);
+        let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+        let mars = MarsConnection::new(
+            Arc::clone(&mux),
+            test_template(),
+            &create_test_negotiated_settings_internal(),
+            RecoveryContext::new(),
+        );
+        let mut net = mars.checkout_session().unwrap();
+        let sid = net.smp_session_for_test().sid();
+        let mut syn = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut syn).await.unwrap();
+
+        let mut req = tds_tabular_packet(b"q");
+        req[0] = PacketType::SqlBatch as u8;
+        net.send(&req).await.unwrap();
+        let (hdr, _) = read_peer_frame(&mut server).await;
+        assert_eq!((hdr.flags, hdr.sid, hdr.seqnum), (SmpFlags::Data, sid, 1));
+
+        // Drive the server reply concurrently so `settle_smp_session` sends
+        // ATTENTION and drains the server's packets.
+        let server_task = tokio::spawn(async move {
+            let (attn_hdr, _) = read_peer_frame(&mut server).await;
+            assert_eq!(attn_hdr.flags, SmpFlags::Data);
+            match case {
+                "error20_then_done_attn" => {
+                    let mut p1_body = build_error_token_for_test(20);
+                    p1_body.extend_from_slice(&tds_done_token(0x0002, 0));
+                    let p1 = tds_tabular_packet(&p1_body);
+                    let p2 = tds_tabular_packet(&tds_done_token(0x0020, 0)); // DONE_ATTN
+                    for (seq, pkt) in [(1u32, p1), (2u32, p2)] {
+                        let mut h = [0u8; SMP_HEADER_SIZE];
+                        SmpHeader::data(sid, pkt.len(), seq, INITIAL_SMP_WINDOW)
+                            .unwrap()
+                            .encode(&mut h);
+                        server.write_all(&h).await.unwrap();
+                        server.write_all(&pkt).await.unwrap();
+                    }
+                }
+                "error20_stalled_packet_suffix" => {
+                    // Declare a TDS packet with 20 trailing bytes that NEVER arrive!
+                    let err20 = build_error_token_for_test(20);
+                    let declared_len = (crate::io::packet_writer::PacketWriter::PACKET_HEADER_SIZE
+                        + err20.len()
+                        + 20) as u16;
+                    let mut partial_pkt = vec![
+                        PacketType::TabularResult as u8,
+                        0x01, // EOM
+                        (declared_len >> 8) as u8,
+                        (declared_len & 0xFF) as u8,
+                        0,
+                        0,
+                        1,
+                        0,
+                    ];
+                    partial_pkt.extend_from_slice(&err20);
+                    let mut h = [0u8; SMP_HEADER_SIZE];
+                    SmpHeader::data(sid, partial_pkt.len(), 1, INITIAL_SMP_WINDOW)
+                        .unwrap()
+                        .encode(&mut h);
+                    server.write_all(&h).await.unwrap();
+                    server.write_all(&partial_pkt).await.unwrap();
+                    // Hold `server` open without sending the remaining 20 bytes!
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
+                "error16_then_done_attn_control" => {
+                    let mut p1_body = build_error_token_for_test(16);
+                    p1_body.extend_from_slice(&tds_done_token(0x0002, 0));
+                    let p1 = tds_tabular_packet(&p1_body);
+                    let p2 = tds_tabular_packet(&tds_done_token(0x0020, 0));
+                    for (seq, pkt) in [(1u32, p1), (2u32, p2)] {
+                        let mut h = [0u8; SMP_HEADER_SIZE];
+                        SmpHeader::data(sid, pkt.len(), seq, INITIAL_SMP_WINDOW)
+                            .unwrap()
+                            .encode(&mut h);
+                        server.write_all(&h).await.unwrap();
+                        server.write_all(&pkt).await.unwrap();
+                    }
+                }
+                _ => unreachable!(),
+            }
+            server
+        });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        // Must resolve quickly (well below the 10s deadline even on stalled suffix!).
+        let res = tokio::time::timeout(Duration::from_secs(2), net.settle_smp_session(deadline))
+            .await
+            .expect("fatal scanner must retire immediately without waiting for timeout");
+
+        if case == "error16_then_done_attn_control" {
+            assert!(res.is_ok(), "{case}: {res:?}");
+            assert!(!mux.is_dead(), "{case}: class-16 control must stay live");
+            assert!(!mars.is_dead(), "{case}: class-16 control must stay live");
+        } else {
+            assert!(res.is_err(), "{case}: class-20 error must fail settlement");
+            assert!(
+                mux.is_dead(),
+                "{case}: class-20 error must retire mux immediately"
+            );
+            assert!(
+                net.smp_session_for_test().connection_retired(),
+                "{case}: session must flag connection_retired"
+            );
+            let sib = mars.admit_request(None, true, None, None).await;
+            assert!(
+                matches!(sib, Err(Error::ConnectionClosed(_))),
+                "{case}: sibling admission must fail immediately"
+            );
+            assert!(
+                mars.is_dead() && !mars.awaits_recovery(),
+                "{case}: driver must publish BrokenUnrecoverable"
+            );
+        }
+        server_task.abort();
+    }
+}
+
+/// Regression (Finding #7): when SMP chunk 1 holds a non-EOM TDS packet PLUS
+/// the second TDS packet's 8-byte header and its 1st payload byte (`00`),
+/// `drain_unparsed_inner` MUST NOT double-count that read-ahead `00` byte via
+/// tail reseeding and miss `DONE_SRVERROR` before accepting a later `DONE_ATTN`.
+#[tokio::test]
+async fn attention_drain_split_inside_second_tds_packet_payload_does_not_double_count_readahead() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for is_fatal in [true, false] {
+        let case = if is_fatal {
+            "fatal_srverror"
+        } else {
+            "nonfatal_done_error"
+        };
+        let (client_stream, mut server) = duplex(1024);
+        let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+        let mars = MarsConnection::new(
+            Arc::clone(&mux),
+            test_template(),
+            &create_test_negotiated_settings_internal(),
+            RecoveryContext::new(),
+        );
+        let mut net = mars.checkout_session().unwrap();
+        let sid = net.smp_session_for_test().sid();
+        let mut syn = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut syn).await.unwrap();
+
+        let mut req = tds_tabular_packet(b"q");
+        req[0] = PacketType::SqlBatch as u8;
+        net.send(&req).await.unwrap();
+        let _ = read_peer_frame(&mut server).await;
+
+        // 13-byte DONE token split across packet 1 (!EOM: first 3 bytes `FD, status_lo, status_hi`)
+        // and packet 2 (EOM: remaining 10 bytes starting with `00`).
+        let status = if is_fatal { 0x0102u16 } else { 0x0002u16 };
+        let done = tds_done_token(status, 0);
+        let mut pkt1 = tds_tabular_packet(&done[..3]);
+        pkt1[1] = 0x00; // !EOM
+        let pkt2 = tds_tabular_packet(&done[3..]);
+        // Chunk 1 = ALL of pkt1 + pkt2's 8-byte header + pkt2's 1st payload byte (`00`)!
+        let hdr_len = crate::io::packet_writer::PacketWriter::PACKET_HEADER_SIZE;
+        let mut chunk1 = pkt1;
+        chunk1.extend_from_slice(&pkt2[..hdr_len + 1]);
+        let chunk2 = pkt2[hdr_len + 1..].to_vec();
+
+        let mut h1 = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::data(sid, chunk1.len(), 1, INITIAL_SMP_WINDOW)
+            .unwrap()
+            .encode(&mut h1);
+        server.write_all(&h1).await.unwrap();
+        server.write_all(&chunk1).await.unwrap();
+        assert!(mux.see_arrived().await, "{case}");
+
+        // Read the 3 payload bytes of pkt1 so pkt2's header+1st byte are dequeued
+        // into `inbound_fatal_scanner` AND parked in `tds_read_buffer.pending_bytes`,
+        // then start a 4th read that compacts `tds_read_buffer` and returns `Pending`!
+        for _ in 0..3 {
+            let _ = crate::io::packet_reader::TdsPacketReader::read_byte(&mut net)
+                .await
+                .unwrap();
+        }
+        {
+            let fut = crate::io::packet_reader::TdsPacketReader::read_byte(&mut net);
+            tokio::pin!(fut);
+            assert!(futures::poll!(&mut fut).is_pending(), "{case}");
+        }
+
+        // Now settle via ATTENTION while server delivers chunk2 + DONE_ATTN!
+        let server_task = tokio::spawn(async move {
+            let _ = read_peer_frame(&mut server).await; // ATTENTION
+            let attn = tds_tabular_packet(&tds_done_token(0x0020, 0));
+            for (seq, bytes) in [(2u32, chunk2), (3u32, attn)] {
+                let mut h = [0u8; SMP_HEADER_SIZE];
+                SmpHeader::data(sid, bytes.len(), seq, INITIAL_SMP_WINDOW)
+                    .unwrap()
+                    .encode(&mut h);
+                server.write_all(&h).await.unwrap();
+                server.write_all(&bytes).await.unwrap();
+            }
+            server
+        });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let res = net.settle_smp_session(deadline).await;
+        if is_fatal {
+            assert!(
+                res.is_err(),
+                "{case}: split DONE_SRVERROR must fail ATTENTION drain"
+            );
+            assert!(
+                mux.is_dead(),
+                "{case}: split DONE_SRVERROR must retire mux immediately"
+            );
+            assert!(net.smp_session_for_test().connection_retired(), "{case}");
+            let sib = mars.admit_request(None, true, None, None).await;
+            assert!(matches!(sib, Err(Error::ConnectionClosed(_))), "{case}");
+            assert!(mars.is_dead() && !mars.awaits_recovery(), "{case}");
+        } else {
+            assert!(
+                res.is_ok(),
+                "{case}: nonfatal split DONE_ERROR + DONE_ATTN must succeed"
+            );
+            assert!(!mux.is_dead(), "{case}: nonfatal control must stay live");
+            assert!(!mars.is_dead(), "{case}: nonfatal control must stay live");
+        }
+        let _ = server_task.await;
+    }
+}
+
+/// Regression (`5112908163` + Finding #1): `MarsConnection::checkin_session`
+/// MUST retire a `NetworkTransport` whose `inbound_fatal_scanner` latched a
+/// class-20+ `ERROR` even when the reply was fully consumed (`SmpSettlement::Clean`),
+/// instead of caching it and erasing fatal history.
+#[tokio::test]
+async fn checkin_session_retires_consumed_fatal_error20_transport_instead_of_caching() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for class in [20u8, 16u8] {
+        let (client_stream, mut server) = duplex(1024);
+        let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+        let mars = MarsConnection::new(
+            Arc::clone(&mux),
+            test_template(),
+            &create_test_negotiated_settings_internal(),
+            RecoveryContext::new(),
+        );
+        let mut net = mars.checkout_session().unwrap();
+        let sid = net.smp_session_for_test().sid();
+        let mut syn = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut syn).await.unwrap();
+
+        let mut req = tds_tabular_packet(b"q");
+        req[0] = PacketType::SqlBatch as u8;
+        net.send(&req).await.unwrap();
+        let _ = read_peer_frame(&mut server).await;
+
+        let mut body = build_error_token_for_test(class);
+        body.extend_from_slice(&tds_done_token(0x0002, 0));
+        let pkt = tds_tabular_packet(&body);
+        let mut h = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::data(sid, pkt.len(), 1, INITIAL_SMP_WINDOW)
+            .unwrap()
+            .encode(&mut h);
+        server.write_all(&h).await.unwrap();
+        server.write_all(&pkt).await.unwrap();
+
+        for _ in 0..body.len() {
+            let _ = crate::io::packet_reader::TdsPacketReader::read_byte(&mut net)
+                .await
+                .unwrap();
+        }
+        crate::io::packet_reader::TdsPacketReader::note_response_done(&mut net);
+        assert_eq!(net.smp_settlement(), SmpSettlement::Clean, "class={class}");
+
+        mars.checkin_session(net);
+        if class >= 20 {
+            assert!(
+                mars.is_dead(),
+                "class={class}: must retire on checkin_session"
+            );
+            assert_eq!(mars.cached_session_count(), 0, "class={class}");
+        } else {
+            assert!(
+                !mars.is_dead(),
+                "class={class}: class-16 control stays live"
+            );
+            assert_eq!(mars.cached_session_count(), 1, "class={class}");
+        }
+    }
+}
+
+/// Regression (Finding #2): when a same-SID 8-byte `io.rx` prefix arrives
+/// *after* the outer lifecycle probe and `session_cache.push*` observes
+/// `Some(true)` inside the inner probe, contending `SmpReadCell` immediately
+/// after `push*` returns MUST still retire the shared connection (for both
+/// `checkin_session` and `checkin_client`) rather than re-probing to `None`.
+#[tokio::test]
+async fn inner_cache_push_preserves_positive_rx_probe_under_post_push_contention() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for (path, same_sid) in [
+        ("transport", true),
+        ("client", true),
+        ("transport", false),
+        ("client", false),
+    ] {
+        let case = format!("path={path} same_sid={same_sid}");
+        let (client_stream, mut server) = duplex(1024);
+        let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+        let mars = MarsConnection::new(
+            Arc::clone(&mux),
+            test_template(),
+            &create_test_negotiated_settings_internal(),
+            RecoveryContext::new(),
+        );
+        let other = mux.open_session().unwrap();
+        let mut syn = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut syn).await.unwrap();
+
+        let (target_sid, checkin_fn): (u16, Box<dyn FnOnce() + Send>) = if path == "transport" {
+            let net = mars.checkout_session().unwrap();
+            let sid = net.smp_session_for_test().sid();
+            server.read_exact(&mut syn).await.unwrap();
+            let mars = Arc::clone(&mars);
+            (sid, Box::new(move || mars.checkin_session(net)))
+        } else {
+            let op = mars.admit_request(None, true, None, None).await.unwrap();
+            let client = mars.build_admitted_client(&op).unwrap();
+            let sid = client
+                .transport
+                .as_network()
+                .unwrap()
+                .smp_session_for_test()
+                .sid();
+            server.read_exact(&mut syn).await.unwrap();
+            let mars = Arc::clone(&mars);
+            (
+                sid,
+                Box::new(move || {
+                    mars.checkin_client(client);
+                    drop(op);
+                }),
+            )
+        };
+
+        // Hold `session_cache` on a helper thread so the check-in thread passes
+        // the outer lifecycle probe (while `io.rx` is still EMPTY!) and blocks
+        // waiting on `session_cache` without holding a `MutexGuard` across `.await`.
+        let (cache_locked_tx, cache_locked_rx) = std::sync::mpsc::channel();
+        let (cache_unlock_tx, cache_unlock_rx) = std::sync::mpsc::channel::<()>();
+        let cache_holder = std::thread::spawn({
+            let mars = Arc::clone(&mars);
+            move || {
+                let _cache_guard = mars.session_cache.lock().unwrap();
+                cache_locked_tx.send(()).unwrap();
+                cache_unlock_rx.recv().unwrap();
+            }
+        });
+        cache_locked_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+
+        let (after_hit_tx, after_hit_rx) = std::sync::mpsc::channel();
+        let (after_rel_tx, after_rel_rx) = std::sync::mpsc::channel();
+        if same_sid {
+            *mars.after_cache_push_for_test.lock().unwrap() = Some(Box::new(move || {
+                let _ = after_hit_tx.send(());
+                let _ = after_rel_rx.recv_timeout(Duration::from_secs(5));
+            }));
+        }
+
+        let worker = std::thread::spawn(checkin_fn);
+        // Yield briefly so `worker` runs past the outer check and parks on `session_cache`.
+        std::thread::sleep(Duration::from_millis(30));
+
+        // Now write the 8-byte `io.rx` prefix AFTER the outer probe passed!
+        let prefix_sid = if same_sid { target_sid } else { other.sid() };
+        let mut data_hdr = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::data(prefix_sid, 21, 1, INITIAL_SMP_WINDOW)
+            .unwrap()
+            .encode(&mut data_hdr);
+        server.write_all(&data_hdr[..8]).await.unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while mux.probe_arrived() != crate::connection::transport::smp::ReuseProbe::Busy {
+            assert!(std::time::Instant::now() < deadline, "{case}");
+            tokio::task::yield_now().await;
+        }
+
+        // Release `session_cache`: inner `push*` runs and sees `Some(same_sid)`!
+        cache_unlock_tx.send(()).unwrap();
+        cache_holder.join().unwrap();
+
+        if same_sid {
+            after_hit_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("post-push hook must fire");
+            // Contend `SmpReadCell` right AFTER `push*` returns so any re-probe
+            // inside `handle_cache_push_outcome` would return `None`!
+            let cell = mux.read_cell().unwrap();
+            let _io_hold = cell.try_lock_io().unwrap();
+            after_rel_tx.send(()).unwrap();
+            worker.join().unwrap();
+            drop(_io_hold);
+            assert!(
+                mars.is_dead(),
+                "{case}: inner positive rx_probe must retire even under post-push I/O contention"
+            );
+        } else {
+            worker.join().unwrap();
+            assert!(!mars.is_dead(), "{case}: sibling-SID prefix must stay live");
+            assert_eq!(mars.cached_session_count(), 1, "{case}");
+        }
+    }
+}
+
+/// Regression (Finding #3): a truncated partial `DATA` frame buffered in `io.rx`
+/// MUST publish `BrokenUnrecoverable` (never `BrokenIdle`) on BOTH driver
+/// runtime shutdown (`SmpDriver::drop`) AND direct `mars.abort_transport()`,
+/// while clean empty-`io.rx` shutdown and direct abort still publish `BrokenIdle`.
+#[test]
+fn truncated_rx_prefix_retires_broken_unrecoverable_on_driver_shutdown_and_direct_abort() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for (trigger, with_truncated_rx) in [
+        ("driver_shutdown", true),
+        ("direct_abort", true),
+        ("driver_shutdown", false),
+        ("direct_abort", false),
+    ] {
+        let case = format!("trigger={trigger} with_truncated_rx={with_truncated_rx}");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (mars, _server_keep) = rt.block_on(async {
+            let (mars, mut server) = recoverable_mars();
+            let mux = Arc::clone(&mars.multiplexer.lock().unwrap());
+            let net = mars.checkout_session().unwrap();
+            let sid = net.smp_session_for_test().sid();
+            let mut syn = [0u8; SMP_HEADER_SIZE];
+            server.read_exact(&mut syn).await.unwrap();
+            mars.checkin_session(net);
+            assert_eq!(mars.cached_session_count(), 1, "{case}");
+
+            if with_truncated_rx {
+                let mut data_hdr = [0u8; SMP_HEADER_SIZE];
+                SmpHeader::data(sid, 21, 1, INITIAL_SMP_WINDOW)
+                    .unwrap()
+                    .encode(&mut data_hdr);
+                server.write_all(&data_hdr[..8]).await.unwrap();
+                while mux.probe_arrived() != crate::connection::transport::smp::ReuseProbe::Busy {
+                    tokio::task::yield_now().await;
+                }
+            }
+            (mars, server)
+        });
+
+        match trigger {
+            "driver_shutdown" => {
+                // Dropping the runtime drops `SmpDriver` without delivering peer EOF.
+                drop(rt);
+            }
+            "direct_abort" => {
+                mars.abort_transport();
+                drop(rt);
+            }
+            _ => unreachable!(),
+        }
+
+        if with_truncated_rx {
+            assert!(
+                mars.is_dead() && !mars.awaits_recovery(),
+                "{case}: buffered partial io.rx must publish BrokenUnrecoverable, not BrokenIdle"
+            );
+        } else {
+            assert!(
+                !mars.is_dead() && mars.awaits_recovery(),
+                "{case}: clean empty-io.rx failure must publish BrokenIdle"
+            );
+        }
+    }
+}
+
+/// Regression (Finding #4): per MS-TDS 2.2.7.9, `ENVCHANGE` subtype `0x0F`
+/// (`PromoteTransaction`) has outer `Length = 1` followed *outside* that length
+/// by an `L_VARBYTE` (4-byte length + DTC payload) + `0x00` old value. The
+/// scanner MUST NOT interpret DTC payload bytes containing an `ERROR(20)` pattern
+/// as TDS tokens, while still catching a genuine trailing `DONE_SRVERROR` at EOM.
+#[tokio::test]
+async fn envchange_0x0f_promote_transaction_does_not_misframe_scanner_into_false_fatal() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for trailing_srverror in [false, true] {
+        let case = if trailing_srverror {
+            "promote_txn_plus_real_done_srverror"
+        } else {
+            "promote_txn_embedded_error20_nonfatal"
+        };
+        let (client_stream, mut server) = duplex(1024);
+        let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+        let mars = MarsConnection::new(
+            Arc::clone(&mux),
+            test_template(),
+            &create_test_negotiated_settings_internal(),
+            RecoveryContext::new(),
+        );
+        let op = mars.admit_request(None, true, None, None).await.unwrap();
+        let client = mars.build_admitted_client(&op).unwrap();
+        let sid = client
+            .transport
+            .as_network()
+            .unwrap()
+            .smp_session_for_test()
+            .sid();
+        let mut syn = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut syn).await.unwrap();
+
+        let fake_err20 = build_error_token_for_test(20);
+        // MS-TDS 2.2.7.9 PromoteTransaction (0x0F):
+        // 0xE3 + Length=1 (0x01, 0x00) + Type=0x0F + L_VARBYTE(u32 len + payload) + OldValue=0x00.
+        // Use a valid 121-byte (0x00000079 LE) DTC payload so a broken walker
+        // that skips only Length=1 reads `[0x79, 0x00, 0x00, 0x00, 0x00]` as
+        // `RETURNSTATUS` and aligns straight onto the embedded `ERROR(20)` (`0xAA`)!
+        let mut dtc_payload = Vec::with_capacity(0x79);
+        dtc_payload.push(0x00);
+        dtc_payload.extend_from_slice(&fake_err20);
+        dtc_payload.resize(0x79, 0x00);
+        let mut body = vec![0xE3, 0x01, 0x00, 0x0F];
+        body.extend_from_slice(&(dtc_payload.len() as u32).to_le_bytes());
+        body.extend_from_slice(&dtc_payload);
+        body.push(0x00);
+        body.extend_from_slice(&tds_done_token(
+            if trailing_srverror { 0x0102 } else { 0x0000 },
+            0,
+        ));
+        let pkt = tds_tabular_packet(&body);
+        // Split across chunks right after the subtype byte!
+        let (p1, p2) = pkt.split_at(12);
+        for (seq, chunk) in [(1u32, p1), (2u32, p2)] {
+            let mut h = [0u8; SMP_HEADER_SIZE];
+            SmpHeader::data(sid, chunk.len(), seq, INITIAL_SMP_WINDOW)
+                .unwrap()
+                .encode(&mut h);
+            server.write_all(&h).await.unwrap();
+            server.write_all(chunk).await.unwrap();
+        }
+        let mut fin = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::fin(sid, 2, INITIAL_SMP_WINDOW).encode(&mut fin);
+        server.write_all(&fin).await.unwrap();
+        assert!(mux.see_arrived().await, "{case}");
+
+        mars.checkin_client(client);
+        drop(op);
+        assert_eq!(mars.is_dead(), trailing_srverror, "{case}");
+    }
+}
+
+/// Regression (Finding #5 / `5112584221`): multi-RPC prefixes beginning with
+/// `RETURNSTATUS` (`0x79`, MS-TDS 2.2.7.18) + `DONEPROC(MORE | RPC_IN_BATCH)`
+/// MUST keep the prefix walker active so a following `ERROR(20)` or non-terminal
+/// `DONEPROC(MORE | DONE_SRVERROR)` retires the shared connection across chunk
+/// splits, while `ERROR(16)` stays live.
+#[tokio::test]
+async fn returnstatus_and_non_terminal_done_srverror_in_multi_rpc_prefix_retire() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for case in [
+        "returnstatus_doneproc_error20",
+        "returnstatus_doneproc_error16_control",
+        "returnstatus_non_terminal_done_srverror_then_ok_done",
+    ] {
+        let (client_stream, mut server) = duplex(1024);
+        let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+        let mars = MarsConnection::new(
+            Arc::clone(&mux),
+            test_template(),
+            &create_test_negotiated_settings_internal(),
+            RecoveryContext::new(),
+        );
+        let op = mars.admit_request(None, true, None, None).await.unwrap();
+        let client = mars.build_admitted_client(&op).unwrap();
+        let sid = client
+            .transport
+            .as_network()
+            .unwrap()
+            .smp_session_for_test()
+            .sid();
+        let mut syn = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut syn).await.unwrap();
+
+        // RETURNSTATUS(0): 0x79 + 4-byte i32(0).
+        let mut body = vec![0x79, 0x00, 0x00, 0x00, 0x00];
+        let doneproc = |status: u16| {
+            let mut d = tds_done_token(status, 0);
+            d[0] = 0xFE; // DONEPROC
+            d
+        };
+        match case {
+            "returnstatus_doneproc_error20" => {
+                body.extend_from_slice(&doneproc(0x0081)); // MORE | RPC_IN_BATCH
+                body.extend_from_slice(&build_error_token_for_test(20));
+                body.extend_from_slice(&doneproc(0x0002)); // DONE_ERROR only (no SRVERROR)
+            }
+            "returnstatus_doneproc_error16_control" => {
+                body.extend_from_slice(&doneproc(0x0081));
+                body.extend_from_slice(&build_error_token_for_test(16));
+                body.extend_from_slice(&doneproc(0x0002));
+            }
+            "returnstatus_non_terminal_done_srverror_then_ok_done" => {
+                body.extend_from_slice(&doneproc(0x0181)); // MORE | RPC_IN_BATCH | DONE_SRVERROR
+                body.extend_from_slice(&tds_done_token(0x0000, 0)); // final DONE has NO SRVERROR!
+            }
+            _ => unreachable!(),
+        }
+        let pkt = tds_tabular_packet(&body);
+        // Split across chunks right inside RETURNSTATUS's 4-byte payload!
+        let (p1, p2) = pkt.split_at(11);
+        for (seq, chunk) in [(1u32, p1), (2u32, p2)] {
+            let mut h = [0u8; SMP_HEADER_SIZE];
+            SmpHeader::data(sid, chunk.len(), seq, INITIAL_SMP_WINDOW)
+                .unwrap()
+                .encode(&mut h);
+            server.write_all(&h).await.unwrap();
+            server.write_all(chunk).await.unwrap();
+        }
+        let mut fin = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::fin(sid, 2, INITIAL_SMP_WINDOW).encode(&mut fin);
+        server.write_all(&fin).await.unwrap();
+        assert!(mux.see_arrived().await, "{case}");
+
+        mars.checkin_client(client);
+        drop(op);
+        let expect_fatal = case != "returnstatus_doneproc_error16_control";
+        assert_eq!(mars.is_dead(), expect_fatal, "{case}");
+    }
+}
+
+/// Regression (Finding #6): `settle_carrier_guard` MUST retire the shared
+/// connection BEFORE publishing `ResetPhase::Idle` / waking waiting siblings
+/// whenever fatal evidence (`DONE_SRVERROR` or post-`COLMETADATA` `ERROR(20)`)
+/// is already buffered/queued after `ENVCHANGE 18` ACK — checked BEFORE
+/// `checkin_client` runs — while a nonfatal ACK control admits the sibling.
+#[tokio::test]
+async fn acked_reset_retires_before_waking_sibling_when_fatal_reply_already_buffered() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for case in [
+        "envchange18_plus_split_done_srverror",
+        "envchange18_plus_colmetadata_error20",
+        "envchange18_nonfatal_control",
+    ] {
+        let (client_stream, mut server) = duplex(1024);
+        let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+        let mars = MarsConnection::new(
+            Arc::clone(&mux),
+            test_template(),
+            &create_test_negotiated_settings_internal(),
+            RecoveryContext::new(),
+        );
+        mars.try_prepare_reset(false).unwrap();
+        let mut op = mars.admit_request(None, true, None, None).await.unwrap();
+        let mut client = mars.build_admitted_client(&op).unwrap();
+        let sid = client
+            .transport
+            .as_network()
+            .unwrap()
+            .smp_session_for_test()
+            .sid();
+        let mut syn = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut syn).await.unwrap();
+
+        let sibling_admit = tokio::spawn({
+            let mars = Arc::clone(&mars);
+            async move { mars.admit_request(None, true, None, None).await }
+        });
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!sibling_admit.is_finished(), "{case}");
+
+        // Send SQLBatch via real `TdsClient::execute` so `ENVCHANGE 18` is parsed
+        // and `mars_reset_was_acknowledged()` becomes true!
+        let server_task = tokio::spawn(async move {
+            let _ = read_peer_frame(&mut server).await; // SqlBatch carrying RESETCONNECTION
+            let envchange_18 = [0xE3, 0x03, 0x00, 0x12, 0x00, 0x00];
+            match case {
+                "envchange18_plus_split_done_srverror" => {
+                    // Packet 1: ENVCHANGE 18 + COLMETADATA (so `execute` returns Rows while
+                    // `DONE_SRVERROR` is already queued in packet 2!).
+                    let mut p1_body = envchange_18.to_vec();
+                    p1_body.extend_from_slice(&build_colmetadata_int4_for_test());
+                    let mut p1 = tds_tabular_packet(&p1_body);
+                    p1[1] = 0x00; // !EOM
+                    let p2 = tds_tabular_packet(&tds_done_token(0x0102, 0));
+                    for (seq, pkt) in [(1u32, p1), (2u32, p2)] {
+                        let mut h = [0u8; SMP_HEADER_SIZE];
+                        SmpHeader::data(sid, pkt.len(), seq, INITIAL_SMP_WINDOW)
+                            .unwrap()
+                            .encode(&mut h);
+                        server.write_all(&h).await.unwrap();
+                        server.write_all(&pkt).await.unwrap();
+                    }
+                }
+                "envchange18_plus_colmetadata_error20" => {
+                    let mut body = envchange_18.to_vec();
+                    body.extend_from_slice(&build_colmetadata_int4_for_test());
+                    body.extend_from_slice(&build_error_token_for_test(20));
+                    body.extend_from_slice(&tds_done_token(0x0002, 0));
+                    let pkt = tds_tabular_packet(&body);
+                    let mut h = [0u8; SMP_HEADER_SIZE];
+                    SmpHeader::data(sid, pkt.len(), 1, INITIAL_SMP_WINDOW)
+                        .unwrap()
+                        .encode(&mut h);
+                    server.write_all(&h).await.unwrap();
+                    server.write_all(&pkt).await.unwrap();
+                }
+                "envchange18_nonfatal_control" => {
+                    let mut body = envchange_18.to_vec();
+                    body.extend_from_slice(&build_colmetadata_int4_for_test());
+                    body.extend_from_slice(&tds_done_token(0x0000, 0));
+                    let pkt = tds_tabular_packet(&body);
+                    let mut h = [0u8; SMP_HEADER_SIZE];
+                    SmpHeader::data(sid, pkt.len(), 1, INITIAL_SMP_WINDOW)
+                        .unwrap()
+                        .encode(&mut h);
+                    server.write_all(&h).await.unwrap();
+                    server.write_all(&pkt).await.unwrap();
+                }
+                _ => unreachable!(),
+            }
+            server
+        });
+
+        client.execute("SELECT 1".to_string(), ()).await.unwrap();
+        let _server = server_task.await.unwrap();
+        assert!(mux.see_arrived().await, "{case}");
+        assert!(client.mars_reset_was_acknowledged(), "{case}");
+
+        // Settle the carrier guard WITHOUT calling `checkin_client` yet!
+        settle_carrier_guard(&mut client, &mut op.reset_guard);
+
+        let sib_res = tokio::time::timeout(Duration::from_secs(5), sibling_admit)
+            .await
+            .expect("sibling must resolve immediately after settle_carrier_guard")
+            .unwrap();
+        if case == "envchange18_nonfatal_control" {
+            assert!(
+                sib_res.is_ok(),
+                "{case}: nonfatal ACK must admit waiting sibling"
+            );
+            assert!(!mars.is_dead(), "{case}");
+        } else {
+            assert!(
+                matches!(sib_res, Err(Error::ConnectionClosed(_))),
+                "{case}: fatal buffered reply must reject sibling BEFORE checkin_client"
+            );
+            assert!(mars.is_dead(), "{case}");
+        }
+        mars.checkin_client(client);
+        drop(op);
+    }
+}
+
+/// Regression (Finding #8): after real `TdsClient::execute()` parses valid
+/// `COLMETADATA` and returns `Rows`, dropping/checking in the client with an
+/// unread `ERROR(class=20)` + `DONE_ERROR` (same EOM packet or split across
+/// packets) MUST retire the shared connection even with no active transaction,
+/// while `ERROR(class=16)` and a real binary `ROW (0xD1)` carrying an embedded
+/// `ERROR(20)` byte pattern stay live.
+#[tokio::test]
+async fn unread_error20_after_parsed_colmetadata_retires_while_real_row_payload_stays_live() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for case in [
+        "same_eom_error20",
+        "two_packet_error20",
+        "same_eom_error16_control",
+        "real_binary_row_embedded_error20_control",
+    ] {
+        let (client_stream, mut server) = duplex(1024);
+        let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+        let mars = MarsConnection::new(
+            Arc::clone(&mux),
+            test_template(),
+            &create_test_negotiated_settings_internal(),
+            RecoveryContext::new(),
+        );
+        let op = mars.admit_request(None, true, None, None).await.unwrap();
+        let mut client = mars.build_admitted_client(&op).unwrap();
+        let sid = client
+            .transport
+            .as_network()
+            .unwrap()
+            .smp_session_for_test()
+            .sid();
+        let mut syn = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut syn).await.unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let _ = read_peer_frame(&mut server).await;
+            match case {
+                "same_eom_error20" | "same_eom_error16_control" => {
+                    let class = if case == "same_eom_error20" { 20 } else { 16 };
+                    let mut body = build_colmetadata_int4_for_test();
+                    body.extend_from_slice(&build_error_token_for_test(class));
+                    body.extend_from_slice(&tds_done_token(0x0002, 0));
+                    let pkt = tds_tabular_packet(&body);
+                    let mut h = [0u8; SMP_HEADER_SIZE];
+                    SmpHeader::data(sid, pkt.len(), 1, INITIAL_SMP_WINDOW)
+                        .unwrap()
+                        .encode(&mut h);
+                    server.write_all(&h).await.unwrap();
+                    server.write_all(&pkt).await.unwrap();
+                }
+                "two_packet_error20" => {
+                    let mut p1 = tds_tabular_packet(&build_colmetadata_int4_for_test());
+                    p1[1] = 0x00; // !EOM
+                    let mut p2_body = build_error_token_for_test(20);
+                    p2_body.extend_from_slice(&tds_done_token(0x0002, 0));
+                    let p2 = tds_tabular_packet(&p2_body);
+                    for (seq, pkt) in [(1u32, p1), (2u32, p2)] {
+                        let mut h = [0u8; SMP_HEADER_SIZE];
+                        SmpHeader::data(sid, pkt.len(), seq, INITIAL_SMP_WINDOW)
+                            .unwrap()
+                            .encode(&mut h);
+                        server.write_all(&h).await.unwrap();
+                        server.write_all(&pkt).await.unwrap();
+                    }
+                }
+                "real_binary_row_embedded_error20_control" => {
+                    let mut body = build_colmetadata_bigvarbinary_for_test(100);
+                    body.extend_from_slice(&build_row_bigvarbinary_for_test(
+                        &build_error_token_for_test(20),
+                    ));
+                    body.extend_from_slice(&tds_done_token(0x0000, 0));
+                    let pkt = tds_tabular_packet(&body);
+                    let mut h = [0u8; SMP_HEADER_SIZE];
+                    SmpHeader::data(sid, pkt.len(), 1, INITIAL_SMP_WINDOW)
+                        .unwrap()
+                        .encode(&mut h);
+                    server.write_all(&h).await.unwrap();
+                    server.write_all(&pkt).await.unwrap();
+                }
+                _ => unreachable!(),
+            }
+            server
+        });
+
+        client.execute("SELECT 1".to_string(), ()).await.unwrap();
+        let _server = server_task.await.unwrap();
+        assert!(mux.see_arrived().await, "{case}");
+
+        // Abandon the open result set without reading rows!
+        mars.checkin_client(client);
+        drop(op);
+        let expect_fatal = matches!(case, "same_eom_error20" | "two_packet_error20");
+        assert_eq!(mars.is_dead(), expect_fatal, "{case}");
+    }
+}
+
+/// Regression (`5112908213`): after a validated MARS withdrawal (both parsed
+/// `withdraw_mars_sent_message` and unparsed `settle_smp_session` withdrawal),
+/// `carrier_disposition` MUST be detached (matching `ENVCHANGE 18` ACK) so a
+/// subsequent successful request followed by a clean zero-`DATA` peer `FIN`
+/// refusal on the same checkout does NOT poison shared state or retire an
+/// active sibling transaction.
+#[tokio::test]
+async fn withdrawal_detaches_carrier_disposition_so_later_clean_request_and_fin_preserve_active_txn()
+ {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (client_stream, mut server) = duplex(1024);
+    let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+    let mars = MarsConnection::new(
+        Arc::clone(&mux),
+        test_template(),
+        &create_test_negotiated_settings_internal(),
+        RecoveryContext::new(),
+    );
+    mars.try_prepare_reset(false).unwrap();
+    let mut op = mars.admit_request(None, true, None, None).await.unwrap();
+    let mut client = mars.build_admitted_client(&op).unwrap();
+    let sid = client
+        .transport
+        .as_network()
+        .unwrap()
+        .smp_session_for_test()
+        .sid();
+    let mut syn = [0u8; SMP_HEADER_SIZE];
+    server.read_exact(&mut syn).await.unwrap();
+
+    // 1. Send a partial (non-EOM) packet on the armed reset carrier via
+    //    `PacketWriter::suspend()` and perform a validated parsed withdrawal.
+    let mut pw = crate::io::packet_writer::PacketWriter::new(
+        PacketType::SqlBatch,
+        client.transport.as_writer(),
+        None,
+        None,
+    );
+    let (write_res, ()) = tokio::join!(pw.write_async(&[0x51u8; 4096]), async {
+        let _ = read_peer_frame(&mut server).await;
+    });
+    write_res.unwrap();
+    let suspended = pw.suspend();
+
+    let server_withdraw = tokio::spawn(async move {
+        let _ = read_peer_frame(&mut server).await; // EOM | IGNORE
+        let reply = tds_tabular_packet(&tds_done_token(0x0002, 0));
+        let mut h = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::data(sid, reply.len(), 1, INITIAL_SMP_WINDOW)
+            .unwrap()
+            .encode(&mut h);
+        server.write_all(&h).await.unwrap();
+        server.write_all(&reply).await.unwrap();
+        server
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    assert!(
+        client
+            .test_withdraw_suspended_with_deadline(suspended, Some(deadline))
+            .await,
+        "validated parsed withdrawal must succeed"
+    );
+    let mut server = server_withdraw.await.unwrap();
+    assert!(
+        !client
+            .transport
+            .as_network()
+            .unwrap()
+            .has_carrier_disposition(),
+        "validated withdrawal must detach carrier_disposition"
+    );
+    settle_carrier_guard(&mut client, &mut op.reset_guard);
+    // Clear the re-armed reset on a sibling so we can seed an active sibling txn.
+    let mut reset_op = mars.admit_request(None, true, None, None).await.unwrap();
+    reset_op.reset_guard.as_mut().unwrap().mark_acknowledged();
+    drop(reset_op);
+    mars.txn_state
+        .lock()
+        .unwrap()
+        .apply_envchange(EnvChangeTokenSubType::BeginTransaction, 0, 0x55AA, true)
+        .unwrap();
+
+    // 2. Run a subsequent clean request/reply on the SAME checkout (if
+    //    `carrier_disposition` were still attached, this would re-set `dirty_inbound`!).
+    let server_clean = tokio::spawn(async move {
+        let _ = read_peer_frame(&mut server).await; // SELECT 1
+        let reply = tds_tabular_packet(&tds_done_token(0x0000, 0));
+        let mut h = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::data(sid, reply.len(), 2, INITIAL_SMP_WINDOW)
+            .unwrap()
+            .encode(&mut h);
+        server.write_all(&h).await.unwrap();
+        server.write_all(&reply).await.unwrap();
+        server
+    });
+    client.execute("SELECT 1".to_string(), ()).await.unwrap();
+    let mut server = server_clean.await.unwrap();
+
+    // 3. Peer sends a clean FIN-only close before the next request starts.
+    let mut fin = [0u8; SMP_HEADER_SIZE];
+    SmpHeader::fin(sid, 2, INITIAL_SMP_WINDOW).encode(&mut fin);
+    server.write_all(&fin).await.unwrap();
+    assert!(mux.see_arrived().await);
+
+    let err = client
+        .execute("SELECT 2".to_string(), ())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::ConnectionClosed(_)));
+
+    mars.checkin_client(client);
+    drop(op);
+    assert!(
+        !mars.is_dead(),
+        "clean FIN after post-withdrawal request must preserve active sibling txn"
+    );
+    assert_eq!(mars.txn_state.lock().unwrap().descriptor(), 0x55AA);
 }

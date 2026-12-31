@@ -337,6 +337,15 @@ impl SmpMultiplexer {
     /// Synchronously aborts the physical transport without awaiting graceful
     /// shutdown, including while the driver is blocked writing a frame.
     pub(crate) fn abort(&self) {
+        let has_undispatched_rx = self.shared.rx_non_empty()
+            || self
+                .io
+                .upgrade()
+                .and_then(|cell| cell.try_lock_io().map(|io| !io.rx().is_empty()))
+                .unwrap_or(false);
+        if has_undispatched_rx {
+            self.shared.note_truncated_rx_on_failure();
+        }
         self.shared.mark_dead(FatalSmpError::Closed(
             "SMP transport connection aborted".to_string(),
         ));

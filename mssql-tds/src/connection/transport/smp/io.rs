@@ -423,11 +423,13 @@ fn read_held(
                     {
                         io.rx.advance(SMP_HEADER_SIZE);
                         let payload = io.rx.split_to(header.payload_len()).freeze();
+                        shared.set_rx_non_empty(!io.rx.is_empty());
                         dispatch_frame(shared, header, FramePayload::Taken(payload), own)
                     } else {
                         let payload = FramePayload::Buffered(&io.rx[SMP_HEADER_SIZE..frame_len]);
                         let dispatched = dispatch_frame(shared, header, payload, own);
                         io.rx.advance(frame_len);
+                        shared.set_rx_non_empty(!io.rx.is_empty());
                         dispatched
                     };
                     match dispatched {
@@ -465,6 +467,7 @@ fn read_held(
                 return InlineRead::Stopped;
             }
             Poll::Ready(Ok(_)) => {
+                shared.set_rx_non_empty(!io.rx.is_empty());
                 read_pending_charge = true;
             }
             Poll::Ready(Err(err)) if err.kind() == ErrorKind::Interrupted => {
