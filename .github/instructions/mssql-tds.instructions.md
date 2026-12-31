@@ -372,7 +372,8 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   completed parameter sets as well as the failing set's), without changing each exit's recovery
   policy; test the count per exit with ERRORs in a completed set, in the failing set, in both and
   in neither, driving read and side-effect failures separately (a malformed token fails the read,
-  a well-formed but rejected one the side effect) at each nesting level. Find the consumers by listing every production
+  a well-formed but rejected one the side effect) at each nesting level, with the failing set's
+  ERROR delivered at that level so the nested drain's collector is the one counted. Find the consumers by listing every production
   `next_response_token` and `receive_token` loop, not by name: a reader called something other
   than "drain" escapes a sweep by name. Then check each `?` and early `return` in it, including
   ENVCHANGE and SESSIONSTATE side effects and an unexpected-token arm, unless the caller keeps the

@@ -1183,8 +1183,18 @@ async fn prepared_batch_drain_failure_counts_errors_from_completed_sets() {
                     DoneStatus::RPC_IN_BATCH
                 };
                 tokens.extend(tail_done_bytes(TokenType::DoneProc, first_status));
-                if current_error {
-                    tokens.extend(error_token_bytes(50002, 16, "second set"));
+                // Inside a row set, the failing set's ERROR arrives after a
+                // row, so the nested drain has to collect it.
+                let in_row_set = matches!(
+                    exit,
+                    Exit::Failure {
+                        in_row_set: true,
+                        ..
+                    }
+                );
+                let current_error_token = error_token_bytes(50002, 16, "second set");
+                if current_error && !in_row_set {
+                    tokens.extend_from_slice(&current_error_token);
                 }
                 let current_flag = if current_error {
                     DoneStatus::ERROR
@@ -1199,6 +1209,9 @@ async fn prepared_batch_drain_failure_counts_errors_from_completed_sets() {
                         if in_row_set {
                             tokens.extend(colmetadata_single_int_bytes("a"));
                             tokens.extend(row_int_bytes(1));
+                            if current_error {
+                                tokens.extend_from_slice(&current_error_token);
+                            }
                         }
                         tokens.extend(packet_size_change(if rejected { "8192" } else { "x" }));
                         tokens.extend(tail_done_bytes(TokenType::DoneProc, current_flag));
