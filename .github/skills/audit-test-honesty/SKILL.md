@@ -385,8 +385,11 @@ closes a way such a test passed with the guard reverted.
   `close_query()` first when the rejection leaves the batch open. Add a leg that withholds the
   fixture bytes a cleanup call could fail on, so it meets the dropped stream (smell 10).
 - **Reuse controls.** Send the follow-up's reply only after the peer reads the follow-up as a whole
-  message and asserts it is that request (packet type, ALL_HEADERS, request body; payloads joined
-  without continuation headers), never preloaded. Put a token only that reply carries (a
+  message and asserts it is a request the server would execute (packet type, no IGNORE bit,
+  ALL_HEADERS wholly in the first packet, request body; payloads joined without continuation
+  headers), never preloaded. A shared wire-oracle helper gets fixtures of its own: a valid split,
+  each malformed shape it must reject, and a multi-packet message followed by the next one, each
+  with the writer dropped so a parser that misses EOM fails at EOF instead of hanging. Put a token only that reply carries (a
   distinctive INFO) before its DONE and assert the client received it: any leftover DONE,
   DONE_ATTN included, satisfies a success status. Mutant: change the follow-up's request type on
   the wire; the peer must fail.
@@ -407,7 +410,10 @@ closes a way such a test passed with the guard reverted.
 - **Falsify** by removing the retire call at each site, replacing it with an unconditional
   `abort_transport()`, a dead-flag-only mutant, and flipping the precedence.
 - **Process.** When a gate changes, rewrite its comment as one rule rather than appending a clause
-  that contradicts it. When a merge widens a rule, re-run its sweep over the branch's own tests.
+  that contradicts it. Describe a settlement contract by the outcome that settles it and name
+  every path that does not (never sent, never acknowledged, acknowledged with a failed tail),
+  not by whether an acknowledgement arrived. When a merge widens a rule, re-run its sweep over
+  the branch's own tests.
 
 ## Falsification protocol
 

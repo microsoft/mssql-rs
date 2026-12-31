@@ -62,9 +62,10 @@ pub(crate) async fn read_tds_message<R: AsyncRead + Unpin>(peer: &mut R) -> Vec<
 /// Reads one transaction-manager message and returns its request body after
 /// ALL_HEADERS (MS-TDS 2.2.6.9): RequestType, then RequestPayload. A peer that
 /// answers a follow-up checks it with this, so a stray message cannot receive
-/// the follow-up's reply. Every packet must be a transaction-manager packet;
-/// their payloads are joined without headers, and ALL_HEADERS must be exactly
-/// one transaction descriptor header (MS-TDS 2.2.5.3, 2.2.5.3.2).
+/// the follow-up's reply. Every packet must be a transaction-manager packet
+/// without IGNORE, which the server discards (MS-TDS 2.2.3.1.2); their payloads
+/// are joined without headers. ALL_HEADERS must lie wholly in the first packet
+/// and be exactly one transaction descriptor header (MS-TDS 2.2.5.3, 2.2.5.3.2).
 pub(crate) async fn read_transaction_manager_request<R: AsyncRead + Unpin>(
     peer: &mut R,
 ) -> Vec<u8> {
@@ -80,24 +81,32 @@ pub(crate) async fn read_transaction_manager_request<R: AsyncRead + Unpin>(
             PacketType::TransactionManager as u8,
             "expected a transaction-manager packet, got header {header:?}"
         );
+        assert_eq!(
+            header[1] & PacketStatusFlags::Ignore as u8,
+            0,
+            "the server discards a packet marked IGNORE: header {header:?}"
+        );
         let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
         assert!(
             length >= 8,
             "packet length {length} is shorter than its header"
         );
+        let first_packet = payload.is_empty();
         let body = payload.len();
         payload.resize(body + length - 8, 0);
         peer.read_exact(&mut payload[body..])
             .await
             .expect("the stream ended mid-packet");
+        if first_packet {
+            assert!(
+                payload.len() >= ALL_HEADERS_LENGTH,
+                "the first packet does not carry ALL_HEADERS: {payload:?}"
+            );
+        }
         if header[1] & PacketStatusFlags::Eom as u8 != 0 {
             break;
         }
     }
-    assert!(
-        payload.len() >= ALL_HEADERS_LENGTH,
-        "the request has no ALL_HEADERS: {payload:?}"
-    );
     assert_eq!(
         (
             LittleEndian::read_u32(&payload[0..4]),
@@ -426,18 +435,19 @@ mod tests {
     async fn read_request_from(packets: &[Vec<u8>]) -> Vec<u8> {
         let (mut client, mut peer) = duplex(1024);
         client.write_all(&packets.concat()).await.unwrap();
+        // Dropped so a read past the fixture fails at EOF rather than hanging.
+        drop(client);
         read_transaction_manager_request(&mut peer).await
     }
 
-    #[tokio::test]
-    async fn transaction_manager_request_joins_split_payloads_without_headers() {
+    fn split_save_request(at: usize) -> [Vec<u8>; 2] {
         let message = [
             transaction_descriptor_headers(),
             save_transaction_request("point"),
         ]
         .concat();
-        let (first, second) = message.split_at(17);
-        let packets = [
+        let (first, second) = message.split_at(at);
+        [
             TestPacketBuilder::new(PacketType::TransactionManager)
                 .continuation()
                 .append_bytes(first)
@@ -445,15 +455,52 @@ mod tests {
             TestPacketBuilder::new(PacketType::TransactionManager)
                 .append_bytes(second)
                 .build(),
-        ];
+        ]
+    }
+
+    #[tokio::test]
+    async fn transaction_manager_request_joins_split_payloads_without_headers() {
+        // Split inside the request body, after ALL_HEADERS and RequestType.
         assert_eq!(
-            read_request_from(&packets).await,
+            read_request_from(&split_save_request(24)).await,
             save_transaction_request("point")
         );
     }
 
     #[tokio::test]
-    #[should_panic(expected = "the request has no ALL_HEADERS")]
+    #[should_panic(expected = "the first packet does not carry ALL_HEADERS")]
+    async fn transaction_manager_request_with_split_all_headers_is_rejected() {
+        read_request_from(&split_save_request(17)).await;
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "the server discards a packet marked IGNORE")]
+    async fn transaction_manager_request_marked_ignore_is_rejected() {
+        let mut packet = TestPacketBuilder::new(PacketType::TransactionManager)
+            .append_bytes(&transaction_descriptor_headers())
+            .append_bytes(&save_transaction_request("point"))
+            .build();
+        packet[1] |= PacketStatusFlags::Ignore as u8;
+        read_request_from(&[packet]).await;
+    }
+
+    #[tokio::test]
+    async fn tds_message_spans_packets_through_eom() {
+        // A two-packet SQL batch ("ab" as UTF-16), then a standalone ATTENTION.
+        let mut bytes = vec![
+            0x01, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x01, 0x00, b'a', 0x00, //
+            0x01, 0x01, 0x00, 0x0a, 0x00, 0x00, 0x02, 0x00, b'b', 0x00,
+        ];
+        bytes.extend_from_slice(&ATTENTION_PACKET);
+        let (mut client, mut peer) = duplex(1024);
+        client.write_all(&bytes).await.unwrap();
+        drop(client);
+        assert_eq!(read_tds_message(&mut peer).await, bytes[..20]);
+        assert_eq!(read_tds_message(&mut peer).await, ATTENTION_PACKET);
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "the first packet does not carry ALL_HEADERS")]
     async fn transaction_manager_request_without_all_headers_is_rejected() {
         let packet = TestPacketBuilder::new(PacketType::TransactionManager)
             .append_bytes(&GET_DTC_ADDRESS_REQUEST)
