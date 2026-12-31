@@ -17,9 +17,10 @@ use mssql_tds::error::Error as TdsError;
 use mssql_tds::message::parameters::rpc_parameters::RpcParameter;
 
 use super::exec_common::{
-    BoundParamSet, ParamsWithDae, build_named_params, build_named_params_for_row, claim_connection,
-    deduct_query_timeout, fail_with_tds, finish_execute_with_param_warning, park_dae_client,
-    park_deferred_dae, publish_scalar_processed, query_timeout_expired_error, return_client_idle,
+    BoundParamSet, ParamsWithDae, build_named_params, build_named_params_for_row,
+    build_positional_params, claim_connection, deduct_query_timeout, fail_with_tds,
+    finish_execute_with_param_warning, park_dae_client, park_deferred_dae,
+    publish_scalar_processed, query_timeout_expired_error, return_client_idle,
     snapshot_bound_params,
 };
 use super::sqlstate::*;
@@ -1261,6 +1262,53 @@ fn stage_execution_with_dimensions(
     }
 }
 
+/// The most markers a prepared procedure call may carry. msodbcsql prepares a
+/// `{call}` through `sp_prepexecrpc` only while `cparam` (every marker,
+/// including a `{? = call}` status marker) is at most `MAXPROCPARAMS_SHILOH - 2`
+/// (`sqlccmd.cpp:1983-1987`), leaving two of SQL Server's 2100 RPC parameters
+/// for `@handle` and the procedure name.
+const PROCEDURE_CALL_MAX_MARKERS: usize = 2098;
+
+/// Whether a canonical call to `name` with `marker_count` markers can be
+/// prepared as an RPC. Numbered procedures (`p;2`) and names longer than the
+/// `nvarchar(4000)` argument keep the `EXEC` text.
+fn procedure_call_eligible(name: &str, marker_count: usize) -> bool {
+    marker_count <= PROCEDURE_CALL_MAX_MARKERS
+        && !name.is_empty()
+        && !name.contains(';')
+        && name.encode_utf16().count() <= 4000
+}
+
+/// Makes the plan an RPC procedure call (`sp_prepexecrpc`) or `EXEC` text
+/// (`sp_prepexec`) to match this execute, keeping its text. Switching orphans
+/// the old handle, which the next prepare's `@handle` drops: SQL Server drops a
+/// batch handle from `sp_prepexecrpc` and a procedure handle from `sp_prepexec`
+/// alike.
+fn select_prepared_route(stmt_state: &mut StmtState, procedure: bool) {
+    let Some(plan) = stmt_state.prepared.as_ref() else {
+        return;
+    };
+    if plan.stmt.procedure_name().is_some() == procedure {
+        return;
+    }
+    stmt_state.orphan_prepared_handle();
+    let Some(plan) = stmt_state.prepared.as_mut() else {
+        return;
+    };
+    let sql = plan.stmt.sql().to_owned();
+    let name = procedure
+        .then(|| {
+            plan.escape_translation
+                .as_ref()
+                .and_then(|translation| translation.procedure.clone())
+        })
+        .flatten();
+    plan.stmt = match name {
+        Some(name) => PreparedStatement::procedure(name, sql),
+        None => PreparedStatement::new(sql),
+    };
+}
+
 /// Brings the plan's text in line with this execute's escape-translation
 /// inputs, translating only when they differ from those that produced it.
 fn sync_escape_translation(stmt_state: &mut StmtState) -> Result<(), SqlReturn> {
@@ -1305,9 +1353,15 @@ fn sync_escape_translation(stmt_state: &mut StmtState) -> Result<(), SqlReturn> 
                 }
             };
             let returns_status = call.as_ref().is_some_and(|call| call.returns_status);
+            let procedure = call
+                .filter(super::escape::CallSite::is_rpc_eligible)
+                .map(|call| call.proc_name);
             #[cfg(test)]
             tests::after_escape_translation();
-            (returns_status, Some((sql, marker_count, output_flags)))
+            (
+                returns_status,
+                Some((sql, marker_count, output_flags, procedure)),
+            )
         }
     };
     // A hit cannot fail this: the key is stored only after it passed, and an
@@ -1326,7 +1380,7 @@ fn sync_escape_translation(stmt_state: &mut StmtState) -> Result<(), SqlReturn> 
             Some(_) => {}
         }
     }
-    let Some((sql, marker_count, output_flags)) = translation else {
+    let Some((sql, marker_count, output_flags, procedure)) = translation else {
         return Ok(());
     };
     let changed = sql != plan.stmt.sql();
@@ -1338,11 +1392,12 @@ fn sync_escape_translation(stmt_state: &mut StmtState) -> Result<(), SqlReturn> 
             plan.stmt = PreparedStatement::new(sql);
             plan.marker_count = marker_count;
         }
-        plan.escape_translation = Some(EscapeTranslation {
+        plan.escape_translation = Some(Box::new(EscapeTranslation {
             noscan,
             output_flags,
             returns_status,
-        });
+            procedure,
+        }));
     }
     Ok(())
 }
@@ -1568,6 +1623,10 @@ fn stage_execution_claimed(
             active_rows.push(row);
         }
 
+        // Arrays run the EXEC text through `sp_prepare` + batched `sp_execute`;
+        // msodbcsql turns its `sp_prepexecrpc` route off for them as well
+        // (`sqlccmd.cpp:2026-2028`).
+        select_prepared_route(&mut stmt_state, false);
         let Some(prepared) = stmt_state.prepared.take() else {
             error!("SQLExecute: prepared plan disappeared during array staging");
             post_diag(&mut stmt_state, ERR_FUNCTION_SEQUENCE);
@@ -1605,12 +1664,50 @@ fn stage_execution_claimed(
     // streaming path; otherwise, go through the normal prepared-execute path.
     publish_scalar_processed(&header);
     let bind_offset = unsafe { header.bind_offset() };
+    let translation = stmt_state
+        .prepared
+        .as_ref()
+        .and_then(|plan| plan.escape_translation.as_ref());
+    let returns_status = translation.is_some_and(|translation| translation.returns_status);
+    let procedure_candidate = translation
+        .and_then(|translation| translation.procedure.as_deref())
+        .is_some_and(|name| procedure_call_eligible(name, marker_count))
+        && !stmt_state.bound_params[..marker_count.min(stmt_state.bound_params.len())]
+            .iter()
+            .flatten()
+            .any(|bound| bound.param.sql_type == crate::api::odbc_types::SQL_SS_TABLE);
+    // A procedure call goes out by position, with the `{? = call}` status
+    // binding left off: the RETURNSTATUS token carries it. Data-at-execution
+    // keeps the EXEC text path, which streams; only the builder knows whether
+    // a value is streamed, so it decides.
+    // One expression yields the set so the common path destructures the
+    // builder's result in place, with no intermediate `Option` to move through.
+    let mut use_procedure = false;
     let ParamsWithDae {
         params,
         dae_params,
         tvp_row_counts,
         fractional_truncated,
-    } = unsafe { build_named_params(&mut stmt_state, marker_count, bind_offset, "SQLExecute") }?;
+    } = if procedure_candidate
+        && let positional = unsafe {
+            build_positional_params(
+                &mut stmt_state,
+                marker_count,
+                usize::from(returns_status),
+                true,
+                bind_offset,
+                "SQLExecute",
+            )
+        }?
+        && positional.dae_params.is_empty()
+    {
+        use_procedure = true;
+        positional
+    } else {
+        unsafe { build_named_params(&mut stmt_state, marker_count, bind_offset, "SQLExecute") }?
+    };
+    select_prepared_route(&mut stmt_state, use_procedure);
+    stmt_state.call_returns_status = use_procedure && returns_status;
 
     // All fallible validation passed: move the prepared plan out (written
     // back after the execute) and take any orphaned handle for piggyback drop.
@@ -1829,8 +1926,12 @@ mod tests {
         let stmt = unsafe { handle_from_raw::<StmtHandle>(raw) };
         let mut state = stmt.inner.lock().unwrap();
         state.pending_unprepare = None;
-        let plan = state.prepared.as_mut().unwrap();
-        plan.stmt = PreparedStatement::materialized_for_test(plan.stmt.sql(), id);
+        state
+            .prepared
+            .as_mut()
+            .unwrap()
+            .stmt
+            .materialize_for_test(id);
     }
 
     fn stage_and_restore_plan(raw: SqlHandle) -> (Option<StatementId>, Option<StatementId>) {
@@ -2695,6 +2796,173 @@ mod tests {
         set_noscan(h.stmt, SQL_NOSCAN_ON);
         assert_eq!(stage_and_restore_plan(h.stmt), (Some(id), None));
         assert_eq!(escape_translations() - before, 1);
+    }
+
+    /// The staged statement's route, its argument names, and whether the
+    /// status binding is answered from RETURNSTATUS.
+    fn staged_route(raw: SqlHandle) -> (Option<String>, Vec<String>, bool) {
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(raw) };
+        let (staging, _) = stage_execution(stmt).unwrap_or_else(|rc| {
+            panic!(
+                "staging returned {rc}: {:?}",
+                stmt.inner.lock().unwrap().diag_records
+            )
+        });
+        let ExecutionStaging::Ready(execution) = staging else {
+            panic!("expected scalar staging");
+        };
+        let names = execution
+            .named_params
+            .iter()
+            .map(|param| param.name_for_test().unwrap_or_default())
+            .collect();
+        let procedure = execution.prepared.stmt.procedure_name().map(str::to_owned);
+        let mut state = stmt.inner.lock().unwrap();
+        let returns_status = state.call_returns_status;
+        state.prepared = Some(execution.prepared);
+        state.pending_unprepare = execution.orphaned;
+        state.clear_state(STMT_STATE_EXEC_STARTED);
+        (procedure, names, returns_status)
+    }
+
+    /// A canonical call of plain markers prepares as an RPC (`sp_prepexecrpc`),
+    /// msodbcsql's route for a prepared `{call}` (`sqlccmd.cpp:1980-2010`).
+    /// The `{? = call}` status binding is not an argument: RETURNSTATUS answers
+    /// it, and the arguments keep their ODBC ordinals as names so their
+    /// returned outputs find their bindings.
+    #[test]
+    fn eligible_call_prepares_as_a_procedure_rpc() {
+        use crate::api::odbc_types::SQL_PARAM_OUTPUT;
+
+        let h = TestHandles::with_env_dbc_stmt();
+        h.mark_dbc_connected();
+        let (mut a, mut b) = (1, 2);
+        prepare_text(h.stmt, "{call dbo.p(?, ?)}");
+        bind_int_param(h.stmt, 1, SQL_PARAM_INPUT, &mut a);
+        bind_int_param(h.stmt, 2, SQL_PARAM_OUTPUT, &mut b);
+        assert_eq!(
+            staged_route(h.stmt),
+            (
+                Some("dbo.p".to_string()),
+                vec!["@P1".to_string(), "@P2".to_string()],
+                false
+            )
+        );
+
+        prepare_text(h.stmt, "{? = call p(?)}");
+        bind_int_param(h.stmt, 1, SQL_PARAM_OUTPUT, &mut a);
+        bind_int_param(h.stmt, 2, SQL_PARAM_INPUT, &mut b);
+        assert_eq!(
+            staged_route(h.stmt),
+            (Some("p".to_string()), vec!["@P2".to_string()], true)
+        );
+    }
+
+    /// Shapes that cannot travel as procedure arguments keep the EXEC text
+    /// through `sp_prepexec`, with every binding named and sent.
+    #[test]
+    fn other_statements_keep_the_exec_text_route() {
+        let h = TestHandles::with_env_dbc_stmt();
+        h.mark_dbc_connected();
+        let mut value = 1;
+        for sql in [
+            "{call p(@a = ?)}",
+            "{call p(?, 1)}",
+            "{call p(?, DEFAULT)}",
+            "{call p;2(?)}",
+            "{call p(?)}; SELECT 1",
+            "SELECT ?",
+        ] {
+            prepare_text(h.stmt, sql);
+            bind_int_param(h.stmt, 1, SQL_PARAM_INPUT, &mut value);
+            let (procedure, names, returns_status) = staged_route(h.stmt);
+            assert_eq!(procedure, None, "{sql}");
+            assert_eq!(names, vec!["@P1".to_string()], "{sql}");
+            assert!(!returns_status, "{sql}");
+        }
+    }
+
+    #[test]
+    fn procedure_calls_are_limited_like_msodbcsql() {
+        assert!(procedure_call_eligible("p", PROCEDURE_CALL_MAX_MARKERS));
+        assert!(!procedure_call_eligible(
+            "p",
+            PROCEDURE_CALL_MAX_MARKERS + 1
+        ));
+        assert!(procedure_call_eligible(&"p".repeat(4000), 0));
+        assert!(!procedure_call_eligible(&"p".repeat(4001), 0));
+        assert!(!procedure_call_eligible("", 0));
+        assert!(!procedure_call_eligible("p;2", 0));
+    }
+
+    /// Data-at-execution streams, which only the EXEC text route does, so a
+    /// DAE binding moves the plan there, orphaning the procedure handle, and a
+    /// later materialized binding moves it back. Arrays run the EXEC text too.
+    #[test]
+    fn dae_and_arrays_move_a_procedure_plan_to_the_exec_text() {
+        let h = TestHandles::with_env_dbc_stmt();
+        h.mark_dbc_connected();
+        prepare_text(h.stmt, "{call p(?)}");
+        let mut values = [7, 8];
+        bind_int_param(h.stmt, 1, SQL_PARAM_INPUT, &mut values[0]);
+        assert_eq!(staged_route(h.stmt).0.as_deref(), Some("p"));
+        let id = StatementId::from_raw_for_test(42);
+        materialize_current_plan(h.stmt, id);
+        assert_eq!(stage_and_restore_plan(h.stmt), (Some(id), None));
+
+        let mut indicator: SqlLen = SQL_DATA_AT_EXEC;
+        assert_eq!(
+            unsafe {
+                sql_bind_parameter(
+                    h.stmt,
+                    1,
+                    SQL_PARAM_INPUT,
+                    SQL_C_CHAR,
+                    SQL_VARCHAR,
+                    10,
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut indicator,
+                )
+            },
+            SQL_SUCCESS
+        );
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let (staging, _) = stage_execution(stmt).unwrap_or_else(|rc| {
+            panic!(
+                "DAE staging {rc}: {:?}",
+                stmt.inner.lock().unwrap().diag_records
+            )
+        });
+        let ExecutionStaging::NeedData(execution) = staging else {
+            panic!("expected NeedData staging");
+        };
+        assert_eq!(execution.prepared.stmt.procedure_name(), None);
+        assert_eq!(
+            execution.orphaned,
+            Some(id),
+            "the procedure handle is released"
+        );
+        {
+            let mut state = stmt.inner.lock().unwrap();
+            state.prepared = Some(execution.prepared);
+            state.pending_unprepare = None;
+            state.clear_state(STMT_STATE_EXEC_STARTED);
+        }
+
+        bind_int_param(h.stmt, 1, SQL_PARAM_INPUT, &mut values[0]);
+        assert_eq!(staged_route(h.stmt).0.as_deref(), Some("p"));
+        let id = StatementId::from_raw_for_test(43);
+        materialize_current_plan(h.stmt, id);
+
+        set_array_size(h.apd(), 2);
+        let (staging, _) = stage_execution(stmt).expect("array staging");
+        let ExecutionStaging::Batch(batch) = staging else {
+            panic!("expected array staging");
+        };
+        assert_eq!(batch.prepared.stmt.procedure_name(), None);
+        assert_eq!(batch.orphaned, Some(id));
     }
 
     fn bind_null_cached_value(

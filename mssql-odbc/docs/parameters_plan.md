@@ -1044,12 +1044,11 @@ consumer reachability has not been assessed.
   `{[? =] call proc(…)}` whose arguments are all plain markers and none is
   data-at-execution (`CallSite::is_rpc_eligible`, `api/exec_direct.rs`); named
   arguments, `DEFAULT`, literals and the streaming paths take the translated
-  `EXEC` text. What remains is msodbcsql's `PREP_EXEC_RPC_CALL` optimization:
-  `SQLPrepare` discards the call site (`api/prepare.rs`), so the prepared route
-  re-executes `EXEC proc @P1,…` through `sp_prepexec` instead of preparing the
-  call as an RPC - `RpcProcs::PrepExecRpc` exists in
-  `mssql-tds/src/message/rpc.rs` with no ODBC caller, and is out of scope in
-  `odbc-escape-sequences-plan.md` §10. That same discard leaves it unverified
-  whether a prepared canonical call needs its own single-row guard: parameter
-  arrays are refused for every `SQLExecDirect` statement pending AB#47939
-  (`sqlccmd.cpp:3192-3199`), not by a call-specific check.
+  `EXEC` text. `SQLExecute` now matches msodbcsql's `PREP_EXEC_RPC_CALL`
+  (AB#52253): an eligible call prepares through `sp_prepexecrpc` (procedure id
+  14) and re-executes its handle through `sp_execute`, its arguments by
+  position and a `{? = call}` status answered from RETURNSTATUS
+  (`select_prepared_route`, `api/execute.rs`). The text route stays for the
+  shapes msodbcsql also excludes (parameter arrays, more than 2098 markers)
+  and for data-at-execution, table-valued parameters and numbered procedures
+  (`p;2`), which msodbcsql sends as RPCs.

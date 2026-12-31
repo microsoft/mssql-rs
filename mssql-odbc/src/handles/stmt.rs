@@ -1962,17 +1962,24 @@ pub(crate) struct PreparedPlan {
     /// Only `SQLExecute` sets it, after it has installed that translation as
     /// `stmt`; a new plan starts without it, and `stmt`'s text never changes in
     /// place, so a present key always describes the current text.
-    pub(crate) escape_translation: Option<EscapeTranslation>,
+    ///
+    /// Boxed because every execute moves the plan out of `StmtState` and back.
+    pub(crate) escape_translation: Option<Box<EscapeTranslation>>,
 }
 
 /// Inputs that determine `translate_for_execution`'s output for a fixed
-/// `original_sql`, plus whether that output is a `{? = call}`.
+/// `original_sql`, plus the shape of the call that output is, if any.
 #[derive(Debug)]
 pub(crate) struct EscapeTranslation {
     pub(crate) noscan: bool,
     /// Output direction of each bound parameter, by ordinal.
     pub(crate) output_flags: Vec<bool>,
     pub(crate) returns_status: bool,
+    /// The procedure when the statement is one canonical `{call}` whose
+    /// arguments are all plain `?` markers, the shape that can be prepared as
+    /// an RPC (`sp_prepexecrpc`). Whether it is, depends on each execute's
+    /// bindings.
+    pub(crate) procedure: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -10,24 +10,29 @@ struct DrainedStream {
 }
 
 impl TdsClient {
-    /// Collects a return value. While an `sp_prepexec` is in flight (an armed
-    /// `pending_capture`) the `@handle` (RETURNVALUE ordinal 0) is diverted into
-    /// the client's prepared handle map instead of being surfaced; every
-    /// `Tokens::ReturnValue` funnels through here so capture works regardless of
-    /// which drain path reads the stream. For every other RPC `pending_capture`
-    /// is `None` and ordinal 0 is a genuine output parameter, so it falls
-    /// through to `return_values`.
+    /// Collects a return value. While an `sp_prepexec` or `sp_prepexecrpc` is in
+    /// flight (an armed `pending_capture`) the `@handle` (RETURNVALUE ordinal 0)
+    /// is diverted into the client's prepared handle map instead of being
+    /// surfaced; every `Tokens::ReturnValue` funnels through here so capture
+    /// works regardless of which drain path reads the stream. A NULL `@handle`
+    /// (no plan was created, e.g. an unknown procedure) ends the capture and is
+    /// dropped: it is never an output of the caller's own parameters. For every
+    /// other RPC `pending_capture` is `None` and ordinal 0 is a genuine output
+    /// parameter, so it falls through to `return_values`.
     pub(super) fn push_return_value(&mut self, return_value: ReturnValue) {
         if let Some(statement_id) = self.pending_capture
             && return_value.param_ordinal == 0
-            && let ColumnValues::Int(handle) = &return_value.value
         {
+            self.pending_capture = None;
+            let ColumnValues::Int(handle) = return_value.value else {
+                self.pending_prepared_param_encryption = None;
+                return;
+            };
             // Route the handle into the client's map under the
             // statement's id and divert it from `return_values`. `execute_prepared`
             // arms `pending_capture` only when the id was absent from the map, so
             // this never overwrites a live handle.
-            self.pending_capture = None;
-            let previous = self.prepared_handles.insert(statement_id, *handle);
+            let previous = self.prepared_handles.insert(statement_id, handle);
             debug_assert!(
                 previous.is_none(),
                 "prepared handle map overwrote a live entry for a reused StatementId"
