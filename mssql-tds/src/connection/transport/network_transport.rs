@@ -53,7 +53,7 @@ use async_trait::async_trait;
 use byteorder::{BigEndian, ByteOrder, LittleEndian};
 use smp_io::{AttentionSender, SmpReadWait, SmpRequestFacts, TransportIo, UnparsedEnd};
 #[allow(unused_imports)]
-pub(crate) use smp_io::{SmpSettlement, SmpTransportTemplate};
+pub(crate) use smp_io::{SmpSettlement, SmpTransportTemplate, is_clean_withdrawal_done};
 use std::cmp::min;
 use std::future::{Future, poll_fn};
 use std::io::Error;

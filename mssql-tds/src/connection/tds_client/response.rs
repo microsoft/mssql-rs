@@ -7,10 +7,6 @@ use super::*;
 pub(super) struct DrainedStream {
     pub(super) errors: Vec<SqlErrorInfo>,
     pub(super) saw_error_done: bool,
-    /// True if any token outside `[INFO*] DONE(DONE_ERROR, !MORE, !ATTN, !SRVERROR)`
-    /// was observed while draining (e.g. `ENVCHANGE`, `SESSIONSTATE`, `COLMETADATA`,
-    /// `DONEPROC`, `DONEINPROC`, `DONE_ATTN`, `RETURNVALUE`, `RETURNSTATUS`).
-    pub(super) saw_unexpected_for_withdrawal: bool,
 }
 
 impl TdsClient {
@@ -242,7 +238,6 @@ impl TdsClient {
         self.interrupted_read_settled = false;
         let mut collected_errors: Vec<SqlErrorInfo> = Vec::new();
         let mut saw_error_done = false;
-        let mut saw_unexpected_for_withdrawal = false;
         // A COLMETADATA reached at the top level of the drain must be parsed with
         // the same Always Encrypted awareness as advance_to_result_boundary: when
         // column encryption is negotiated the token carries a CEK-table prefix
@@ -257,7 +252,6 @@ impl TdsClient {
                 // A row-returning result set began. Consume its rows via the
                 // row-decoding path and judge the DONE that ends it below.
                 Tokens::ColMetadata(colmetadata) => {
-                    saw_unexpected_for_withdrawal = true;
                     self.drain_result_set_rows(colmetadata, &mut collected_errors)
                         .await?
                 }
@@ -265,26 +259,11 @@ impl TdsClient {
             };
 
             match &token {
-                Tokens::Done(done) => {
+                Tokens::Done(done) | Tokens::DoneProc(done) | Tokens::DoneInProc(done) => {
                     info!(?done);
                     saw_error_done |= done.has_error();
-                    if !done.status.contains(DoneStatus::ERROR)
-                        || done.status.intersects(
-                            DoneStatus::MORE | DoneStatus::ATTN | DoneStatus::SERVER_ERROR,
-                        )
-                    {
-                        saw_unexpected_for_withdrawal = true;
-                    }
-                }
-                Tokens::DoneProc(done) | Tokens::DoneInProc(done) => {
-                    info!(?done);
-                    saw_error_done |= done.has_error();
-                    saw_unexpected_for_withdrawal = true;
                 }
                 _ => {
-                    if !matches!(token, Tokens::Info(_)) {
-                        saw_unexpected_for_withdrawal = true;
-                    }
                     self.apply_drain_side_effect(token, &mut collected_errors)?;
                     continue;
                 }
@@ -302,7 +281,6 @@ impl TdsClient {
         Ok(DrainedStream {
             errors: collected_errors,
             saw_error_done,
-            saw_unexpected_for_withdrawal,
         })
     }
 

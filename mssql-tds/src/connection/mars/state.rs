@@ -91,6 +91,8 @@ pub(crate) struct Lifecycle {
     admissions: AtomicU64,
     #[cfg(test)]
     lock_count: AtomicU64,
+    #[cfg(test)]
+    waiting: std::sync::atomic::AtomicUsize,
 }
 
 impl Lifecycle {
@@ -101,13 +103,20 @@ impl Lifecycle {
             admissions: AtomicU64::new(0),
             #[cfg(test)]
             lock_count: AtomicU64::new(0),
+            #[cfg(test)]
+            waiting: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
     pub(crate) fn lock(&self) -> LifecycleGuard<'_> {
+        #[cfg(test)]
+        self.waiting.fetch_add(1, Ordering::AcqRel);
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         #[cfg(test)]
-        self.lock_count.fetch_add(1, Ordering::Relaxed);
+        {
+            self.waiting.fetch_sub(1, Ordering::AcqRel);
+            self.lock_count.fetch_add(1, Ordering::Relaxed);
+        }
         LifecycleGuard {
             state,
             generation: &self.generation,
@@ -117,6 +126,11 @@ impl Lifecycle {
     #[cfg(test)]
     pub(super) fn lock_count_for_test(&self) -> u64 {
         self.lock_count.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn waiting_count_for_test(&self) -> usize {
+        self.waiting.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
@@ -975,6 +989,33 @@ impl CachedMarsSession {
                 }
             }
             Self::Transport(net) => net.retire_if_request_may_be_active(cause),
+        }
+    }
+
+    pub(super) fn reconcile_refused_start(&mut self) {
+        match self {
+            Self::Client(client) => client.reconcile_mars_refused_start(),
+            Self::Transport(net) => net.reconcile_refused_start(),
+        }
+    }
+
+    pub(super) fn is_clean_peer_fin_refusal(&self) -> bool {
+        match self {
+            Self::Client(client) => client
+                .transport
+                .as_network()
+                .is_some_and(NetworkTransport::is_clean_peer_fin_refusal),
+            Self::Transport(net) => net.is_clean_peer_fin_refusal(),
+        }
+    }
+
+    pub(super) fn has_unread_or_fatal_data(&self) -> bool {
+        match self {
+            Self::Client(client) => client
+                .transport
+                .as_network()
+                .is_some_and(NetworkTransport::has_unread_or_fatal_smp_data),
+            Self::Transport(net) => net.has_unread_or_fatal_smp_data(),
         }
     }
 

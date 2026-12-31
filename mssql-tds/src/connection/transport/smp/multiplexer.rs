@@ -1164,6 +1164,10 @@ impl SmpSession {
         }
     }
 
+    pub(crate) fn probe_arrived(&self) -> ReuseProbe {
+        self.mux.probe_arrived()
+    }
+
     /// Non-blocking pop of the next non-empty received `DATA` payload, skipping at
     /// most [`MAX_INLINE_FRAMES`] empty ones; `Ok(None)` when nothing is buffered,
     /// at EOF, and past that budget.

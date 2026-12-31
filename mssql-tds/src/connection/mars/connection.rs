@@ -56,8 +56,7 @@ pub(crate) struct MarsConnection {
     pub(crate) txn_state: Mutex<TransactionState>,
     /// Owner of an open internal bulk-copy transaction. Enforced as a mandatory
     /// caller-side pre-dispatch gate via [`Self::check_internal_transaction`]
-    /// (wired at request-stamping and transaction-request sites in `W1-6`/`W1-7`),
-    /// not inside [`Self::admit_request_until`].
+    /// before request dispatch, not inside [`Self::admit_request_until`].
     pub(super) internal_txn: Mutex<Weak<()>>,
     pub(crate) shared_env: Mutex<SharedEnvState>,
     pub(crate) shared_prepared: Mutex<SharedPreparedState>,
@@ -167,20 +166,32 @@ impl MarsConnection {
                                 && !rec.validation_failed
                                 && rec.session_state_table.is_session_recoverable()
                         };
-                    *lc = if !has_active_txn && recovery_eligible && !retired() {
+                    // Detach and inspect cached sessions under `lifecycle -> session_cache`
+                    // before publishing `BrokenIdle`: unsolicited unread/fatal `DATA`
+                    // queued on an idle cached session disqualifies recovery (entries
+                    // are still dropped outside all locks).
+                    let cached = lock_unpoisoned(&self.session_cache).clear();
+                    let has_dirty_cached = cached
+                        .iter()
+                        .any(CachedMarsSession::has_unread_or_fatal_data);
+                    *lc = if !has_dirty_cached && !has_active_txn && recovery_eligible && !retired()
+                    {
                         ConnectionLifecycleState::BrokenIdle { generation }
                     } else {
                         ConnectionLifecycleState::BrokenUnrecoverable
                     };
+                    cached
                 }
                 ConnectionLifecycleState::Live { .. }
                 | ConnectionLifecycleState::BrokenIdle { .. } => {
                     *lc = ConnectionLifecycleState::BrokenUnrecoverable;
+                    lock_unpoisoned(&self.session_cache).clear()
                 }
                 ConnectionLifecycleState::Recovering { .. }
-                | ConnectionLifecycleState::BrokenUnrecoverable => {}
+                | ConnectionLifecycleState::BrokenUnrecoverable => {
+                    lock_unpoisoned(&self.session_cache).clear()
+                }
             }
-            lock_unpoisoned(&self.session_cache).clear()
         };
         drop(cached);
         self.reset_notify.notify_waiters();
@@ -554,11 +565,14 @@ impl MarsConnection {
 
     /// Disposes a cached session popped as stale or rejected/evicted by cache
     /// insertion outside all locks, applying settlement-based invalidation or
-    /// fail-closed retirement without `FIN` while leaving clean evictions and
-    /// clean peer closes intact.
-    fn dispose_rejected_cached_session(&self, entry: CachedMarsSession) {
+    /// fail-closed retirement without `FIN` while leaving clean evictions,
+    /// clean peer closes, and confirmed zero-byte clean peer-`FIN` start
+    /// refusals intact.
+    fn dispose_rejected_cached_session(&self, mut entry: CachedMarsSession) {
+        entry.reconcile_refused_start();
         match entry.smp_settlement() {
             SmpSettlement::Clean | SmpSettlement::Ended | SmpSettlement::Tail => drop(entry),
+            SmpSettlement::Close if entry.is_clean_peer_fin_refusal() => drop(entry),
             SmpSettlement::Discard | SmpSettlement::Close => {
                 self.invalidate_skipped_response();
                 drop(entry);
@@ -567,6 +581,29 @@ impl MarsConnection {
                 entry.retire_if_request_may_be_active("cached session rejected unsettled");
                 self.mark_unrecoverable();
                 drop(entry);
+            }
+        }
+    }
+
+    /// Runs once-only non-caching disposition on a MARS child [`TdsClient`]
+    /// before its transport drops, reconciling any confirmed zero-byte refused
+    /// start first and aborting the shared multiplexer *before* transport drop
+    /// on [`MarsClientCheckin::Retire`] so zero `FIN` can race abort.
+    pub(crate) fn dispose_non_clean_client(&self, client: &mut TdsClient) {
+        client.reconcile_mars_refused_start();
+        match client.classify_for_mars_cache() {
+            MarsClientCheckin::Clean | MarsClientCheckin::Reject => {
+                self.recycle_session_settings(client.negotiated_settings.take());
+            }
+            MarsClientCheckin::Invalidate => {
+                self.recycle_session_settings(client.negotiated_settings.take());
+                self.invalidate_skipped_response();
+            }
+            MarsClientCheckin::Retire => {
+                if let Some(net) = client.transport.as_network() {
+                    net.retire_if_request_may_be_active("child client dropped unsettled");
+                }
+                self.mark_unrecoverable();
             }
         }
     }
@@ -605,15 +642,22 @@ impl MarsConnection {
         // Drain unread frames (such as a server FIN or unsolicited DATA for a
         // cached session) first; refuse to open a new SID on a known-EOF mux.
         match mux.probe_arrived() {
-            ReuseProbe::Clean => loop {
-                let Some(entry) = lock_unpoisoned(&self.session_cache).pop() else {
-                    break;
-                };
-                if entry.is_smp_clean() {
-                    return Ok(entry);
+            ReuseProbe::Clean => {
+                if mux.is_dead() {
+                    return Err(Error::ConnectionClosed(
+                        "SMP transport connection is closed".to_string(),
+                    ));
                 }
-                self.dispose_rejected_cached_session(entry);
-            },
+                loop {
+                    let Some(entry) = lock_unpoisoned(&self.session_cache).pop() else {
+                        break;
+                    };
+                    if entry.is_smp_clean() {
+                        return Ok(entry);
+                    }
+                    self.dispose_rejected_cached_session(entry);
+                }
+            }
             ReuseProbe::Busy => {}
             ReuseProbe::Stopped => {
                 return Err(Error::ConnectionClosed(
@@ -644,7 +688,8 @@ impl MarsConnection {
     /// `prepare_for_session_cache`), invalidates skipped unread responses, or
     /// retires active/unsettled sessions without `FIN` (`MC-SMP 3.1.4.4`).
     /// Call before dropping [`ActiveRequestToken`].
-    pub(crate) fn checkin_session(&self, transport: NetworkTransport) {
+    pub(crate) fn checkin_session(&self, mut transport: NetworkTransport) {
+        transport.reconcile_refused_start();
         if transport.smp_settlement() == SmpSettlement::Clean {
             let rejected = {
                 let lc = self.lifecycle.lock();
@@ -663,14 +708,18 @@ impl MarsConnection {
     }
 
     /// Validates client and transport cleanliness before clearing per-command
-    /// state and caching; non-clean clients fall through to `TdsClient::drop`
-    /// so explicit check-in and direct drop run the exact same once-only
-    /// disposition path. Call before dropping [`ActiveRequestToken`].
+    /// state and caching; non-clean clients disarm their drop backlink and run
+    /// [`Self::dispose_non_clean_client`] explicitly before dropping `client`
+    /// so `Retire` always aborts the multiplexer before transport drop. Call
+    /// before dropping [`ActiveRequestToken`].
     pub(super) fn checkin_client(&self, mut client: Box<TdsClient>) {
         if client.negotiated_settings.case_sensitive_collation_seen {
             lock_unpoisoned(&self.shared_env).record_case_sensitive_collation();
         }
+        client.reconcile_mars_refused_start();
         if client.classify_for_mars_cache() != MarsClientCheckin::Clean {
+            client.disarm_mars_drop();
+            self.dispose_non_clean_client(&mut client);
             drop(client);
             return;
         }
@@ -855,10 +904,24 @@ impl MarsConnection {
                             Step::WaitFailure(mux)
                         } else if *active_requests == 0 && mux.idle_catch_up_pending() {
                             Step::CatchUp(mux)
-                        } else if *active_requests == 0
-                            && mux.probe_arrived() == ReuseProbe::Stopped
-                        {
-                            Step::WaitFailure(mux)
+                        } else if *active_requests == 0 {
+                            if mux.probe_arrived() == ReuseProbe::Stopped {
+                                Step::WaitFailure(mux)
+                            } else {
+                                // `probe_arrived()` may invoke `poll_read`, inspect
+                                // the socket, and take session locks; recheck bounds
+                                // and mux liveness before counting the request or
+                                // claiming an armed reset.
+                                Self::check_bounds(deadline, cancel_handle, WHAT)?;
+                                if mux.is_dead() {
+                                    Step::WaitFailure(mux)
+                                } else {
+                                    match self.admit_live(active_requests, reset, *generation) {
+                                        Some(op) => Step::Admitted(op),
+                                        None => Step::WaitGate,
+                                    }
+                                }
+                            }
                         } else {
                             match self.admit_live(active_requests, reset, *generation) {
                                 Some(op) => Step::Admitted(op),

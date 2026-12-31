@@ -1131,26 +1131,9 @@ impl Drop for TdsClient {
         if !state.is_child_session {
             return;
         }
-        match self.classify_for_mars_cache() {
-            MarsClientCheckin::Clean | MarsClientCheckin::Reject => {
-                mars.recycle_session_settings(self.negotiated_settings.take());
-            }
-            MarsClientCheckin::Invalidate => {
-                mars.recycle_session_settings(self.negotiated_settings.take());
-                mars.invalidate_skipped_response();
-            }
-            MarsClientCheckin::Retire => {
-                // Mark transport retired and abort the multiplexer BEFORE Rust
-                // drops `self.transport`, so `SmpSession::drop` sees a dead mux
-                // and cannot enqueue a `FIN` even when client-only state
-                // (`transaction_response_pending` / `AwaitingAck`) triggered
-                // retirement on a clean/tail transport.
-                if let Some(net) = self.transport.as_network() {
-                    net.retire_if_request_may_be_active("child client dropped unsettled");
-                }
-                mars.mark_unrecoverable();
-            }
-        }
+        // Runs before Rust drops `self.transport`, so `Retire` aborts the
+        // multiplexer before `SmpSession::drop` can enqueue any `SMUX_FIN`.
+        mars.dispose_non_clean_client(self);
     }
 }
 
@@ -1290,10 +1273,21 @@ impl TdsClient {
         }
     }
 
+    pub(crate) fn reconcile_mars_refused_start(&mut self) {
+        if let Some(net) = self.transport.as_network_mut() {
+            net.reconcile_refused_start();
+        }
+    }
+
     pub(crate) fn clear_mars_refused_reset_state(&mut self) {
+        self.reconcile_mars_refused_start();
         if matches!(self.reset_state, ResetAckState::Armed(_)) {
             self.reset_state = ResetAckState::Idle;
         }
+    }
+
+    pub(crate) fn disarm_mars_drop(&mut self) {
+        self.mars = None;
     }
 
     pub(crate) fn mars_reset_was_acknowledged(&self) -> bool {
@@ -1347,7 +1341,8 @@ impl TdsClient {
             || self.statement_error_completion_pending
             || self.failed_statement_done_pending
             || self.transport.as_network().is_some_and(|net| {
-                net.has_unapplied_attention_settlement() || net.smp_settlement().skips_response()
+                net.has_unapplied_attention_settlement()
+                    || (net.smp_settlement().skips_response() && !net.is_clean_peer_fin_refusal())
             });
         if skips_response {
             return MarsClientCheckin::Invalidate;
@@ -1737,12 +1732,22 @@ impl TdsClient {
 
     #[cfg(test)]
     pub(crate) async fn test_withdraw_partial_reset_message(&mut self) -> bool {
+        self.test_withdraw_partial_reset_message_with_deadline(None)
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn test_withdraw_partial_reset_message_with_deadline(
+        &mut self,
+        deadline: Option<tokio::time::Instant>,
+    ) -> bool {
         let mut pw =
             PacketWriter::new(PacketType::SqlBatch, self.transport.as_writer(), None, None);
         pw.write_async(&[0u8; 4096]).await.unwrap();
         let suspended = pw.suspend();
         matches!(
-            self.withdraw_sent_message(suspended).await,
+            self.withdraw_sent_message_with_deadline(suspended, deadline)
+                .await,
             Withdrawal::Done
         )
     }

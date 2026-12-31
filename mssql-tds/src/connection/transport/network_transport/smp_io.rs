@@ -63,6 +63,16 @@ pub(super) struct SmpTransportIo {
     /// refusal (`handle.was_refused()`) from pending or stamped frames (`None`
     /// when written inline).
     on_reset_enqueued: Option<Arc<dyn Fn(Option<TrackedSendHandle>) + Send + Sync>>,
+    /// Pre-commit snapshot for the most recent queued SMP request start, so
+    /// MARS teardown/settlement can roll back that start's own obligations if
+    /// its send future was dropped and `SmpDriver` later refused it with zero
+    /// wire bytes written. Kept in boxed `SmpTransportIo` to avoid growing
+    /// `NetworkTransport`.
+    refused_start_rollback: Option<RefusedStartRollback>,
+    /// True once a request start on a previously inactive transport was
+    /// confirmed refused without writing wire bytes (awaited or reconciled
+    /// after future drop).
+    refused_start_clean: bool,
     /// Packets of the current response framed so far without `EOM`.
     unended_packets: u32,
 }
@@ -131,6 +141,8 @@ impl SmpTransportIo {
             message_pre_stamp: _,
             framed_pre_stamp: _,
             on_reset_enqueued: _,
+            refused_start_rollback: _,
+            refused_start_clean: _,
             unended_packets: _,
         } = self;
         if !has_pending_bytes {
@@ -152,6 +164,8 @@ impl SmpTransportIo {
             message_pre_stamp,
             framed_pre_stamp,
             on_reset_enqueued: _,
+            refused_start_rollback: _,
+            refused_start_clean: _,
             unended_packets: _,
         } = self;
         *message_pre_stamp = false;
@@ -277,6 +291,17 @@ impl CommittedPacket {
                 != 0,
         }
     }
+}
+
+/// Pre-commit transport snapshot for a queued `[MC-SMP]` request start whose
+/// send future may be externally dropped before `SmpDriver` stamps or refuses
+/// it. Only when `track.was_refused()` confirms zero wire bytes were written
+/// may MARS teardown/settlement roll back the refused start's own obligations.
+#[derive(Debug, Clone)]
+pub(super) struct RefusedStartRollback {
+    pub(super) track: TrackedSendHandle,
+    pub(super) prior_request: SmpRequestFacts,
+    pub(super) prior_active: bool,
 }
 
 /// Transport-level facts of what the server may still hold or owe on an
@@ -597,6 +622,20 @@ fn settlement_has_fatal_error(settlement: &AttentionSettlement) -> bool {
 /// The spec promises the DONE alone; SQL Server first reports a withdrawn bulk
 /// load's statement as terminated (`docs/protocols/spec-ambiguities.md`,
 /// `MS-TDS 2.2.1.7`).
+/// Whether a terminal `DONE` status is a clean `EOM | IGNORE` withdrawal reply
+/// (`MS-TDS 2.2.1.7`, `MS-TDS 2.2.7.6`): `DONE_ERROR` set, and none of `MORE`,
+/// `ATTN`, `RPC_IN_BATCH`, or `SERVER_ERROR` set. Shared by parsed and unparsed
+/// MARS withdrawal validators so nonterminal `DONE(0x0082)` is rejected by both.
+pub(crate) fn is_clean_withdrawal_done(status: DoneStatus) -> bool {
+    status.contains(DoneStatus::ERROR)
+        && !status.intersects(
+            DoneStatus::MORE
+                | DoneStatus::ATTN
+                | DoneStatus::RPC_IN_BATCH
+                | DoneStatus::SERVER_ERROR,
+        )
+}
+
 fn answers_withdrawal(message: &[u8]) -> bool {
     let mut rest = message;
     while rest.first() == Some(&(TokenType::Info as u8)) {
@@ -608,11 +647,9 @@ fn answers_withdrawal(message: &[u8]) -> bool {
         };
         rest = next;
     }
-    rest.len() == DONE_TOKEN_LEN && rest[0] == TokenType::Done as u8 && {
-        let status = DoneStatus::from(u16::from_le_bytes([rest[1], rest[2]]));
-        status.contains(DoneStatus::ERROR)
-            && !status.intersects(DoneStatus::MORE | DoneStatus::ATTN | DoneStatus::SERVER_ERROR)
-    }
+    rest.len() == DONE_TOKEN_LEN
+        && rest[0] == TokenType::Done as u8
+        && is_clean_withdrawal_done(DoneStatus::from(u16::from_le_bytes([rest[1], rest[2]])))
 }
 
 impl NetworkTransport {
@@ -641,6 +678,7 @@ impl NetworkTransport {
         // which ignores it (MC-SMP 3.1.5.1.1, FIN SENT), and its response read
         // finds the FIN: the outcome a FIN in flight has with eager reads.
         self.frame_previous_response(data).await?;
+        let before_active = self.smp_request_may_be_active();
         let Some(TransportIo::Smp(smp)) = self.stream.as_mut() else {
             return Err(crate::error::Error::ConnectionClosed(
                 "Cannot send: connection has been closed".to_string(),
@@ -649,6 +687,8 @@ impl NetworkTransport {
         let SmpTransportIo {
             session,
             on_reset_enqueued,
+            refused_start_rollback,
+            refused_start_clean,
             ..
         } = smp.as_mut();
         let packet = CommittedPacket::from_bytes(data);
@@ -687,9 +727,19 @@ impl NetworkTransport {
                     await_write: message_start || packet.is_eom,
                     inline,
                     require_drained: message_start,
-                    track_stamp_refusal: packet.carries_reset,
+                    track_stamp_refusal: message_start,
                 },
                 |stamp_track| {
+                    *refused_start_clean = false;
+                    *refused_start_rollback = if message_start {
+                        stamp_track.clone().map(|track| RefusedStartRollback {
+                            track,
+                            prior_request: before.0,
+                            prior_active: before_active,
+                        })
+                    } else {
+                        None
+                    };
                     request.record_packet_committed(
                         packet,
                         reset_dispatched,
@@ -703,6 +753,8 @@ impl NetworkTransport {
             .await;
         match res {
             Ok(waited_for_peer) => {
+                *refused_start_rollback = None;
+                *refused_start_clean = false;
                 self.smp_request.window_bound = waited_for_peer && !packet.is_eom;
                 Ok(())
             }
@@ -731,6 +783,8 @@ impl NetworkTransport {
                         self.reset_stamp_track,
                     ) = before;
                     self.smp_request.send_committed = false;
+                    *refused_start_rollback = None;
+                    *refused_start_clean = !before_active;
                 }
                 if session.is_dead()
                     || refused
@@ -806,6 +860,8 @@ impl NetworkTransport {
                 message_pre_stamp: false,
                 framed_pre_stamp: false,
                 on_reset_enqueued: None,
+                refused_start_rollback: None,
+                refused_start_clean: false,
                 unended_packets: 0,
             }))),
             None,
@@ -847,6 +903,10 @@ impl NetworkTransport {
         self.pending_reset = ResetConnectionMode::None;
         self.reset_dispatched = false;
         self.reset_stamp_track = None;
+        if let Some(TransportIo::Smp(smp)) = self.stream.as_mut() {
+            smp.refused_start_rollback = None;
+            smp.refused_start_clean = false;
+        }
     }
 
     /// Clears `reset_dispatched` when the queued `RESETCONNECTION` frame that
@@ -861,6 +921,83 @@ impl NetworkTransport {
             self.reset_dispatched = false;
             self.reset_stamp_track = None;
         }
+    }
+
+    /// Rolls back a dropped queued request start's own transport obligations
+    /// (`response_owed`, `mid_message`, `reset_dispatched`) once the driver has
+    /// confirmed zero wire bytes were written (`TrackedSendHandle::was_refused`),
+    /// preserving any unrelated pre-existing obligations and leaving `Pending`
+    /// or stamped sends untouched (fail-closed).
+    pub(crate) fn reconcile_refused_start(&mut self) {
+        let rolled_back = if let Some(TransportIo::Smp(smp)) = self.stream.as_mut()
+            && smp
+                .refused_start_rollback
+                .as_ref()
+                .is_some_and(|rb| rb.track.was_refused())
+        {
+            let rb = smp.refused_start_rollback.take().expect("checked above");
+            smp.refused_start_clean = !rb.prior_active;
+            Some(rb.prior_request)
+        } else {
+            None
+        };
+        if let Some(prior) = rolled_back {
+            self.smp_request = prior;
+            self.smp_request.send_committed = false;
+            self.set_known_dead();
+        }
+        self.reconcile_refused_reset();
+    }
+
+    /// True when this `[MC-SMP]` transport is marked dead solely because a
+    /// request start was confirmed refused without writing wire bytes on a
+    /// clean peer `FIN` (`ended_by_peer()`, zero unread/unframed bytes, no
+    /// active request or attention settlement), so dropping it skips no server
+    /// response tokens.
+    pub(crate) fn is_clean_peer_fin_refusal(&self) -> bool {
+        let Some(TransportIo::Smp(smp)) = self.stream.as_ref() else {
+            return false;
+        };
+        if smp.session.is_dead() || !smp.session.ended_by_peer() {
+            return false;
+        }
+        if self.smp_request_may_be_active() || self.smp_request.withdrawal_owed {
+            return false;
+        }
+        let unread = self.tds_read_buffer.get_remaining_byte_count() > 0
+            || self.attention_settlement.is_some();
+        let unframed = self.has_unframed_smp_bytes();
+        smp.refused_start_clean && !unread && !unframed
+    }
+
+    /// True when this `[MC-SMP]` transport holds unread/unframed inbound bytes,
+    /// an unapplied attention settlement, a fatal unread server error, or an
+    /// active/unvalidated request obligation — evaluated directly from session
+    /// queues and buffers so it remains accurate after the multiplexer is dead.
+    pub(crate) fn has_unread_or_fatal_smp_data(&self) -> bool {
+        self.tds_read_buffer.get_remaining_byte_count() > 0
+            || self.attention_settlement.is_some()
+            || self.has_unframed_smp_bytes()
+            || self.unread_has_fatal_error()
+            || self.smp_request_may_be_active()
+            || self.smp_request.withdrawal_owed
+    }
+
+    /// Synchronously probes already-readable frames on this transport's
+    /// `[MC-SMP]` multiplexer regardless of demand mode, so queued peer
+    /// `DATA`/`FIN` frames or EOF become visible to [`Self::smp_settlement`].
+    pub(crate) fn probe_smp_arrived(&self) -> crate::connection::transport::smp::ReuseProbe {
+        match self.smp_session() {
+            Some(session) => session.probe_arrived(),
+            None => crate::connection::transport::smp::ReuseProbe::Stopped,
+        }
+    }
+
+    /// Drains an empty EOM framing tail remaining after a terminal `DONE` token
+    /// (`SmpSettlement::Tail`), failing if any non-empty payload follows.
+    pub(crate) async fn drain_framing_tail(&mut self, deadline: Instant) -> TdsResult<()> {
+        self.drain_unparsed(deadline, UnparsedEnd::FramingTail)
+            .await
     }
 
     #[cfg(test)]
@@ -1083,6 +1220,10 @@ impl NetworkTransport {
     #[inline(never)]
     pub(super) fn mark_connection_broken(&mut self) {
         self.smp_request.ended_cleanly = false;
+        if let Some(TransportIo::Smp(smp)) = self.stream.as_mut() {
+            smp.refused_start_rollback = None;
+            smp.refused_start_clean = false;
+        }
         if let Some(session) = self.smp_session() {
             Self::retire_for_fatal_error(session);
         }

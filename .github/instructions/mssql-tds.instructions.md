@@ -645,3 +645,25 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   cached session, drive parsed withdrawals with `ENVCHANGE 10 + SESSIONSTATE + DONE_ERROR` vs.
   plain `DONE_ERROR`, and drop an idle peer on `current_thread` before yielding at epoch 0 and
   after catch-up (with a busy-live control).
+- Recheck cancellation, deadline, and multiplexer liveness immediately *after* any inline stream
+  probe run under the lifecycle lock before mutating admission or reset-carrier state; reconcile
+  confirmed zero-byte refused request starts across both awaited sends and externally dropped send
+  futures before waking waiters or classifying teardown (keeping clean peer-`FIN` zero-byte
+  refusals non-invalidating while still invalidating genuinely unread `DATA` and failing closed on
+  `Pending` or stamped sends); detach and inspect idle cached sessions for unread or fatal queued
+  payloads *before* publishing `BrokenIdle` on physical transport failure (without relying on
+  dead-mux `Close` alone); and validate parsed multiplexed withdrawals eagerly on every token
+  through EOM and zero trailing bytes across all buffer tiers (rejecting nonterminal `DONE` flags
+  such as `RPC_IN_BATCH` in both parsed and unparsed validators, and retiring immediately on the
+  first disqualifying token or dropped wait). *Audit question:* can an inline probe expire bounds
+  or miss a concurrent abort before admission mutates state, can a clean peer-`FIN` or dropped-send
+  refusal kill a preserved transaction or healthy mux, can dirty cached sessions survive into
+  `BrokenIdle`, or can a parsed withdrawal await/succeed with trailing bytes, a missing EOM tail,
+  `DONE(0x0082)`, or a held suffix after `ENVCHANGE`? *Required test shape:* hook `poll_read` to
+  cancel/expire/retire during idle probing; seed an active transaction before clean peer-`FIN`
+  refusal (reset and non-reset, awaited and dropped send future) against `DATA + FIN`, `Pending`,
+  and stamped controls verifying wire-level retry reset flags; drop a peer after unsolicited
+  `DATA`/`DONE_SRVERROR` + `FIN` on cached `Client` and `Transport` entries vs. clean `FIN`; and
+  cross parsed withdrawals over split non-EOM `DONE_ERROR` + empty EOM, missing tail, same-packet
+  trailing `ENVCHANGE`, separately queued stale bytes, `DONE(0x0082)`, held suffix after
+  `ENVCHANGE 10`, and mid-await future drop.

@@ -858,6 +858,17 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   `current_thread` fails to distinguish `Stopped` (EOF) from `Busy` before incrementing active
   counts. Require deterministic hook-synchronized contention tests (never bare `sleep` races) and
   falsify each guard independently.
+- **Inline probes, refused starts, physical-failure cache clears, and parsed withdrawals must uphold the same bounds and fail-closed boundaries as their siblings.**
+  Check that admission rechecks cancellation, deadline, and multiplexer death *after* an inline
+  stream probe before mutating active counts or reset state; that both awaited and externally
+  dropped refused request starts reconcile transport obligations before waking waiters without
+  misclassifying a zero-byte clean peer `FIN` as a skipped response (while still invalidating
+  genuine unread `DATA` and retiring `Pending`/stamped sends); that physical transport failure
+  detaches and inspects cached sessions for unread/fatal payloads *before* choosing `BrokenIdle`
+  (without conflating dead-mux `Close` on clean entries); and that parsed multiplexed withdrawals
+  reject nonterminal `DONE` flags (`RPC_IN_BATCH`) in sync with unparsed validators, retire
+  immediately before awaiting more tokens or on future drop, and verify EOM plus zero trailing
+  bytes across all buffer tiers before handing back any reset.
 - **A configuration knob tested alone hides its interactions.** For each new or changed
   knob, list the other knobs acting on the same response or frame path and look for a
   cross-product test asserting both effects, or a documented exclusion that fails
