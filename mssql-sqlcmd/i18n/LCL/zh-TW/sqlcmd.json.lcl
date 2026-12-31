@@ -4788,6 +4788,15 @@
         </Str>
         <Disp Icon="Str" />
       </Item>
+      <Item ItemId=";messages[572].translation" ItemType="0" PsrId="306" Leaf="true">
+        <Str Cat="Text">
+          <Val><![CDATA[blocked by {check}: SQL Server Browser gave no usable port for the named instance; give an explicit host,port]]></Val>
+          <Tgt Cat="Text" Stat="Loc" Orig="New">
+            <Val><![CDATA[遭到 {check} 封鎖: SQL Server Browser 未為具名執行個體提供可用的連接埠；請明確指定主機和連接埠]]></Val>
+          </Tgt>
+        </Str>
+        <Disp Icon="Str" />
+      </Item>
       <Item ItemId=";messages[57].translation" ItemType="0" PsrId="306" Leaf="true">
         <Str Cat="Text">
           <Val><![CDATA[the name resolved to no address]]></Val>

@@ -4788,6 +4788,15 @@
         </Str>
         <Disp Icon="Str" />
       </Item>
+      <Item ItemId=";messages[572].translation" ItemType="0" PsrId="306" Leaf="true">
+        <Str Cat="Text">
+          <Val><![CDATA[blocked by {check}: SQL Server Browser gave no usable port for the named instance; give an explicit host,port]]></Val>
+          <Tgt Cat="Text" Stat="Loc" Orig="New">
+            <Val><![CDATA[{check} によってブロック: SQL Server Browser から名前付きインスタンスに使用できるポートが返されませんでした。ホストとポートを明示的に指定してください]]></Val>
+          </Tgt>
+        </Str>
+        <Disp Icon="Str" />
+      </Item>
       <Item ItemId=";messages[57].translation" ItemType="0" PsrId="306" Leaf="true">
         <Str Cat="Text">
           <Val><![CDATA[the name resolved to no address]]></Val>
