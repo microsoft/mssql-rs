@@ -122,6 +122,11 @@ pub(crate) struct BufferedGetDataRow {
     pub(crate) wire_deferred: bool,
 }
 
+/// [`StmtState::partial_text_offset`] for an exact numeric whose character
+/// text one `SQLGetData` call truncated. msodbcsql converts such a value once
+/// and discards what did not fit, so the next call finds nothing left.
+pub(crate) const NUMERIC_TEXT_DRAINED: usize = usize::MAX;
+
 #[derive(Debug)]
 pub(crate) struct CapturedPlpWire {
     pub(crate) column: usize,
@@ -671,7 +676,8 @@ pub(crate) struct StmtState {
     /// partial read is outstanding. The offset unit matches the target C type
     /// the column is being read as (bytes for `SQL_C_CHAR` and `SQL_C_BINARY`,
     /// UTF-16 code units for `SQL_C_WCHAR`); a single column's chunk loop uses
-    /// one target type.
+    /// one target type. [`NUMERIC_TEXT_DRAINED`] marks an exact numeric whose
+    /// text an earlier call truncated: nothing of it remains to deliver.
     pub(crate) partial_text_offset: Option<(usize, usize)>,
     /// Direct string path already validated for `(1-based column, C target type)`.
     pub(crate) direct_text_target: Option<(usize, SqlSmallInt)>,

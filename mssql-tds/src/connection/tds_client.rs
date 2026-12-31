@@ -56,6 +56,7 @@ use crate::{
     query::metadata::ColumnMetadata,
 };
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
 mod always_encrypted;
@@ -84,7 +85,7 @@ const SYNTHETIC_POSITIONAL_PARAM_PREFIX: &str = "ce_pos_";
 /// broken and must not be reused. Mirrors msodbcsql's `MINFATALERR`: a token
 /// with `severity >= 20` marks the transport dead so a pool checkout discards
 /// it, even if the socket is still readable.
-const FATAL_ERROR_SEVERITY: u8 = 20;
+pub(crate) const FATAL_ERROR_SEVERITY: u8 = 20;
 
 /// Most ERROR tokens kept for one failed statement under
 /// [`BatchErrorMode::Continue`] before its DONE. A real statement sends a few;
@@ -679,6 +680,21 @@ impl ResultSetDescription {
     }
 }
 
+/// A read-only view of the current TDS session ID for a logical client.
+#[derive(Clone, Debug, Default)]
+pub struct TdsServerSpid(Arc<AtomicU16>);
+
+impl TdsServerSpid {
+    /// Reads the last packet header's SPID without borrowing the client or doing I/O.
+    pub fn get(&self) -> u16 {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn update(&self, spid: u16) {
+        self.0.store(spid, Ordering::Relaxed);
+    }
+}
+
 /// Active TDS connection to a SQL Server instance.
 ///
 /// Created by [`TdsConnectionProvider::create_client()`](crate::connection_provider::tds_connection_provider::TdsConnectionProvider::create_client).
@@ -686,6 +702,7 @@ impl ResultSetDescription {
 #[derive(Debug)]
 pub struct TdsClient {
     pub(crate) transport: AnyTransport,
+    shared_server_spid: Option<TdsServerSpid>,
     pub(crate) negotiated_settings: NegotiatedSettings,
     pub(crate) execution_context: ExecutionContext,
     pub(crate) recovery_context: Box<RecoveryContext>,
@@ -939,7 +956,7 @@ pub(crate) async fn reconnect_with_policy(
     timeout: Duration,
     cancel_handle: Option<&CancelHandle>,
 ) -> TdsResult<ConnectionParts> {
-    use crate::connection_provider::tds_connection_provider::TdsConnectionProvider;
+    use crate::connection_provider::tds_connection_provider::{TdsConnectionProvider, boxed};
     use crate::error::Error;
 
     let deadline = Instant::now() + timeout;
@@ -999,12 +1016,14 @@ pub(crate) async fn reconnect_with_policy(
             cancel_handle,
             attempt_within(
                 remaining,
-                TdsConnectionProvider::connect_with_transport_context(
-                    &reconnect_ctx,
-                    transport_context,
-                    Some(Box::new(snapshot.clone())),
-                    None,
-                ),
+                boxed(|| {
+                    TdsConnectionProvider::connect_with_transport_context(
+                        &reconnect_ctx,
+                        transport_context,
+                        Some(Box::new(snapshot.clone())),
+                        None,
+                    )
+                }),
             ),
         )
         .await;
@@ -1059,6 +1078,7 @@ impl TdsClient {
 
         let mut client = Self {
             transport,
+            shared_server_spid: None,
             negotiated_settings,
             execution_context,
             recovery_context: Box::new(recovery_context),
@@ -1195,12 +1215,15 @@ impl TdsClient {
     /// session must satisfy can be asserted without a live server.
     fn adopt_recovered_session(
         &mut self,
-        transport: AnyTransport,
+        mut transport: AnyTransport,
         settings: NegotiatedSettings,
         execution_context: ExecutionContext,
         info_messages: Vec<SqlInfoMessage>,
         session_state_tokens: &[crate::token::tokens::SessionStateToken],
     ) -> TdsResult<()> {
+        if let Some(spid) = &self.shared_server_spid {
+            transport.publish_session_spid(spid);
+        }
         self.transport = transport;
         self.probe_found_dead = false;
         self.start_response_clock();
@@ -1483,7 +1506,7 @@ impl TdsClient {
                 number = error_token.number,
                 "Fatal server error token received; marking connection dead"
             );
-            self.transport.mark_known_dead();
+            self.transport.mark_connection_broken();
         }
         let mut error = SqlErrorInfo::from(error_token);
         error.diagnostic_ordinal = self.next_diagnostic_ordinal;
@@ -1495,6 +1518,26 @@ impl TdsClient {
             row.errors.push(error.clone());
         }
         error
+    }
+
+    /// Marks the transport known-dead when `token` is a DONE carrying
+    /// `DONE_SRVERROR`. MS-TDS 2.2.7.6 reserves that flag for a severe error, and
+    /// SqlClient (`TdsParser.TryProcessDone`) reports it as a fatal-class error
+    /// whether or not an ERROR token came first, because the server breaks the
+    /// session. SqlClient skips that on its attention and reader-close drains;
+    /// every reader here retires anyway (see `docs/protocols/spec-ambiguities.md`,
+    /// MS-TDS 2.2.7.6). A preceding severity-16 ERROR would otherwise leave a
+    /// broken session eligible for pool reuse.
+    fn retire_on_server_error_done(&mut self, token: &Tokens) {
+        if let Tokens::Done(done) | Tokens::DoneProc(done) | Tokens::DoneInProc(done) = token
+            && done.status.contains(DoneStatus::SERVER_ERROR)
+        {
+            warn!(
+                token = Self::token_variant_name(token),
+                "DONE_SRVERROR received; marking connection dead"
+            );
+            self.transport.mark_connection_broken();
+        }
     }
 
     /// Returns the current database collation.
@@ -1617,6 +1660,18 @@ impl TdsClient {
     /// Changes after transparent recovery, but not after a pool reset.
     pub fn client_connection_id(&self) -> uuid::Uuid {
         self.negotiated_settings.client_connection_id
+    }
+
+    /// Shares the cached SPID so it can be read while another operation owns
+    /// the client. A successful transparent reconnect updates the same view.
+    pub fn share_server_spid(&mut self) -> TdsServerSpid {
+        self.shared_server_spid
+            .get_or_insert_with(|| {
+                let spid = TdsServerSpid::default();
+                self.transport.publish_session_spid(&spid);
+                spid
+            })
+            .clone()
     }
 
     /// Returns the character-set name the server sent in the login
@@ -1932,6 +1987,13 @@ impl TdsClient {
 
         let start = Instant::now();
         self.reconnect(reconnect_timeout, cancel_handle).await?;
+        // A reconnect can finish in the same poll that observes cancellation;
+        // the recovered session stays usable, but this request is not sent.
+        if cancel_handle.is_some_and(|handle| handle.cancel_token.is_cancelled()) {
+            return Err(crate::error::Error::OperationCancelledError(
+                "Request was cancelled before it was sent".to_string(),
+            ));
+        }
         Ok(self.admit(start.elapsed()))
     }
 

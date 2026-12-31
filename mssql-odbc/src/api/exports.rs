@@ -100,6 +100,8 @@ pub unsafe extern "C" fn SQLGetEnvAttr(
 ///   `string_length` bytes of UTF-16, or through a NUL terminator when
 ///   `string_length` is `SQL_NTS`. `SQL_COPT_SS_SERVER_SPN` ignores
 ///   `string_length`, as native does, and must always be NUL-terminated.
+///   `SQL_COPT_SS_ATTACHDBFILENAME` reads at most `_MAX_PATH` characters of
+///   an explicit-length value, as native does.
 /// - `string_length` is used only for string-type attributes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn SQLSetConnectAttrW(

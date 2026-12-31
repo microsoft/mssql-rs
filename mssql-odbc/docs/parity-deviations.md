@@ -1986,9 +1986,10 @@ msodbcsql build is measured.
     stripping trailing fractional zeros and then the decimal point before
     reporting `01004`, and reports `22003` when only integer digits are left
     and they do not fit (`ConvertToChar` and `SizeToFit` in
-    `odbc/sqlccnvt.cpp`). This driver follows those rules for bound columns
-    and procedure output parameters delivered as `SQL_C_CHAR` or `SQL_C_WCHAR`
-    (`fit_text` in `src/conversion/numeric_text.rs`), with one exception.
+    `odbc/sqlccnvt.cpp`). This driver follows those rules for bound columns,
+    procedure output parameters and `SQLGetData` delivered as `SQL_C_CHAR` or
+    `SQL_C_WCHAR` (`fit_text` in `src/conversion/numeric_text.rs`), with one
+    exception.
     Through `SQL_C_WCHAR`, msodbcsql returns `SQL_SUCCESS` with only the
     leading digits that fit and their byte length:
     `CAST(12345 AS DECIMAL(10,0))` into a 6-byte buffer arrives as `12` with
@@ -2002,17 +2003,55 @@ msodbcsql build is measured.
     `ConvertToWChar` narrows through
     `ConvertToChar`, but the caller that turns its `22003` into success was
     not traced, so the measurement is the evidence here. Pinned by
-    `bound_row_writer_truncates_exact_numerics_like_msodbcsql` and the e2e
-    `NumericTextTruncationLiveTest.WcharDecimalIntegerOverflowIsOutOfRange`,
-    which asserts each driver's result. The diagnostic is the record msodbcsql
+    `bound_row_writer_truncates_exact_numerics_like_msodbcsql`,
+    `get_data_number_text_matches_msodbcsql` and the e2e
+    `NumericTextTruncationLiveTest.WcharDecimalIntegerOverflowIsOutOfRange`
+    and `NumericTextTruncationLiveTest.GetDataWcharDecimalIntegerOverflow`,
+    which assert each driver's result. The diagnostic is the record msodbcsql
     posts for `SQL_C_CHAR`: `[22003]`, native 0, `Numeric value out of range`.
+    With any `22003` on either target, this driver leaves the buffer
+    unwritten, where msodbcsql writes the digits that fit, terminated
+    (`1234567.0000` into 7 bytes arrives as `123456`). Bound columns and
+    `SQLGetData` also leave the length untouched, where msodbcsql writes 0;
+    a procedure output parameter sets its indicator to 0, as msodbcsql does
+    (`output_params::write_value`), which is `SQLBindParameter`'s shared
+    length/indicator; an octet-length pointer bound separately through the
+    APD stays untouched. ODBC leaves both undefined after
+    `SQL_ERROR`. Measured through `SQLGetData`, and pinned by the untouched
+    buffer and length in `get_data_number_text_matches_msodbcsql`.
     Signed off by Theekshna Kotian (product owner) on 2026-12-28 (option A in
-    the PR #1197 discussion). Bound fetch follows these rules since
-    [AB#52262](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/52262);
-    `SQLGetData` still reports every truncation as `01004` until
+    the PR #1197 discussion), and extended to `SQLGetData` on 2026-12-29.
+    Bound fetch follows these rules since
+    [AB#52262](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/52262),
+    `SQLGetData` since
     [AB#52304](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/52304).
 
-59. **A streamed `SQL_C_WCHAR` value with an odd number of bytes is sent
+59. **After a `SQL_C_DEFAULT` `SQLGetData` call truncates an exact numeric,
+    the next call returns an empty success, not `SQL_NO_DATA`.** msodbcsql
+    converts a `decimal`, `numeric`, `money` or `smallmoney` value to text once
+    and discards what does not fit, so after a `01004` the next `SQLGetData`
+    on the column returns `SQL_SUCCESS` with length 0 (an empty string for a
+    character target, nothing for another type), and the call after that
+    `SQL_NO_DATA`. A character follow-up with no room for the terminator
+    (`01004`, length 0) or to a type the number cannot convert to (`07006`)
+    leaves the column in that state. This driver does the same. The exception is a first call
+    with `SQL_C_DEFAULT`, which for these types means `SQL_C_CHAR`: there
+    msodbcsql's next call is `SQL_NO_DATA` at once. The cause is in
+    `SQLGetData` (`odbc/sqlcdata.cpp`): after the conversion, a column is marked
+    `STMT_ST_GETDATA_DONE` unless `fCType` is `SQL_C_CHAR` or `SQL_C_WCHAR` and
+    the call returned `SQL_SUCCESS_WITH_INFO`, and that test sees the
+    unresolved `SQL_C_DEFAULT`. This driver resolves `SQL_C_DEFAULT` before
+    delivery, so both spellings of the same request behave alike: the
+    truncated value's follow-up returns the empty success either way.
+    Measured against msodbcsql 18.7.1.1 (`SQL_DRIVER_VER` `18.07.0001`) for
+    the four types at every buffer size from 0 to 8 bytes and at 128 bytes. Pinned by the e2e
+    `NumericTextTruncationLiveTest.GetDataDefaultTruncationFollowUp`, which
+    asserts each driver's result. Signed off by Theekshna Kotian (product
+    owner) on 2026-12-29, in the
+    [AB#52304](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/52304)
+    plan review.
+
+60. **A streamed `SQL_C_WCHAR` value with an odd number of bytes is sent
     whole, and SQL Server rejects the statement.** msodbcsql sends only whole
     UTF-16 code units of a data-at-execution `SQL_C_WCHAR` value, rejoining a
     unit split across pieces, and drops a trailing half unit: the first five

@@ -65,6 +65,7 @@ pub const SQL_COPT_SS_ACCESS_TOKEN: SqlInteger = 1256;
 pub const SQL_COPT_SS_INTEGRATED_SECURITY: SqlInteger = 1203;
 pub const SQL_COPT_SS_ENCRYPT: SqlInteger = 1223;
 pub const SQL_COPT_SS_TRUST_SERVER_CERTIFICATE: SqlInteger = 1228;
+pub const SQL_COPT_SS_ATTACHDBFILENAME: SqlInteger = 1221;
 pub const SQL_COPT_SS_SERVER_SPN: SqlInteger = 1229;
 pub const SQL_COPT_SS_APPLICATION_INTENT: SqlInteger = 1247;
 pub const SQL_COPT_SS_MULTISUBNET_FAILOVER: SqlInteger = 1248;
@@ -82,6 +83,13 @@ pub const SQL_AU_AD_SPA: u32 = 7;
 
 pub(crate) const MAX_SPN: usize = 260;
 
+/// msodbcsql's `_MAX_PATH` (`FILENAME_MAX` off Windows, `xplat.h`): the longest
+/// `AttachDBFileName` keyword or `SQL_COPT_SS_ATTACHDBFILENAME` value, in UTF-16 units.
+#[cfg(windows)]
+pub(crate) const MAX_ATTACH_DB_FILE_PATH: usize = 260;
+#[cfg(not(windows))]
+pub(crate) const MAX_ATTACH_DB_FILE_PATH: usize = libc::FILENAME_MAX as usize;
+
 /// `SQL_COPT_SS_USER_DATA` (`SQL_COPT_SS_BASE + 5`): an opaque application
 /// pointer stored on the connection. See
 /// [`DbcState::user_data`](crate::handles::dbc::DbcState::user_data).
@@ -89,6 +97,9 @@ pub const SQL_COPT_SS_USER_DATA: SqlInteger = 1205;
 
 /// Physical client connection GUID string. Get-only; requires a connection.
 pub const SQL_COPT_SS_CLIENT_CONNECTION_ID: SqlInteger = 1233;
+
+/// Server session ID from the TDS packet header. Get-only; requires a connection.
+pub const SQL_COPT_SS_SPID: SqlInteger = 1401;
 
 /// `SQL_COPT_SS_WARN_ON_CP_ERROR` (`SQL_COPT_SS_BASE_EX + 3`). Takes
 /// [`SQL_WARN_NO`] / [`SQL_WARN_YES`]; see

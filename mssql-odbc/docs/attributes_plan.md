@@ -72,10 +72,12 @@ mssql-python, so `SQL_ATTR_CONNECTION_POOLING` is out of scope.
 | `SQL_COPT_SS_ENCRYPT` | ✅ | ✅ | attribute overrides keyword |
 | `SQL_COPT_SS_TRUST_SERVER_CERTIFICATE` | ✅ | ✅ | reports effective policy |
 | `SQL_COPT_SS_SERVER_SPN` | ✅ | ✅ | pre-connect; overrides `ServerSPN`; read to the NUL terminator regardless of `StringLength` (as native); max 260 UTF-16 code units, `HY090` if exceeded |
+| `SQL_COPT_SS_ATTACHDBFILENAME` | ✅ | ✅ | AB#52144; pre-connect; overrides `AttachDBFileName` and is sent in LOGIN7; max `_MAX_PATH` UTF-16 code units (260 on Windows, `FILENAME_MAX` elsewhere): an over-long `SQL_NTS` value is `HY090` and clears the old value, while an explicit `StringLength` is truncated; a null value suppresses the keyword |
 | `SQL_COPT_SS_APPLICATION_INTENT` | ✅ | ✅ | pre-connect; overrides `ApplicationIntent`; a null value selects `READWRITE`; for non-null input, a negative `StringLength` other than `SQL_NTS` (and, in the non-Windows wide setter, `SQL_NTS * 2`) is `HY090` and keeps the old value; the Unix ANSI `SQLSetConnectAttr` entry rejects `SQL_NTS * 2` too; invalid value clears the override and returns `HY024` |
 | `SQL_COPT_SS_AUTHENTICATION` | ✅ | ✅ | pre-connect; overrides `Authentication`; `SQL_AU_NONE` suppresses the keyword and `SQL_AU_RESET` restores keyword precedence without immediately changing readback |
 | `SQL_COPT_SS_CONNECT_RETRY_COUNT` | ✗ `HY092` | ✅ | AB#52141; `SQLSMALLINT`, `StringLength` 2; `08003` unless connected; 0 if the server declined session recovery |
 | `SQL_COPT_SS_CONNECT_RETRY_INTERVAL` | ✗ `HY092` | ✅ | AB#52141; `SQLSMALLINT`, `StringLength` 2; `08003` unless connected |
+| `SQL_COPT_SS_SPID` | ✗ `HY092` | ✅ | AB#52145; `SQLUINTEGER`, `StringLength` 4; `HY011` unless connected; reads the current TDS session ID without a round trip |
 | `SQL_COPT_SS_WARN_ON_CP_ERROR` | ✅ | ✅ | settable pre- and post-connect; `HY024` outside `SQL_WARN_NO`/`SQL_WARN_YES` (deviation 23) |
 | `SQL_COPT_SS_AUTOBEGINTXN` | ✅ unchecked | ✗ `HY092` | low 32 bits nonzero = on (default); survives disconnect. See [transactions plan §4.2](transactions_plan.md) |
 | `SQL_COPT_SS_USER_DATA` | ✅ unchecked | ✅ low 32 bits, `StringLength` 4 | opaque cookie; any state; default null (`SQL_UD_NOTSET`); survives disconnect (AB#52142) |
@@ -83,24 +85,39 @@ mssql-python, so `SQL_ATTR_CONNECTION_POOLING` is out of scope.
 The remaining recognized connection attributes are pending in S5b and return
 their measured not-implemented diagnostic; an unknown identifier returns `HY092`.
 
-The Server SPN and application-intent getters return the stored spelling,
-including the resolved keyword while connected. With neither set, they return
-an empty string and `READWRITE`, respectively. Disconnect clears keyword-derived
+The Server SPN, attach-file, and application-intent getters return the stored
+spelling, including the resolved keyword while connected. With neither set,
+they return an empty string, an empty string, and `READWRITE`, respectively.
+Disconnect clears keyword-derived
 strings but preserves attributes set explicitly. Connected sets return
 `HY011` once any entry-point length checks have passed. The wide intent
-setter checks a non-null input's length before the state check
+and attach-file setters check a non-null input's length before the state check
 (`sqlcmisc.cpp:1657-1688`, `:2637-2641`). A direct Windows msodbcsql
 18.07.0001 probe returned `HY090` for `-5` and `SQL_IS_POINTER` in both
-states, and `HY011` for a valid-length connected set.
+states, and `HY011` for a valid-length connected set. On Unix, the wide setter
+also accepts `SQL_NTS * sizeof(SQLWCHAR)` for these string attributes, matching
+unixODBC's doubled-wide-terminator compatibility path.
 
-On Unix, unixODBC can replay explicit-length ANSI and wide strings through the
-same entry point without identifying the encoding. When the bytes are valid UTF-8
-with optional trailing NUL padding, the driver interprets them as ANSI. Use
-`SQL_NTS` or the connection-string keywords to avoid ambiguous wide replay.
-As in msodbcsql, that entry point returns `HY090` before checking connection
-state or decoding when a string's byte length is negative or exceeds
-`FILENAME_MAX` (4096 on Linux, 1024 on macOS). A trailing odd byte in wide
-replay is ignored.
+On Unix, unixODBC can replay wide pre-connect attributes through the
+unsuffixed `SQLSetConnectAttr` entry point. ANSI pre-connect strings decode
+with the DBC's client encoding, matching msodbcsql's `CP_ACP` conversion in
+`sqlcmisc.cpp`. For `SQL_COPT_SS_ATTACHDBFILENAME`, an explicit byte length
+that includes a NUL selects wide replay, as in msodbcsql's `memchr` check.
+Wide callers should include the terminating NUL in the explicit byte length;
+ANSI callers should use `SQL_NTS` or a byte count that excludes the terminator.
+
+`SERVER_SPN` and `APPLICATION_INTENT` retain a pre-existing Unix divergence:
+explicit-length text in the client encoding with only trailing NUL padding is
+treated as ANSI. Native applies the NUL-based wide replay rule to both as well.
+A follow-up should align that padding behavior and measure its impact on
+applications passing padded ANSI buffers. For ANSI values, use `SQL_NTS` or a
+byte count that excludes the terminator; connection-string keywords also avoid
+the replay ambiguity.
+
+As in msodbcsql, the unsuffixed entry point returns `HY090` before checking
+connection state or decoding when a string's byte length is negative (except
+`SQL_NTS`) or exceeds `FILENAME_MAX` (4096 on Linux, 1024 on macOS). A trailing
+odd byte in wide replay is ignored.
 
 Authentication readback reports the native `SQL_AU_*` code, not the negotiated
 authentication method. Without an explicit attribute, a login attempt records
@@ -466,8 +483,9 @@ Two details worth calling out because they are not derivable from the ODBC spec:
   overwrites `conninfo.DataBase` while parsing keywords.
 - **Unix pre-connect replay:** unixODBC caches wide character attributes as
   ANSI before a DSN-less connection identifies the driver, then prefers the
-  unsuffixed `SQLSetConnectAttr` symbol when replaying them. The Unix shim
-  decodes that UTF-8 value and routes it through the shared wide implementation.
+  unsuffixed `SQLSetConnectAttr` symbol when replaying them. For this catalog
+  attribute, the Unix shim decodes the UTF-8 value and routes it through the
+  shared wide implementation.
 - **Set post-connect:** emits `USE [<db>]` with `]` doubled for quoting
   (`sqlcfunc.cpp:1933-1972` always bracket-quotes). A transaction stays open
   across the switch; an **open cursor is rejected with `24000`** rather than
@@ -641,7 +659,8 @@ the value reported back through `SQLGetConnectAttr`, pinned by a unit test, so
 the two cannot drift.
 
 **Follow-up routing:** `MULTISUBNET_FAILOVER` was routed in AB#49293, and
-`APPLICATION_INTENT`, `SERVER_SPN`, and `AUTHENTICATION` in AB#52140. See S5b
+`APPLICATION_INTENT`, `SERVER_SPN`, and `AUTHENTICATION` in AB#52140, and
+`ATTACHDBFILENAME` in AB#52144. See S5b
 for the remaining attributes. `TNIR` accepts off only.
 `CONNECT_RETRY_COUNT`/`_INTERVAL` turned out not to route at all: msodbcsql
 treats both as get-only (`HY092` on set) and reports the live connection's
@@ -658,12 +677,12 @@ values, so they shipped as getters under AB#52141 (§2).
 **Scope**
 - **Route the remaining keyword-equivalent attributes (F5)**, each one measured
   first: `FAILOVER_PARTNER`,
-  `FAILOVER_PARTNER_SPN`, `ATTACHDBFILENAME`, `OLDPWD`. `MULTISUBNET_FAILOVER`
+  `FAILOVER_PARTNER_SPN`, `OLDPWD`. `MULTISUBNET_FAILOVER`
   is routed (AB#49293), as are `AUTHENTICATION`, `APPLICATION_INTENT`, and
-  `SERVER_SPN` (AB#52140). `TNIR` is deliberately omitted, with off accepted
+  `SERVER_SPN` (AB#52140), and `ATTACHDBFILENAME` (AB#52144). `TNIR` is deliberately omitted, with off accepted
   as a no-op and on returning `HYC00`.
-- **Read-only/diagnostic:** `SQL_COPT_SS_SPID`. `SQL_COPT_SS_USER_DATA` is
-  implemented (AB#52142).
+- **Read-only/diagnostic:** `SQL_COPT_SS_SPID` is implemented (see §2).
+  `SQL_COPT_SS_USER_DATA` is implemented (AB#52142).
   `SQL_COPT_SS_CLIENT_CONNECTION_ID` is implemented as a read-only UTF-16 GUID
   string; see the [tracing guide](driver-guide.md#tracing).
 - **Standard leftovers:** `SQL_ATTR_METADATA_ID = SQL_TRUE` (currently `HYC00`

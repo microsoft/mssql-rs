@@ -26,6 +26,7 @@ and pin them with a unit test rather than adding ledger noise.
 
 | Doc | Section | Topic | One-line resolution |
 | --- | --- | --- | --- |
+| `MS-TDS` | `2.2.1.7` | The answer to a withdrawn message | SQL Server answers a clean withdrawn SQL batch with `DONE_ERROR` and a withdrawn bulk load with `INFO` 3621 + `DONE_ERROR`, but can emit `ERROR` 4002 on multi-packet RPC withdrawals and `ENVCHANGE` 10 (rollback) + `SESSIONSTATE` when withdrawing inside a transaction; unparsed withdrawal settles only on `[INFO*] DONE_ERROR` (<= 8 KiB) and any other answer fails settlement and retires the shared connection |
 | `MS-TDS` | `2.2.5.3.2` | MARS `ALL_HEADERS` `OutstandingRequestCount` and error 3981 / 3988 modeling | `mssql-mock-tds` accepts counts above `1` in an 18-byte Transaction Descriptor header. Beside unsent output on another session it refuses `TM_COMMIT`, `TM_SAVE` and a savepoint `TM_ROLLBACK` (`3981` and the rollback `ENVCHANGE`), outer `TM_BEGIN` (`3988`) and a full `TM_ROLLBACK` with `fBeginXact` (rollback `ENVCHANGE`, then `3988`), and runs a full `TM_ROLLBACK`, as SQL Server 2025 did; it also refuses beside a request with nothing sent yet, which SQL Server waits for. |
 | `MS-TDS` | `2.2.5.3.3` | Rejecting a Trace Activity header below TDS 7.4 | The spec names no error; `mssql-mock-tds` answers with its own stand-in, ERROR 50000 and `DONE_ERROR`, keeps the connection, and records the violation; SQL Server's error is unverified |
 | `MS-TDS` | `2.2.5.4.3` / `2.2.7.4` | `INTNTYPE` columns without `fNullable` | Set `fNullable` on `INTNTYPE` columns in `mssql-mock-tds`; `Microsoft.Data.SqlClient` reads a non-nullable `INTNTYPE` column as fixed-length and misreads its length byte as data |
@@ -37,10 +38,12 @@ and pin them with a unit test rather than adding ledger noise.
 | `MS-TDS` | `2.2.6.9` | Transaction manager names | Prefix UTF-16LE names with their byte length and reject names over 32 UTF-16 code units before starting a command |
 | `MS-TDS` | `2.2.6.9` | Zero-length `TM_PROPAGATE_XACT` cookie | An empty `US_VARBYTE` cookie unenlists the connection rather than enlisting it; keep the bytes and document the meaning |
 | `MS-TDS` | `2.2.6.9` | `TM_ROLLBACK_XACT` names, savepoints and `fBeginXact` | A savepoint rollback answers `DONE` without `ENVCHANGE`; the latest remaining savepoint of a name matches in any case, wins over the exact transaction name and is used up; an unmatched name yields `6401`; contrary to the spec, `fBeginXact` on a savepoint rollback yields `3978` and ends the transaction |
+| `MS-TDS` | `2.2.7.6` | Session state after `DONE_SRVERROR` | SqlClient treats `DONE_SRVERROR` as fatal except on its attention and reader-close drains; we fail the request like `DONE_ERROR` and every reader, those drains included, marks the connection known-dead, even after a non-fatal ERROR |
 | `MS-TDS` | `2.2.7.7` | Token after a procedure call's `EXEC` `DONEINPROC` | SQL Server follows a prepared or parameterized batch's `EXEC` `DONEINPROC` (no count) with the wrapper's `RETURNSTATUS`/`RETURNVALUE` tail, not a `DONEPROC` or `DONEINPROC`; the RPC-tail look-ahead reads through a count-less, error-free one |
 | `MS-TDS` | `2.2.7.9` | `ENVCHANGE` type 17 (`TransactionEnded`) payload layout | Require outer `Length = 11` and accept either `(0, 8)` or `(8, 0)` descriptor layout (validating inner lengths before reading), clearing `transaction_descriptor` to `0` either way |
 | `MC-SMP` | `2.1` | SMP frames over TLS records and named-pipe messages | SQL Server parses each TLS record, and each message on its message-type named pipes, as whole SMP frames totalling at most one packet plus its SMP header, and drops the connection otherwise, so over TLS and named pipes each frame is written alone |
 | `MC-SMP` | `3.1.3.1` / `3.1.5.2.3` | Receive window wider than the initial four packets | SQL Server 2017–2025 honor a client `WNDW` of up to 1024 packets, and each client ACK costs the server sending time; `SmpSessionCore` supports configurable base windows up to 64 packets, grows ×4 up to 1024 from a shared pool at ≥ 32 MiB/s with half-window ACKs, and keeps 4 packets / ACK every 2 for fixed spec-default windows |
+| `MC-SMP` | `3.1.4.4` | `FIN` on a session whose request is still running | SQL Server kills the server session and fails the connection's next request with Msg 596, so a session whose request may still run is settled with `ATTENTION`, `EOM \| IGNORE`, or its framing tail instead, and the physical connection is retired without `FIN` when that cannot be done |
 | `MC-SMP` | `3.3.2.2` | SID of a new session | SQL Server closes the connection on a `SYN` whose SID skips past one above the highest SID opened (closed lower SIDs may be reused), so SIDs are allocated in sequence and each `SYN` is queued under the allocation lock |
 
 ## Entry template
@@ -61,6 +64,92 @@ and pin them with a unit test rather than adding ledger noise.
 
 Keep entries sorted by document (`MS-TDS`, then `MC-SMP`) and then numerically by section number.
 Mirror each entry's one-line resolution into the index table above.
+
+## MS-TDS 2.2.1.7 — The answer to a withdrawn message
+
+**What the spec says / leaves open.** `[MS-TDS] 2.2.1.7` has a client end a partly sent message with
+a packet carrying `IGNORE` and `EOM`, and the server then "returns a table response with a single
+DONE token ... that has a status of DONE_ERROR". It does not single out a bulk load's data message
+(`BulkLoad`, `0x07`), which the server starts loading before the message is complete.
+
+**What really happens.** On SQL Server 2025:
+- Outside a transaction (with TLS off and on):
+  - A 16 MiB SQL batch withdrawn while it is still being sent is answered by a single `DONE` with
+    `DONE_ERROR`, as the spec says.
+  - A bulk load's data withdrawn after 20,000 rows is answered by an `INFO` token first (Msg 3621,
+    class 0, "The statement has been terminated."), then by a `DONE` with `DONE_ERROR` and without
+    `MORE`, `ATTN` or `SRVERROR`. No row of it is loaded.
+- Measured on LocalDB `17.0.4025.3` (named pipes, plaintext after login):
+  - For SQL batches outside a transaction across packet sizes `2,048–32,576` (up to 26 packets) and
+    at packet size `8,000` (1–256 packets): withdrawing after ≤ 5 packets returns `DONE(0x0002,
+    curcmd 0x0000, rowcount 0)`, and withdrawing after 6+ packets with `XACT_ABORT OFF` returns
+    `DONE(0x0002, curcmd 0x00fd, rowcount 0)`. Outside a transaction at packet size `8,000`,
+    withdrawing an `sp_executesql` RPC after 1 or 5 packets also returns plain `DONE(0x0002, curcmd
+    0x0000, rowcount 0)` (4/4).
+  - At packet size `8,000`, withdrawing a batch or `sp_executesql` RPC after ≤ 5 packets inside a
+    committable Transaction Manager transaction returns `DONE(0x0002, curcmd 0x0000, rowcount 0)`
+    and leaves the transaction open; withdrawing a 6+ packet batch with `XACT_ABORT OFF` returns
+    `DONE(0x0002, curcmd 0x00fd, rowcount 0)` and leaves the transaction open.
+  - At packet size `8,000` with 6+ packets, withdrawing an `sp_executesql` RPC or withdrawing a
+    batch inside a committable TM transaction under `XACT_ABORT ON` emits additional tokens before
+    `DONE(0x0002, curcmd 0x00fd, rowcount 0)`, never `DONEPROC`:
+    - outside a transaction, a 6+ packet RPC returns `ERROR` 4002 (state 4, class 16) →
+      `DONE(DONE_ERROR)` (30/30);
+    - inside a committable TM transaction, a 6+ packet batch with `XACT_ABORT ON` returns
+      `ENVCHANGE` 10 (RollbackTransaction) → `SESSIONSTATE` → `DONE(DONE_ERROR)` with no `ERROR`
+      (20/20 rollbacks);
+    - inside a committable TM transaction, a 6+ packet RPC with either `XACT_ABORT OFF` or `ON`
+      returns `ERROR` 4002 → `ENVCHANGE` 10 (RollbackTransaction) → `SESSIONSTATE` →
+      `DONE(DONE_ERROR)` (40/40 rollbacks; 60/60 combined across both transactional kinds).
+  - Similarly, cancelling a running batch with `ATTENTION` inside a committable TM transaction at
+    packet size `8,000` under `XACT_ABORT ON` emits `ENVCHANGE` 10 (RollbackTransaction) →
+    `SESSIONSTATE` → `DONE(DONE_ERROR)` → `DONE(DONE_ATTN)` and rolls back the transaction (4/4),
+    whereas under `XACT_ABORT OFF` the transaction survives.
+
+**Resolution (what we do).** `NetworkTransport::drain_unparsed` (`UnparsedEnd::Withdrawal`) and
+`answers_withdrawal` accept as the answer to an unparsed withdrawal only a `DONE` with `DONE_ERROR`
+and without `MORE`, `ATTN` or `SRVERROR`, preceded by nothing but `INFO` tokens, at most 8 KiB in
+all — matching the cases where no connection-wide state changed (`SmpSettlement::Withdrawal`
+therefore keeps `skips_response() == false`). Any other withdrawal answer — including `ERROR`,
+`ENVCHANGE` (such as rollback type 10), `SESSIONSTATE`, wrong `DONE` flags, or answers exceeding 8
+KiB (whether crossed before or on the EOM packet) — fails settlement with `Error::ProtocolError`,
+marks the transport dead, and retires the shared physical connection
+(`SmpSession::retire_connection`), even if peer `FIN` accompanied the reply. An answer cut short by
+peer `FIN` (or a peer `FIN` dispatched before settlement starts) fails settlement with
+`Error::ConnectionClosed`, and a drain dropped after consuming part of an answer or after peer
+`FIN` — or a session retried, closed, aborted, or dropped after peer `FIN` arrives while an
+unvalidated withdrawal is still owed — retires the shared connection the same way: `drain_unparsed`
+cannot reconcile connection-wide transaction or session-state changes, and leaving the multiplexer
+alive would let sibling sessions reuse an invalidated transaction descriptor (SQL Server Msg 3971).
+After any failed or dropped settlement (including peer `FIN` while a withdrawal packet still waits
+for send credit), callers must re-read `smp_settlement()` (`Ended` reports `skips_response() ==
+false` for a clean peer close, `Close` reports `skips_response() == true`, and `Unsettleable`
+retires the shared connection on the next settle, close, abort, or drop). Unparsed `ATTENTION`
+settlement (`SmpSettlement::Attention`) already reports `skips_response() == true`, so higher MARS
+connection layers must reconcile or retire rather than reusing shared transaction state across an
+unparsed settlement.
+
+**Authoritative source.** Live SQL Server 2025:
+- `mcr.microsoft.com/mssql/server:2025-latest` (TLS off and on): driver wire traces of a 16 MiB SQL
+  batch withdrawn mid-send and a `BulkLoad` (`0x07`) data stream withdrawn after 20,000 rows (raw
+  106-byte SQL Server response captured in `WITHDRAWN_BULK_LOAD_ANSWER` in
+  `mssql-tds/src/connection/transport/network_transport/smp_tests.rs`).
+- LocalDB `17.0.4025.3` (named pipes, plaintext after login): empirical probes of non-transactional
+  batch withdrawals across packet sizes `2,048–32,576` (up to 26 packets), plus 1–256 packet batch
+  and `sp_executesql` RPC withdrawals, transactional batch/RPC withdrawals, and `ATTENTION` under
+  `XACT_ABORT OFF`/`ON` at packet size `8,000` (observing the 6-packet threshold, `ERROR` 4002,
+  `ENVCHANGE` 10, `SESSIONSTATE`, and sibling Msg 3971 when the shared connection was left alive).
+
+**Pinned by.** `mssql-tds/src/connection/transport/network_transport/smp_io.rs`
+(`answers_withdrawal`, `drain_unparsed`, `retire_if_request_may_be_active`, `smp_settlement`) +
+`mssql-tds/src/connection/transport/network_transport/smp_tests.rs`
+(`a_smp_session_holding_part_of_a_message_is_withdrawn` with captured `WITHDRAWN_BULK_LOAD_ANSWER`
+split across packets and synthetic token-sequence models of the observed rollback / `ERROR` 4002
+replies, `withdrawn_smp_session_with_peer_fin_retires_shared_connection`,
+`withdrawn_smp_session_dropped_wait_then_peer_fin_retires_on_followup`,
+`withdrawn_smp_session_peer_fin_before_settle_retires_shared_connection`,
+`withdrawn_smp_session_peer_fin_during_credit_wait_spares_siblings`, and
+`an_oversized_withdrawal_answer_is_refused` before EOM, before EOM + `FIN`, and on EOM).
 
 ## MS-TDS 2.2.5.3.2 — MARS `ALL_HEADERS` `OutstandingRequestCount` and error 3981 / 3988 modeling
 
@@ -554,6 +643,68 @@ Server answered `3902` rather than `3981`, matching the mock's `TM_COMMIT_ERROR_
 `malformed_transaction_manager_payloads_record_violation_and_close` (its "TM_ROLLBACK_XACT with
 name + fBeginXact=0" row).
 
+## MS-TDS 2.2.7.6 — Session state after `DONE_SRVERROR`
+
+**What the spec says / leaves open.** `DONE_SRVERROR` (0x100) is "used in place of DONE_ERROR when
+an error occurred on the current SQL statement, which is severe enough to require the result set,
+if any, to be discarded." The section does not say whether the session survives, nor that the flag
+can arrive after a non-fatal ERROR token or with no ERROR token at all.
+
+**What really happens.** `Microsoft.Data.SqlClient` adds a `FATAL_ERROR_CLASS` (20) error for a
+`DONE_SRVERROR`, whether or not ERROR tokens preceded it, with the note "the server will always break
+the connection in this case". It skips that branch on `RunBehavior.Clean` runs (`Clean` = 5, which
+`Attention` = 13 also contains): the attention settlement in `ProcessAttention` and the reader-close
+drain in `DrainData`. Live on SQL Server 2025 (17.x), a sysadmin's `RAISERROR('...', 20, 1) WITH LOG`
+returns ERROR 50000 (class 20), ERROR 2745 (class 16), ERROR 596 (class 21), then
+`DONE(ERROR | SRVERROR)`, and the server closes the session; class 18 returns only `DONE(ERROR)`.
+Under MARS on SQL Server 2025 LocalDB (`17.0.4025.3`, named pipes, plaintext after login), the same
+`RAISERROR` on one `[MC-SMP]` session ends with `DONE(ERROR | SRVERROR)` and `SMUX_FIN` and kills
+the entire physical connection (<1 ms if siblings are idle, ~2 s if a sibling is blocked mid-result,
+during which requests sent on a sibling silently never execute). No
+reproducible statement sent the flag without ERROR tokens, so that case is pinned with injected tokens.
+msodbcsql reads a different signal: its `OnMessage` in `sqlctokn.cpp` marks the connection dead for an ERROR
+token of class `MINFATALERR` (20) or higher, and `DONE_SRVERROR` only fails the statement. This comes from
+a review of that source, which was not checked here. Because the server sent the flag only with a class-20+
+ERROR, the two signals agree in the cases observed.
+
+**Resolution (what we do).** `DoneToken::has_error()` treats `DONE_SRVERROR` as a failure like
+`DONE_ERROR`, and every token reader calls `mark_connection_broken()` on a DONE, DONEPROC or
+DONEINPROC carrying it (and on a class-20+ `ERROR` token), so a broken session is never returned to
+a pool and, on `[MC-SMP]`, the shared physical connection is retired immediately so sibling sessions
+cannot keep sending onto a doomed pipe. Unparsed `[MC-SMP]` settlement and teardown also inspect
+every guaranteed `DONE` boundary — complete unread responses (`Discard`, `Close` after `FinReceived`,
+`Drop`/`close`/`abort`), unapplied `attention_settlement` tokens, and `AttentionAck` EOM tails
+(including unread non-EOM packet tails) — and retire the shared connection immediately on
+`DONE_SRVERROR` or a retained class-20+ `ERROR`. This deliberately goes
+further than SqlClient on its attention and drain paths: those paths also retire, because the
+server is documented to break the session whichever path reads the flag. The cost is that a
+cancelled request whose settlement carries `DONE_SRVERROR` is not treated as settled, so session
+recovery is disarmed for that connection where SqlClient would keep it.
+
+**Authoritative source.**
+[`Microsoft.Data.SqlClient` `TdsParser.TryProcessDone`](https://github.com/dotnet/SqlClient/blob/main/src/Microsoft.Data.SqlClient/src/Microsoft/Data/SqlClient/Parser/TdsParser.cs)
+(the `DONE_SRVERROR` branch); live SQL Server 2025 LocalDB (`17.0.4025.3`) MARS `RAISERROR(..., 20, 1) WITH LOG` probes.
+
+**Pinned by.** `done_token_has_error_reads_both_error_flags` (`mssql-tds/src/token/tokens.rs`),
+`a_server_error_done_retires_the_connection_on_every_read_path`
+(`mssql-tds/src/connection/tds_client/tests/response_state.rs`),
+`a_server_error_done_ending_a_row_set_retires_the_connection` and
+`completing_a_failed_row_set_accepts_an_error_flagged_done_proc`
+(`mssql-tds/src/connection/tds_client/tests/statement_errors.rs`),
+`settle_smp_session_retires_on_attention_ack_with_server_error`,
+`smp_parsed_attention_drain_retires_connection_on_fatal_error`,
+`smp_parsed_attention_drain_retires_before_next_await_on_fatal_prefix`,
+`smp_discard_and_drop_retire_connection_on_unread_fatal_error`, and
+`tds_client_fatal_error_and_server_error_done_retire_shared_smp_connection`
+(`mssql-tds/src/connection/transport/network_transport/smp_tests.rs`),
+`unframed_scanner_reassembles_split_header_and_multi_chunk_packets`,
+`unframed_scanner_ignores_flag_like_tail_on_non_final_packet`,
+`unframed_scanner_finds_flag_in_second_message_and_resets_tail_at_eom`, and
+`unframed_scanner_rejects_short_and_empty_non_eom_headers`
+(`mssql-tds/src/connection/transport/network_transport/smp_io.rs`), and live by
+`test_server_error_done_fails_and_retires_the_connection`
+(`mssql-tds/tests/test_client_read_apis.rs`).
+
 ## MS-TDS 2.2.7.7 — Token after a procedure call's `EXEC` `DONEINPROC`
 
 **What the spec says / leaves open.** `[MS-TDS] 2.2.7.7` states that "a DONEINPROC token MUST be
@@ -765,6 +916,82 @@ elided when an intervening `DATA` already piggybacked it).
 `growth_is_advertised_at_once_even_off_the_ack_schedule`,
 `growth_pool_is_conserved_across_sessions`,
 `state_machine_invariants_hold_under_interleaved_traffic_and_wraparound`.
+
+## MC-SMP 3.1.4.4 — `FIN` on a session whose request is still running
+
+**What the spec says / leaves open.** `[MC-SMP] 3.1.4.4` lets the higher layer close an established
+session at any time: SMP sends `FIN` and enters FIN SENT. `[MS-TDS] 2.2.1.7` cancels a request with
+`ATTENTION`, or a partly sent one with `EOM | IGNORE`. Neither says what a `FIN` does to a request
+the server is still running, or to a message it holds only part of.
+
+**What really happens.** On SQL Server 2025, a `FIN` on a MARS session puts the server session (SPID)
+in the kill state when the session's request is still running, or the server holds only part of its
+message. The connection's next request, on any session, then fails with Msg 596 class 21 ("Cannot
+continue the execution because the session is in the kill state"), after Msg 3980 when the message
+was partly sent. The connection is closed and every sibling request is lost with it. Measured three
+rounds each, with the next request about 2 ms after the `FIN`:
+- a `USE tempdb; WAITFOR DELAY '00:00:03'` batch closed 500 ms in;
+- an 8 MiB batch closed 3 ms into its send.
+
+A `FIN` after the request completed on the server is harmless. A request closed that way never
+completes later on a live connection.
+
+Reference-driver divergence (`msodbcsql`): `Session::Close` (`Sql/Common/DK/sni/src/smux.cpp:645-741`)
+unconditionally sends or queues `SMUX_FIN` whenever `!m_fBadConnection` and closes the physical
+connection (`m_pSmux->InternalClose()`) only if that `FIN` cannot be sent or posted. Relying on a
+transport-level `FIN` whenever a session closes would put the server SPID into the kill state if
+any active or half-sent request escapes upper-layer cancellation, so `mssql-rs` settles active
+sessions at the transport boundary or retires the physical connection without `FIN` instead.
+
+**Resolution (what we do).** A session whose request may still run is never closed with `FIN`.
+`NetworkTransport` records four facts (`smp_request_may_be_active`) that say whether a request may
+still be active:
+- part of a message is sent (`smp_request.mid_message`);
+- a response is owed whose final `DONE`, or an `ATTENTION` acknowledgement, has not been read
+  (`smp_request.response_owed && !smp_request.response_done`);
+- an `INSERT BULK` preamble awaits its data (`awaiting_bulk_load`);
+- an `ATTENTION` is unacknowledged (`attention_outstanding`).
+
+`settle_smp_session` settles the session from those facts with `ATTENTION`, a header-only
+`EOM | IGNORE`, or by reading the packets that frame a final `DONE` already read. When the session
+cannot be settled — an `ATTENTION` is already outstanding, the transport failed, settlement fails
+or times out, or the transport is dropped/closed/aborted while active —
+`retire_if_request_may_be_active` retires the physical connection (`SmpSession::retire_connection`)
+without emitting a session `FIN`, marking the multiplexer retired even if it already failed. It
+does so only while one of the four facts still holds; otherwise only the session ends, as when a
+response's or an `ATTENTION` acknowledgement's framing tail fails or its wait is dropped (unparsed
+withdrawal answers that fail validation retire separately under `MS-TDS 2.2.1.7` because they may
+have discarded connection-wide state tokens).
+Graceful multiplexer shutdown (`SmpMultiplexer::shutdown(true)`) is the one exception: it `FIN`s
+every session once the whole connection is closed for good, when no later request can meet the kill
+state.
+
+**Authoritative source.**
+- Live SQL Server 2025 (`mcr.microsoft.com/mssql/server:2025-latest`), TLS off: empirical probe
+  closing an active MARS session with `FIN` mid-batch (`WAITFOR DELAY`) and mid-send (8 MiB batch),
+  then issuing `SELECT DB_NAME()` on a sibling session 2 ms and 5 s later (observing Msg 596 /
+  Msg 3980 and connection reset). That measures the first two facts only: `awaiting_bulk_load` and
+  `attention_outstanding` were not probed live and are treated as active by extension, so a wrong
+  guess costs an unneeded `ATTENTION` or a retired connection, never the kill state.
+- `msodbcsql` `Sql/Common/DK/sni/src/smux.cpp:645-741` (`Session::Close` sends/posts `SMUX_FIN` on
+  `!m_fBadConnection`, calling `m_pSmux->InternalClose()` only on send/post failure).
+
+**Pinned by.** `mssql-tds/src/connection/transport/network_transport/smp_io.rs` (`SmpSettlement`,
+`smp_settlement`, `settle_smp_session`, `retire_if_request_may_be_active`) +
+`mssql-tds/src/connection/transport/network_transport/smp_tests.rs`
+(`dropping_a_smp_session_whose_request_may_run_retires_the_connection`,
+`smp_retirement_after_eof_depends_on_active_work_at_drop_read_or_send`,
+`close_and_abort_retire_smp_connection_only_when_request_may_be_active`,
+`each_active_request_fact_alone_retires_the_connection_instead_of_a_fin`,
+`a_smp_session_owed_a_response_is_settled_with_attention`,
+`a_smp_session_holding_part_of_a_message_is_withdrawn`,
+`a_smp_session_awaiting_bulk_data_is_settled_with_attention`,
+`an_unacknowledged_smp_attention_leaves_its_session_unsettleable`,
+`reentering_cancellation_after_dropped_attention_rejects_and_retires`,
+`an_attention_acknowledgement_whose_framing_tail_fails_keeps_the_connection`,
+`a_wait_dropped_in_an_acknowledgements_framing_tail_ends_only_the_session`);
+`mssql-tds/src/connection/transport/smp/multiplexer/tests.rs` +
+`a_requested_retirement_is_the_failure_reported`.
 
 ## MC-SMP 3.3.2.2 — SID of a new session
 

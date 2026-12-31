@@ -142,6 +142,17 @@ on the `master` branch.
   unchanged and why. Describe the application-visible result (values,
   SQLSTATEs, indicators) in [`docs/driver-guide.md`](../../mssql-odbc/docs/driver-guide.md)
   in the same change.
+- When delivery of one value can span calls (a first read that truncates, then
+  follow-up `SQLGetData` calls), a rule that holds for one call state is easily
+  written as if it held for all, and a fallback path that keeps the older
+  behavior is easily left out of a general claim. Audit question: does each
+  rule in the guide name the call state it applies to (first call, follow-up
+  after a warning, after an error) and the paths it does not cover (null target,
+  a client encoding the fast path declines), and does it hold for every pairing
+  of those paths with those call states? Required test shape: one test per
+  documented call state and per excluded path, crossed with each other, that
+  drives the exported call sequence and asserts the documented return code,
+  indicator and bytes.
 
 ### 2.2. ODBC version handling
 
@@ -828,7 +839,10 @@ on; these guarantees were verified against msodbcsql's behavior.
   Manager and cold TLS initialization: a direct Rust call omits their stack cost.
   Keep native-stack concurrency tests intact rather than increasing worker stacks
   to mask an overflow. Use `small_stack_connect_test` with a release driver to
-  enforce the 128 KiB budget.
+  enforce the 128 KiB budget. Its stack use depends on the CPU: on AVX-512 agents,
+  Ubuntu 24.04's OpenSSL runs an AES-GCM routine with a ~1.6 KiB frame that AVX2
+  machines never reach. On a host without AVX-512, run the test binary under
+  Intel SDE (`sde64 -icx -- small_stack_connect_test`) to exercise that path.
 
 ## 11. Performance and FFI data movement
 
@@ -842,6 +856,14 @@ For ODBC hot paths:
   especially `Send` impls involving application buffers.
 - Preserve ODBC conversion and truncation reporting when bypassing
   `ColumnValues` materialization.
+- Generalizing a fast path (more value types, more targets) can move its
+  cheap type or target check from the caller into a non-inlined helper, so the
+  helper now runs for every value it then rejects. Audit question: on a
+  workload the change does not target, does any new call or check run per
+  value or per call? Required test shape: before opening the PR, measure Linux
+  callgrind Ir per unit (slope between 1 and 3 repetitions) on at least one
+  existing benchmark that reaches the changed dispatch but not the new path, and
+  keep its total within noise of the base.
 - A delivery fast path that computes its own slot, indicator or octet-length
   pointers repeats address math the general path's tests already pin, so its
   tests must pin that math again. Audit question: does any test drive this

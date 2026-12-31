@@ -935,6 +935,27 @@ fn take_result_set_description_preserves_matching_classification_and_clears_clie
     assert!(mismatched.data_classification().is_none());
 }
 
+// Unboxed, the reconnect's connect future made this about 16 KiB on x64, on the
+// recovery path's application-thread stack.
+#[test]
+fn reconnect_future_holds_a_boxed_connect() {
+    use crate::connection::session_recovery::SessionStateTable;
+
+    const MAX: usize = 4096;
+    let context = ClientContext::default();
+    let snapshot = SessionStateTable::new().snapshot(None, None, None);
+    let size = std::mem::size_of_val(&reconnect_with_policy(
+        &context,
+        &snapshot,
+        Duration::ZERO,
+        None,
+    ));
+    assert!(
+        size <= MAX,
+        "reconnect_with_policy future is {size} B, expected <= {MAX} B"
+    );
+}
+
 #[tokio::test]
 async fn reconnect_with_policy_honors_cancellation_retry_count_and_interval_budget() {
     use crate::connection::session_recovery::SessionStateTable;
@@ -1016,7 +1037,12 @@ async fn reconnect_with_policy_honors_cancellation_retry_count_and_interval_budg
     transient_ctx.prepare_for_connect().unwrap();
     let err = tokio::time::timeout(
         Duration::from_secs(5),
-        reconnect_with_policy(&transient_ctx, &snapshot, Duration::from_secs(3), None),
+        Box::pin(reconnect_with_policy(
+            &transient_ctx,
+            &snapshot,
+            Duration::from_secs(3),
+            None,
+        )),
     )
     .await
     .expect("must not sleep through a 60s retry interval on a 3s budget")

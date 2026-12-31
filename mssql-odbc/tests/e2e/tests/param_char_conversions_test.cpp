@@ -998,7 +998,7 @@ ODBC_TEST_F_MODES(CharConversionLiveTest, OddByteCountOnWideBufferIsFloored,
     EXPECT_EQ("abc", GetColumnChar(1));
     EXPECT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
 }
-// Parity registry entry 59: a streamed SQL_C_WCHAR value whose bytes add up to
+// Parity registry entry 60: a streamed SQL_C_WCHAR value whose bytes add up to
 // an odd total. This driver sends every byte, so SQL Server rejects the
 // statement (42000, native 8028 for nvarchar and 9420 for xml) and the session
 // survives. msodbcsql drops the half unit and stores the whole units. Asserted
@@ -1068,7 +1068,7 @@ ODBC_TEST_F_MODES(CharConversionLiveTest, OddByteCountStreamedValueIsSentWhole,
     EXPECT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
     ExecDirect("DROP TABLE #odd_sent_whole");
 }
-// Parity registry entry 59, the values this driver collects and converts whole
+// Parity registry entry 60, the values this driver collects and converts whole
 // rather than streams: each loses the odd byte without a diagnostic, as a bound
 // value does. msodbcsql drops it too, so both legs store `ab`; this driver
 // returns SQL_SUCCESS, where msodbcsql builds with bug 50982 fixed warn 01000.

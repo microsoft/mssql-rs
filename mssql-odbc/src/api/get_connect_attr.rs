@@ -16,6 +16,7 @@ use tracing::{debug, error};
 use super::current_catalog::get_current_catalog;
 use super::sqlstate::*;
 use crate::api::attributes::{AttrOp, AttrScope, unimplemented_attr_diag};
+use crate::api::odbc_types::SQL_COPT_SS_SPID;
 use crate::api::odbc_types::{
     SQL_ATTR_ACCESS_MODE, SQL_ATTR_AUTOCOMMIT, SQL_ATTR_CONNECTION_DEAD,
     SQL_ATTR_CONNECTION_TIMEOUT, SQL_ATTR_CURRENT_CATALOG, SQL_ATTR_LOGIN_TIMEOUT,
@@ -30,8 +31,8 @@ use crate::api::odbc_types::{
     SqlReturn, SqlSmallInt,
 };
 use crate::api::odbc_types::{
-    SQL_COPT_SS_APPLICATION_INTENT, SQL_COPT_SS_AUTHENTICATION, SQL_COPT_SS_SERVER_SPN,
-    SQL_NO_TOTAL, SqlWChar,
+    SQL_COPT_SS_APPLICATION_INTENT, SQL_COPT_SS_ATTACHDBFILENAME, SQL_COPT_SS_AUTHENTICATION,
+    SQL_COPT_SS_SERVER_SPN, SQL_NO_TOTAL, SqlWChar,
 };
 use crate::api::util::{write_if_some, write_wide_attr};
 use crate::connection::connection_string_parser::DEFAULT_APPLICATION_INTENT_ATTR;
@@ -146,38 +147,41 @@ fn sql_get_connect_attr_w_safe(
     };
     free_errors(&mut state);
 
-    match attribute {
-        SQL_COPT_SS_SERVER_SPN | SQL_COPT_SS_APPLICATION_INTENT => {
-            let settings = if state.connection_state == ConnectionState::Connected {
-                state.effective_vendor_settings.as_ref()
-            } else {
-                None
-            }
-            .unwrap_or(&state.vendor_overrides);
-            let value = if attribute == SQL_COPT_SS_SERVER_SPN {
-                settings.server_spn.as_deref().unwrap_or_default()
-            } else {
-                settings
-                    .application_intent
-                    .as_deref()
-                    .unwrap_or(DEFAULT_APPLICATION_INTENT_ATTR)
-            }
-            .to_owned();
-            let buffer_length = if buffer_length == SQL_NO_TOTAL as SqlInteger {
-                ((value.encode_utf16().count() + 1) * size_of::<SqlWChar>()) as SqlInteger
-            } else {
-                buffer_length
-            };
-            unsafe {
-                write_wide_attr(
-                    &mut *state,
-                    value_ptr.cast(),
-                    buffer_length,
-                    string_length_ptr,
-                    &value,
-                )
-            }
+    let settings = (state.connection_state == ConnectionState::Connected)
+        .then_some(state.effective_vendor_settings.as_ref())
+        .flatten()
+        .unwrap_or(&state.vendor_overrides);
+    let vendor_text = match attribute {
+        SQL_COPT_SS_SERVER_SPN => Some(settings.server_spn.as_deref().unwrap_or_default()),
+        SQL_COPT_SS_ATTACHDBFILENAME => {
+            Some(settings.attach_db_file.as_deref().unwrap_or_default())
         }
+        SQL_COPT_SS_APPLICATION_INTENT => Some(
+            settings
+                .application_intent
+                .as_deref()
+                .unwrap_or(DEFAULT_APPLICATION_INTENT_ATTR),
+        ),
+        _ => None,
+    };
+    if let Some(value) = vendor_text.map(str::to_owned) {
+        let buffer_length = if buffer_length == SQL_NO_TOTAL as SqlInteger {
+            ((value.encode_utf16().count() + 1) * size_of::<SqlWChar>()) as SqlInteger
+        } else {
+            buffer_length
+        };
+        return unsafe {
+            write_wide_attr(
+                &mut *state,
+                value_ptr.cast(),
+                buffer_length,
+                string_length_ptr,
+                &value,
+            )
+        };
+    }
+
+    match attribute {
         SQL_COPT_SS_AUTHENTICATION => {
             unsafe {
                 write_u32_attr(
@@ -202,6 +206,25 @@ fn sql_get_connect_attr_w_safe(
                 VectorVersion::V2 => 2,
             };
             unsafe { write_u32_attr(value_ptr, string_length_ptr, value) };
+            SQL_SUCCESS
+        }
+        SQL_COPT_SS_SPID => {
+            if state.connection_state != ConnectionState::Connected {
+                post_diag(&mut state, ERR_ATTRIBUTE_CANNOT_BE_SET_NOW);
+                return SQL_ERROR;
+            }
+            // A live DBC installs the snapshot before entering Connected under this lock.
+            let Some(spid) = state.wire.server_spid() else {
+                error!("SQLGetConnectAttrW: connected session has no SPID snapshot");
+                post_sql_error(
+                    &mut *state,
+                    SQLSTATE_HY000,
+                    0,
+                    "Connected session has no SPID snapshot",
+                );
+                return SQL_ERROR;
+            };
+            unsafe { write_u32_attr(value_ptr, string_length_ptr, u32::from(spid)) };
             SQL_SUCCESS
         }
         SQL_COPT_SS_CLIENT_CONNECTION_ID => {
@@ -1202,15 +1225,18 @@ mod tests {
         {
             let mut state = dbc.inner.lock().unwrap();
             state.vendor_overrides.application_intent = Some("rEaDoNlY".into());
+            state.vendor_overrides.attach_db_file = Some("C:\\attr.mdf".into());
             state.effective_vendor_settings = Some(VendorConnOverrides {
                 server_spn: Some("MSSQLSvc/keyword.example".into()),
                 application_intent: Some("rEaDoNlY".into()),
+                attach_db_file: Some("C:\\attr.mdf".into()),
                 ..VendorConnOverrides::default()
             });
             state.connection_state = ConnectionState::Connected;
         }
         assert_eq!(get_text(SQL_COPT_SS_SERVER_SPN), "MSSQLSvc/keyword.example");
         assert_eq!(get_text(SQL_COPT_SS_APPLICATION_INTENT), "rEaDoNlY");
+        assert_eq!(get_text(SQL_COPT_SS_ATTACHDBFILENAME), "C:\\attr.mdf");
         dbc.inner.lock().unwrap().connection_state = ConnectionState::Disconnected;
         assert_eq!(
             get_text(SQL_COPT_SS_SERVER_SPN),
@@ -1218,6 +1244,9 @@ mod tests {
             "a keyword-only SPN is not retained after disconnect"
         );
         assert_eq!(get_text(SQL_COPT_SS_APPLICATION_INTENT), "rEaDoNlY");
+        assert_eq!(get_text(SQL_COPT_SS_ATTACHDBFILENAME), "C:\\attr.mdf");
+        dbc.inner.lock().unwrap().vendor_overrides.attach_db_file = None;
+        assert_eq!(get_text(SQL_COPT_SS_ATTACHDBFILENAME), "");
     }
 
     #[test]
@@ -1831,6 +1860,81 @@ mod tests {
             )
         };
         (rc, out, len)
+    }
+
+    #[test]
+    fn server_spid_requires_a_connection_and_is_read_only() {
+        let h = TestHandles::with_env_dbc();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let mut out = u32::MAX;
+        let mut len = -1;
+        assert_eq!(
+            unsafe {
+                sql_get_connect_attr_w(
+                    h.dbc,
+                    SQL_COPT_SS_SPID,
+                    std::ptr::from_mut(&mut out).cast(),
+                    0,
+                    &mut len,
+                )
+            },
+            SQL_ERROR
+        );
+        assert_eq!(out, u32::MAX);
+        assert_eq!(len, -1);
+        assert_eq!(
+            dbc.inner.lock().unwrap().diag_records[0].sql_state,
+            SQLSTATE_HY011
+        );
+
+        assert_eq!(
+            unsafe { sql_set_connect_attr_w(h.dbc, SQL_COPT_SS_SPID, 42usize as SqlPointer, 0) },
+            SQL_ERROR
+        );
+        assert_eq!(
+            dbc.inner.lock().unwrap().diag_records[0].sql_state,
+            SQLSTATE_HY092
+        );
+    }
+
+    #[test]
+    fn server_spid_reads_mock_login_header_even_while_client_is_leased() {
+        use crate::handles::wire::{ClaimPolicy, LeaseReturn, WireOwner};
+
+        let h = TestHandles::with_env_dbc();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let _server = crate::test_support::connect_mock_server_with_spid(dbc, 0xABCD);
+        let lease = dbc
+            .inner
+            .lock()
+            .unwrap()
+            .wire
+            .claim(WireOwner::Connection, ClaimPolicy::IdleOnly)
+            .unwrap();
+
+        let mut out = [u32::MAX; 2];
+        let mut len = -1;
+        assert_eq!(
+            unsafe {
+                sql_get_connect_attr_w(
+                    h.dbc,
+                    SQL_COPT_SS_SPID,
+                    out.as_mut_ptr().cast(),
+                    0,
+                    &mut len,
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(out, [0xABCD, u32::MAX]);
+        assert_eq!(len, 4);
+        assert!(
+            dbc.inner
+                .lock()
+                .unwrap()
+                .wire
+                .restore(lease, LeaseReturn::Release)
+        );
     }
 
     #[test]

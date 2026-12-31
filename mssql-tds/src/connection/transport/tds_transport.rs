@@ -34,7 +34,10 @@ pub(crate) trait TdsTransport: TdsTokenStreamReader + Send + Sync + std::fmt::De
     fn packet_size(&self) -> u32;
 
     /// Close the transport connection.
-    /// This should cleanly shut down any underlying network connections.
+    /// This should cleanly shut down any underlying network connections and
+    /// release every owner of them. If that shutdown fails, or this future is
+    /// dropped before it finishes, the connection must still be released as by
+    /// [`Self::abort_transport`].
     async fn close_transport(&mut self) -> TdsResult<()>;
 
     /// Drop the connection without a protocol or TLS shutdown.
@@ -124,16 +127,25 @@ pub(crate) trait TdsTransport: TdsTokenStreamReader + Send + Sync + std::fmt::De
         Ok(true)
     }
 
-    /// Marks the connection as known-dead so [`connection_known_dead`] reports
-    /// `true` without touching the socket.
-    ///
-    /// Used when a server fatal-error token (severity/class ≥ 20) is observed on
-    /// a still-open socket: the session is unusable even though the transport
-    /// has not seen a socket-level failure, so a later pool checkout must
-    /// discard the connection.
+    /// Marks this session/transport as known-dead so [`connection_known_dead`]
+    /// reports `true` without touching the socket, preventing reuse on a later
+    /// pool checkout.
     ///
     /// [`connection_known_dead`]: TdsTransport::connection_known_dead
     fn mark_known_dead(&mut self) {}
+
+    /// Marks the physical connection broken without touching the socket, as
+    /// when a fatal server error (severity/class ≥ 20) or `DONE_SRVERROR` is
+    /// observed on a still-open socket.
+    ///
+    /// On a direct transport this matches [`mark_known_dead`]; on a multiplexed
+    /// `[MC-SMP]` transport it also retires the shared physical connection so
+    /// sibling sessions cannot keep sending while SQL Server closes the socket.
+    ///
+    /// [`mark_known_dead`]: TdsTransport::mark_known_dead
+    fn mark_connection_broken(&mut self) {
+        self.mark_known_dead();
+    }
 
     /// When the end-of-message packet of the last complete server response was
     /// read, or `None` while this transport is not recording it.

@@ -2469,7 +2469,7 @@ mod tests {
         }
     }
 
-    /// Parity registry entry 59: an untranscoded streamed `SQL_C_WCHAR` value
+    /// Parity registry entry 60: an untranscoded streamed `SQL_C_WCHAR` value
     /// goes to the wire with every byte the application supplied, including a
     /// trailing half code unit, bounded or not, whole or in pieces. SQL Server
     /// then rejects the statement; msodbcsql drops the byte instead.

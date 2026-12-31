@@ -334,6 +334,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Changed
 
+- `mssql-odbc`: the `AttachDBFileName` keyword now takes effect. Before, the
+  driver accepted and ignored it; now it sends the path in LOGIN7, so the
+  server tries to attach that database file and the connection fails if it
+  cannot. A value longer than `_MAX_PATH` characters (260 on Windows,
+  `FILENAME_MAX` elsewhere) is rejected, as in msodbcsql.
+  `SQL_COPT_SS_ATTACHDBFILENAME` (1221) is now supported before connecting and
+  overrides the keyword; it returns `HY011` once connected, and the getter
+  reports the effective path. `mssql-mock-tds`: `LoginDetails::attach_db_file`
+  exposes the received value (AB#52144).
+- `mssql-odbc` (Unix): the ANSI `SQLSetConnectAttr` entry point now decodes
+  pre-connect string attributes (`SQL_ATTR_CURRENT_CATALOG`, Server SPN,
+  application intent, vector type support, and attach file) with the locale's
+  client code page instead of UTF-8, matching msodbcsql.
 - `mssql-mock-tds`: `protocol::build_procedure_results` returns the handle
   unnamed with flags 0, as SQL Server echoes the unnamed `@handle` that
   `mssql-tds` sends, instead of `@handle` with `fNullable`. The mock's
@@ -494,6 +507,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   federated-auth flows.
 
 ### Fixed
+
+- `mssql-tds`: a request whose session recovery finishes as its `CancelHandle`
+  is cancelled now returns `OperationCancelledError` without being sent. Before,
+  a reconnect completing in the same poll that observed cancellation still
+  wrote the request, which the server could run before the cancellation's
+  ATTENTION arrived. The recovered session is kept (AB#50757).
+- `mssql-tds`: a DONE, DONEPROC or DONEINPROC carrying `DONE_SRVERROR`, which
+  SQL Server sends in place of `DONE_ERROR` for a severe error (MS-TDS
+  2.2.7.6), now fails the request like `DONE_ERROR` does. Before, with no
+  ERROR token, bulk loads, prepared batches, statement results, RPC tails,
+  cursor RPCs and `sp_unprepare` completed as success, and a `DONE_ERROR`
+  with no ERROR token did the same on the cursor and `sp_unprepare` paths.
+  `DoneToken::has_error()` now reports either flag, and
+  a `DONE_SRVERROR` also marks the connection dead on every read path (SqlClient
+  does so except on its attention and reader-close drains), so the
+  broken session is not reused even when a non-fatal ERROR preceded it
+  (#1205, AB#52373).
 
 - `mssql-tds`: a piggybacked prepexec orphan is now retained when cancellation,
   a timeout, or a serialization failure prevents any send, so its release can

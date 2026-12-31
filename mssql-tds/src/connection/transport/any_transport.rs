@@ -8,6 +8,7 @@ use tokio::io::ReadBuf;
 #[cfg(any(test, feature = "test-util", fuzzing))]
 use futures::future::Either;
 
+use crate::connection::tds_client::TdsServerSpid;
 use crate::connection::transport::network_transport::NetworkTransport;
 use crate::connection::transport::tds_transport::TdsTransport;
 use crate::core::{CancelHandle, TdsResult};
@@ -56,12 +57,48 @@ impl AnyTransport {
         Self::Network(transport)
     }
 
+    // Dark-launched for upcoming W1-3+ MARS connection slices (#953).
+    #[allow(dead_code)]
+    pub(crate) fn as_network(&self) -> Option<&NetworkTransport> {
+        match self {
+            Self::Network(transport) => Some(transport),
+            #[cfg(any(test, feature = "test-util", fuzzing))]
+            Self::Dynamic(_) => None,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn as_network_mut(&mut self) -> Option<&mut NetworkTransport> {
+        match self {
+            Self::Network(transport) => Some(transport),
+            #[cfg(any(test, feature = "test-util", fuzzing))]
+            Self::Dynamic(_) => None,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn into_network(self) -> Option<NetworkTransport> {
+        match self {
+            Self::Network(transport) => Some(transport),
+            #[cfg(any(test, feature = "test-util", fuzzing))]
+            Self::Dynamic(_) => None,
+        }
+    }
+
     #[cfg(any(test, feature = "test-util", fuzzing))]
     pub(crate) fn dynamic<T>(transport: T) -> Self
     where
         T: TdsTransport + 'static,
     {
         Self::Dynamic(Box::new(transport))
+    }
+
+    pub(crate) fn publish_session_spid(&mut self, spid: &TdsServerSpid) {
+        match self {
+            Self::Network(transport) => transport.publish_session_spid(spid),
+            #[cfg(any(test, feature = "test-util", fuzzing))]
+            Self::Dynamic(_) => spid.update(0),
+        }
     }
 
     pub(crate) async fn receive_token(
@@ -233,9 +270,13 @@ impl AnyTransport {
     }
 
     /// See [`NetworkTransport::consume_buffered_token`].
-    pub(crate) fn consume_buffered_token(&mut self, length: usize) -> TdsResult<()> {
+    pub(crate) fn consume_buffered_token(
+        &mut self,
+        length: usize,
+        ends_response: bool,
+    ) -> TdsResult<()> {
         match self {
-            Self::Network(transport) => transport.consume_buffered_token(length),
+            Self::Network(transport) => transport.consume_buffered_token(length, ends_response),
             #[cfg(any(test, feature = "test-util", fuzzing))]
             Self::Dynamic(_) => Err(crate::error::Error::ImplementationError(
                 "Dynamic transports buffer no tokens".to_string(),
@@ -547,6 +588,17 @@ impl AnyTransport {
             Self::Network(transport) => TdsTransport::mark_known_dead(transport),
             #[cfg(any(test, feature = "test-util", fuzzing))]
             Self::Dynamic(transport) => transport.mark_known_dead(),
+        }
+    }
+
+    /// Marks the physical connection broken without touching the socket,
+    /// retiring the shared `[MC-SMP]` multiplexer on MARS transports. See
+    /// [`TdsTransport::mark_connection_broken`].
+    pub(crate) fn mark_connection_broken(&mut self) {
+        match self {
+            Self::Network(transport) => TdsTransport::mark_connection_broken(transport),
+            #[cfg(any(test, feature = "test-util", fuzzing))]
+            Self::Dynamic(transport) => transport.mark_connection_broken(),
         }
     }
 
@@ -881,6 +933,28 @@ mod tests {
         assert!(matches!(
             transport.try_read_buffered_plp(&mut plp_state, &mut ReadBuf::new(&mut out)),
             Ok(None)
+        ));
+    }
+
+    #[tokio::test]
+    async fn network_accessors_distinguish_network_and_dynamic_arms() {
+        let mut net = AnyTransport::network(create_network_transport_with_data(&[]));
+        assert!(net.as_network().is_some());
+        assert!(net.as_network_mut().is_some());
+        assert!(net.into_network().is_some());
+
+        let mut dyn_t = AnyTransport::dynamic(create_network_transport_with_data(&[]));
+        assert!(dyn_t.as_network().is_none());
+        assert!(dyn_t.as_network_mut().is_none());
+        assert!(dyn_t.into_network().is_none());
+    }
+
+    #[tokio::test]
+    async fn dynamic_arm_rejects_consume_buffered_token() {
+        let mut dyn_t = AnyTransport::dynamic(create_network_transport_with_data(&[]));
+        assert!(matches!(
+            dyn_t.consume_buffered_token(13, true),
+            Err(crate::error::Error::ImplementationError(_))
         ));
     }
 }
