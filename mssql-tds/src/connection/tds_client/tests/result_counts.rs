@@ -1280,6 +1280,10 @@ async fn prepared_batch_drain_settled_cancellation_keeps_the_connection() {
             peer.write_all(&first).await.unwrap();
             // The ATTENTION, then its acknowledgement ends the response.
             read_until(&mut peer, &mut received, 2).await;
+            assert!(
+                received.ends_with(&crate::test_packet_support::ATTENTION_PACKET),
+                "the second message was not an ATTENTION: {received:02x?}"
+            );
             let ack = TestPacketBuilder::new(PacketType::TabularResult)
                 .append_bytes(&tail_done_bytes(TokenType::Done, DoneStatus::ATTN))
                 .build();

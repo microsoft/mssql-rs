@@ -382,7 +382,8 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   recovery disarmed, and the error variant the site's precedence requires), plus a decode failure
   and a rejected side effect at the top level and inside a row set, with and without a preceding
   fatal ERROR that has already marked the connection dead, and for each site newly routed through
-  `retire_after_failed_drain` a cancellation whose ATTENTION the peer acknowledges (the original
+  `retire_after_failed_drain` a cancellation whose ATTENTION the peer acknowledges only after
+  matching the exact ATTENTION packet bytes, not after counting end-of-message packets (the original
   cancellation returned, the connection live, recovery armed, and a follow-up reading its own
   reply); falsify by removing the retire call at each site, by replacing it with an unconditional
   `abort_transport()`, and by flipping the precedence. Every read after a non-final DONE is a new
