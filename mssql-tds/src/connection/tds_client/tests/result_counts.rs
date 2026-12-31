@@ -935,8 +935,8 @@ async fn prepared_batch_count_mismatch_drops_the_stream_before_a_followup_send()
             // The batch request, then the follow-up's.
             crate::test_packet_support::read_tds_message(&mut peer).await;
             assert_eq!(
-                crate::test_packet_support::read_transaction_manager_request(&mut peer).await,
-                crate::test_packet_support::save_transaction_request("point"),
+                crate::test_packet_support::read_tds_message(&mut peer).await,
+                crate::test_packet_support::save_transaction_message("point"),
                 "the next message was not the follow-up"
             );
             peer.write_all(&reply).await.unwrap();
@@ -1397,8 +1397,8 @@ async fn prepared_batch_drain_settled_cancellation_keeps_the_connection() {
             peer.write_all(&ack).await.unwrap();
             // The follow-up gets a reply only it can claim.
             assert_eq!(
-                crate::test_packet_support::read_transaction_manager_request(&mut peer).await,
-                crate::test_packet_support::save_transaction_request("point"),
+                crate::test_packet_support::read_tds_message(&mut peer).await,
+                crate::test_packet_support::save_transaction_message("point"),
                 "the next message was not the follow-up"
             );
             let reply = TestPacketBuilder::new(PacketType::TabularResult)

@@ -765,8 +765,8 @@ async fn consume_done_token_settled_cancellation_keeps_the_connection() {
             );
             peer.write_all(&attention_ack).await.unwrap();
             assert_eq!(
-                crate::test_packet_support::read_transaction_manager_request(&mut peer).await,
-                crate::test_packet_support::save_transaction_request("point"),
+                crate::test_packet_support::read_tds_message(&mut peer).await,
+                crate::test_packet_support::save_transaction_message("point"),
                 "the next message was not the follow-up"
             );
             peer.write_all(&follow_up_reply).await.unwrap();
@@ -1084,10 +1084,8 @@ async fn unsettled_interruption_drops_the_stream_before_a_followup_send() {
                 // have succeeded, so the cancellation can come from nowhere
                 // else.
                 let follow_up = match next_request {
-                    Next::Save => crate::test_packet_support::save_transaction_request("point"),
-                    Next::DtcAddress => {
-                        crate::test_packet_support::GET_DTC_ADDRESS_REQUEST.to_vec()
-                    }
+                    Next::Save => crate::test_packet_support::save_transaction_message("point"),
+                    Next::DtcAddress => crate::test_packet_support::get_dtc_address_message(),
                 };
                 let (ready, armed) = tokio::sync::oneshot::channel::<()>();
                 let server = tokio::spawn(async move {
@@ -1103,8 +1101,7 @@ async fn unsettled_interruption_drops_the_stream_before_a_followup_send() {
                     if acknowledged {
                         peer.write_all(&ack).await.unwrap();
                         assert_eq!(
-                            crate::test_packet_support::read_transaction_manager_request(&mut peer)
-                                .await,
+                            crate::test_packet_support::read_tds_message(&mut peer).await,
                             follow_up,
                             "the next message was not the follow-up"
                         );
