@@ -198,6 +198,9 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
     pooled connections, whole-run counts) while the behavior under test is per unit (per session,
     leg, or connection), so it can pass when no unit qualifies and fail falsely when one does.
     *Fix:* key the oracle on the unit.
+    For source-discovery gates, can one detected file hide a skipped sibling? Inject drift
+    into every file in the guarded set, require a diagnostic for each path, and falsify by
+    hiding one file while the gate still exits nonzero.
 12. **Setup inside a timing window.** A test that bounds elapsed time, or races an operation
     against a delay (a held lock, a delayed answer), starts its clock or the delay before
     variable-cost setup is done: an import, a source or fixture build, a connection, first-use

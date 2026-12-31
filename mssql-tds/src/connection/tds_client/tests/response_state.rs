@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+use super::*;
 
 #[tokio::test]
 async fn complete_current_result_parks_a_following_rowset() {
@@ -439,7 +440,7 @@ async fn a_server_error_done_retires_the_connection_on_every_read_path() {
 }
 
 /// A single-INT-column row used to drive the streaming bulk-load path.
-struct IntRow(i32);
+pub(super) struct IntRow(i32);
 
 #[async_trait]
 impl BulkLoadRow for IntRow {
@@ -792,10 +793,8 @@ async fn execute_sp_unprepare_clears_stale_info_messages() {
     // Regression: token-consuming commands beyond the execute*/query family
     // (here sp_unprepare, which drains via drain_stream) must also reset the
     // info buffer so a prior command's messages don't leak into this one.
-    let mut client = create_test_client_with_tokens(vec![
-        info_token(0, 0, "unprepare info"),
-        done_no_more(),
-    ]);
+    let mut client =
+        create_test_client_with_tokens(vec![info_token(0, 0, "unprepare info"), done_no_more()]);
 
     // Stale message left over from an earlier command / login.
     client.extend_info_messages(vec![SqlInfoMessage {
@@ -831,7 +830,7 @@ async fn execute_sp_unprepare_clears_stale_info_messages() {
 
 /// Builds a minimal `CryptoMetadata` describing an encrypted `int` output
 /// parameter (AEAD cipher, base type `IntN`).
-fn ae_crypto_metadata() -> crate::query::metadata::CryptoMetadata {
+pub(super) fn ae_crypto_metadata() -> crate::query::metadata::CryptoMetadata {
     use crate::datatypes::sqldatatypes::{
         FixedLengthTypes, TdsDataType, TypeInfo, TypeInfoVariant,
     };
@@ -852,7 +851,7 @@ fn ae_crypto_metadata() -> crate::query::metadata::CryptoMetadata {
 
 /// Builds a RETURNVALUE token named `name` carrying `value`, with the given
 /// optional crypto metadata (present = encrypted output parameter).
-fn ae_return_value_token(
+pub(super) fn ae_return_value_token(
     name: &str,
     value: ColumnValues,
     crypto: Option<crate::query::metadata::CryptoMetadata>,
@@ -882,7 +881,7 @@ fn ae_return_value_token(
     }
 }
 
-fn insert_test_cek(client: &mut TdsClient, name: &str, cek: Vec<u8>) {
+pub(super) fn insert_test_cek(client: &mut TdsClient, name: &str, cek: Vec<u8>) {
     client.output_param_ceks.insert(
         TdsClient::normalize_param_name(name),
         std::sync::Arc::new(zeroize::Zeroizing::new(cek)),
@@ -975,8 +974,7 @@ fn attention_settlement_captures_plain_prepexec_handle() {
 fn attention_settlement_replays_connection_level_side_effects() {
     use crate::connection::transport::network_transport::AttentionSettlement;
     use crate::token::tokens::{
-        EnvChangeContainer, EnvChangeToken, EnvChangeTokenSubType, ErrorToken,
-        SessionStateToken,
+        EnvChangeContainer, EnvChangeToken, EnvChangeTokenSubType, ErrorToken, SessionStateToken,
     };
 
     let mut client = create_test_client();
@@ -1215,10 +1213,7 @@ async fn reconnect_aborts_old_transport_without_waiting_for_graceful_shutdown() 
     let mut client = create_test_client_with_transport(transport);
     client.recovery_context.session_recovery_negotiated = true;
     let result = client.reconnect(Duration::ZERO, None).await;
-    assert!(matches!(
-        result,
-        Err(crate::error::Error::TimeoutError(_))
-    ));
+    assert!(matches!(result, Err(crate::error::Error::TimeoutError(_))));
     assert!(client.is_connection_dead());
     assert_eq!(closes.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
@@ -1301,7 +1296,10 @@ async fn recovery_without_time_for_the_next_retry_reports_timeout() {
     .await
     .expect("recovery must not sleep through a 10s retry interval on a 2s budget");
     let err = result.unwrap_err();
-    assert!(matches!(err, crate::error::Error::TimeoutError(_)), "{err:?}");
+    assert!(
+        matches!(err, crate::error::Error::TimeoutError(_)),
+        "{err:?}"
+    );
     assert_eq!(client.requests_admitted(), 0);
     assert!(client.is_session_recovery_enabled());
 }

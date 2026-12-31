@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+use super::*;
 
 // A compile failure (bad syntax) returns no `@handle`, so nothing was
 // materialized and the statement must not claim an identity.
@@ -105,15 +106,35 @@ fn reuses_prepared_requires_a_live_handle_on_a_live_connection() {
     let mut client = create_test_client();
     client.prepared_handles.insert(sid(5), 5);
     assert!(!client.reuses_prepared(&PreparedStatement::new("SELECT 1")));
-    assert!(client.reuses_prepared(&PreparedStatement::materialized_for_test("SELECT 1", sid(5))));
+    assert!(
+        client.reuses_prepared(&PreparedStatement::materialized_for_test(
+            "SELECT 1",
+            sid(5)
+        ))
+    );
     // A reconnect or reset cleared this one, so the execute re-declares.
-    assert!(!client.reuses_prepared(&PreparedStatement::materialized_for_test("SELECT 1", sid(6))));
+    assert!(
+        !client.reuses_prepared(&PreparedStatement::materialized_for_test(
+            "SELECT 1",
+            sid(6)
+        ))
+    );
     // A dead connection without session recovery is not recovered, so the
     // handle is still used; with recovery it is cleared before sending.
     client.mark_connection_dead();
-    assert!(client.reuses_prepared(&PreparedStatement::materialized_for_test("SELECT 1", sid(5))));
+    assert!(
+        client.reuses_prepared(&PreparedStatement::materialized_for_test(
+            "SELECT 1",
+            sid(5)
+        ))
+    );
     client.recovery_context.session_recovery_negotiated = true;
-    assert!(!client.reuses_prepared(&PreparedStatement::materialized_for_test("SELECT 1", sid(5))));
+    assert!(
+        !client.reuses_prepared(&PreparedStatement::materialized_for_test(
+            "SELECT 1",
+            sid(5)
+        ))
+    );
 }
 
 /// Inside the liveness check interval the pre-send check neither polls nor
@@ -130,7 +151,10 @@ async fn reuses_prepared_follows_the_liveness_check_interval() {
         .restart_response_clock(Instant::now() + Duration::from_secs(3600));
 
     assert!(client.reuses_prepared(&statement));
-    assert_eq!(client.check_and_reconnect(Some(1), None).await.unwrap(), Duration::ZERO);
+    assert_eq!(
+        client.check_and_reconnect(Some(1), None).await.unwrap(),
+        Duration::ZERO
+    );
     assert!(client.reuses_prepared(&statement));
 
     client.expire_liveness_check_for_test();
@@ -831,7 +855,7 @@ fn done_proc_final() -> Tokens {
     })
 }
 
-fn return_status(value: i32) -> Tokens {
+pub(super) fn return_status(value: i32) -> Tokens {
     Tokens::ReturnStatus(crate::token::tokens::ReturnStatusToken { value })
 }
 
@@ -1031,8 +1055,7 @@ async fn cancelled_row_read_normalizes_client_state_after_attention() {
             .append_bytes(&done_bytes(DoneStatus::ATTN.bits()))
             .build(),
     );
-    let (transport, _written) =
-        create_network_transport_with_live_peer_capturing_writes(&response);
+    let (transport, _written) = create_network_transport_with_live_peer_capturing_writes(&response);
     let mut client = create_test_client_with_any_transport(AnyTransport::network(transport));
     client.current_metadata = Some(int_column_metadata(1));
     client.current_result_set_has_been_read_till_end = false;
@@ -1089,8 +1112,7 @@ async fn cancel_query_does_not_wait_for_an_uncached_encryption_key() {
         };
         let (transport, mut written) =
             create_network_transport_with_live_peer_capturing_writes(&response);
-        let mut client =
-            create_test_client_with_any_transport(AnyTransport::network(transport));
+        let mut client = create_test_client_with_any_transport(AnyTransport::network(transport));
         let calls = Arc::new(AtomicUsize::new(0));
         let mut context = ClientContext::default();
         context.register_column_encryption_key_store_provider(
@@ -1874,8 +1896,7 @@ async fn execute_sp_execute_clears_stale_metadata_when_no_result_set() {
 
 #[tokio::test]
 async fn get_dtc_address_clears_stale_metadata_when_no_result_set() {
-    assert_no_result_set_clears_metadata(async |c: &mut TdsClient| c.get_dtc_address().await)
-        .await;
+    assert_no_result_set_clears_metadata(async |c: &mut TdsClient| c.get_dtc_address().await).await;
 }
 
 #[test]
@@ -1926,11 +1947,7 @@ fn build_sp_describe_request_names_params_and_marks_output() {
     use crate::message::parameters::rpc_parameters::{RpcParameter, StatusFlags};
 
     let params = vec![
-        RpcParameter::new(
-            Some("@id".into()),
-            StatusFlags::NONE,
-            SqlType::Int(Some(1)),
-        ),
+        RpcParameter::new(Some("@id".into()), StatusFlags::NONE, SqlType::Int(Some(1))),
         RpcParameter::new(
             Some("@count".into()),
             StatusFlags::BY_REF_VALUE,
@@ -2064,15 +2081,15 @@ fn message_token_bytes(
     b
 }
 
-fn error_token_bytes(number: u32, _severity: u8, message: &str) -> Vec<u8> {
+pub(super) fn error_token_bytes(number: u32, _severity: u8, message: &str) -> Vec<u8> {
     message_token_bytes(crate::token::tokens::TokenType::Error, number, message)
 }
 
-fn info_token_bytes(number: u32, message: &str) -> Vec<u8> {
+pub(super) fn info_token_bytes(number: u32, message: &str) -> Vec<u8> {
     message_token_bytes(crate::token::tokens::TokenType::Info, number, message)
 }
 
-fn done_bytes(status: u16) -> Vec<u8> {
+pub(super) fn done_bytes(status: u16) -> Vec<u8> {
     let mut b = vec![crate::token::tokens::TokenType::Done as u8];
     b.extend_from_slice(&status.to_le_bytes());
     b.extend_from_slice(&0u16.to_le_bytes()); // cur_cmd
@@ -2092,7 +2109,7 @@ fn int_column_bytes(name: &str) -> Vec<u8> {
     b
 }
 
-fn colmetadata_single_int_bytes(name: &str) -> Vec<u8> {
+pub(super) fn colmetadata_single_int_bytes(name: &str) -> Vec<u8> {
     let mut b = vec![crate::token::tokens::TokenType::ColMetadata as u8];
     b.extend_from_slice(&1u16.to_le_bytes()); // column count
     b.extend(int_column_bytes(name));
@@ -2105,7 +2122,7 @@ fn colmetadata_single_int_bytes(name: &str) -> Vec<u8> {
 /// not encrypted (flags = 0), so it carries no per-column crypto metadata.
 /// Parsing these bytes without column-encryption awareness misreads the
 /// CEK-table prefix as column data and desynchronizes the stream.
-fn colmetadata_single_int_ae_bytes(name: &str) -> Vec<u8> {
+pub(super) fn colmetadata_single_int_ae_bytes(name: &str) -> Vec<u8> {
     let mut b = vec![crate::token::tokens::TokenType::ColMetadata as u8];
     b.extend_from_slice(&1u16.to_le_bytes()); // column count
     b.extend_from_slice(&0u16.to_le_bytes()); // empty CEK table
@@ -2120,7 +2137,7 @@ fn colmetadata_single_int_ae_bytes(name: &str) -> Vec<u8> {
 /// is modeled as Int4 so the row payload is a fixed 4 bytes; on the drain
 /// path the column must be decoded as raw ciphertext without resolving any
 /// decryptor, so this failure is never triggered.
-fn colmetadata_single_encrypted_int_ae_bytes(name: &str) -> Vec<u8> {
+pub(super) fn colmetadata_single_encrypted_int_ae_bytes(name: &str) -> Vec<u8> {
     use crate::token::parsers::common::test_utils::MockReader;
     const FLAG_ENCRYPTED: u16 = 0x0800;
     let int4 = crate::datatypes::sqldatatypes::TdsDataType::Int4 as u8;
@@ -2146,7 +2163,7 @@ fn colmetadata_single_encrypted_int_ae_bytes(name: &str) -> Vec<u8> {
     b
 }
 
-fn colmetadata_two_int_bytes(first: &str, second: &str) -> Vec<u8> {
+pub(super) fn colmetadata_two_int_bytes(first: &str, second: &str) -> Vec<u8> {
     let mut b = vec![crate::token::tokens::TokenType::ColMetadata as u8];
     b.extend_from_slice(&2u16.to_le_bytes()); // column count
     b.extend(int_column_bytes(first));
@@ -2154,13 +2171,13 @@ fn colmetadata_two_int_bytes(first: &str, second: &str) -> Vec<u8> {
     b
 }
 
-fn row_int_bytes(value: i32) -> Vec<u8> {
+pub(super) fn row_int_bytes(value: i32) -> Vec<u8> {
     let mut b = vec![crate::token::tokens::TokenType::Row as u8];
     b.extend_from_slice(&value.to_le_bytes()); // non-nullable Int4: 4 raw LE bytes
     b
 }
 
-fn row_two_int_bytes(a: i32, b_val: i32) -> Vec<u8> {
+pub(super) fn row_two_int_bytes(a: i32, b_val: i32) -> Vec<u8> {
     let mut b = vec![crate::token::tokens::TokenType::Row as u8];
     b.extend_from_slice(&a.to_le_bytes());
     b.extend_from_slice(&b_val.to_le_bytes());
@@ -2169,15 +2186,15 @@ fn row_two_int_bytes(a: i32, b_val: i32) -> Vec<u8> {
 
 /// NBCROW (0xD2) for a single Int4 column whose only value is NULL. The
 /// 1-byte null bitmap has bit 0 set, so no value bytes follow.
-fn nbcrow_single_null_bytes() -> Vec<u8> {
+pub(super) fn nbcrow_single_null_bytes() -> Vec<u8> {
     vec![crate::token::tokens::TokenType::NbcRow as u8, 0b0000_0001]
 }
 
-const DONE_MORE_ERROR: u16 = 0x0003; // DONE_MORE | DONE_ERROR
-const DONE_FINAL: u16 = 0x0000;
-const DONE_ERROR_FINAL: u16 = 0x0002; // DONE_ERROR, batch complete
+pub(super) const DONE_MORE_ERROR: u16 = 0x0003; // DONE_MORE | DONE_ERROR
+pub(super) const DONE_FINAL: u16 = 0x0000;
+pub(super) const DONE_ERROR_FINAL: u16 = 0x0002; // DONE_ERROR, batch complete
 
-fn expect_sql_error(err: crate::error::Error) -> crate::error::SqlServerDiagnostics {
+pub(super) fn expect_sql_error(err: crate::error::Error) -> crate::error::SqlServerDiagnostics {
     match err {
         crate::error::Error::SqlServerError { diagnostics } => diagnostics,
         other => panic!("expected a SqlServerError, got: {other:?}"),
@@ -2374,8 +2391,7 @@ fn cancelled_client_with_attention_ack() -> TdsClient {
     let response = TestPacketBuilder::new(PacketType::TabularResult)
         .append_bytes(&done_bytes(DoneStatus::ATTN.bits()))
         .build();
-    let (transport, _written) =
-        create_network_transport_with_live_peer_capturing_writes(&response);
+    let (transport, _written) = create_network_transport_with_live_peer_capturing_writes(&response);
     let mut client = create_test_client_with_any_transport(AnyTransport::network(transport));
     client.current_metadata = Some(int_column_metadata(1));
     client.current_result_set_has_been_read_till_end = false;

@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+use super::*;
+
 #[tokio::test]
 async fn transaction_response_drains_each_done_variant_before_applying_envchange() {
     let intermediate = |status| DoneToken {
@@ -157,7 +159,10 @@ async fn transaction_response_drain_error_aborts_stream_before_followup_send() {
             Next::Save => client.save_transaction("again".into()).await,
             Next::DtcAddress => client.get_dtc_address().await,
         };
-        followups.push((next_request, matches!(next, Err(Error::ConnectionClosed(_)))));
+        followups.push((
+            next_request,
+            matches!(next, Err(Error::ConnectionClosed(_))),
+        ));
     }
     assert!(
         followups.iter().all(|(_, closed)| *closed),
@@ -236,7 +241,7 @@ async fn transaction_response_surfaces_error_chain_cut_by_eof() {
     assert!(client.is_session_recovery_enabled());
 }
 
-async fn transaction_client_over_live_peer(
+pub(super) async fn transaction_client_over_live_peer(
     first_response: &[u8],
 ) -> (TdsClient, tokio::io::DuplexStream) {
     use tokio::io::AsyncWriteExt;
@@ -260,7 +265,12 @@ async fn transaction_response_dropped_after_done_more_retires_connection() {
         DtcAddress,
         CursorBoundary,
     }
-    for next_request in [Next::Commit, Next::Save, Next::DtcAddress, Next::CursorBoundary] {
+    for next_request in [
+        Next::Commit,
+        Next::Save,
+        Next::DtcAddress,
+        Next::CursorBoundary,
+    ] {
         let (mut client, _peer) =
             transaction_client_over_live_peer(&done_bytes(DoneStatus::MORE.bits())).await;
 
@@ -269,7 +279,10 @@ async fn transaction_response_dropped_after_done_more_retires_connection() {
             client.save_transaction("point".into()),
         )
         .await;
-        assert!(pending.is_err(), "the read after DONE_MORE must still be pending");
+        assert!(
+            pending.is_err(),
+            "the read after DONE_MORE must still be pending"
+        );
 
         assert!(client.is_connection_dead());
         assert!(client.probe_connection_dead(), "{next_request:?}");

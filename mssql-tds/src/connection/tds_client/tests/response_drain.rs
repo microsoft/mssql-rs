@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+use super::*;
 
 /// An *empty* chunk after marking the parameter NULL must still be a usage
 /// error, not a silent no-op: the empty-chunk short-circuit runs only after
@@ -83,9 +84,7 @@ async fn streamed_write_null_then_value_param() {
     // @a is NULL.
     client.write_streamed_null().unwrap();
     let status = client.end_streamed_param().await.unwrap();
-    assert!(
-        matches!(&status, StreamedParamStatus::NeedData { param_name } if param_name == "@b")
-    );
+    assert!(matches!(&status, StreamedParamStatus::NeedData { param_name } if param_name == "@b"));
 
     // @b carries a value.
     let value = [0x7Au8; 5];
@@ -197,16 +196,12 @@ async fn streamed_write_two_params_advances_need_data_then_done() {
         )
         .await
         .unwrap();
-    assert!(
-        matches!(&status, StreamedParamStatus::NeedData { param_name } if param_name == "@a")
-    );
+    assert!(matches!(&status, StreamedParamStatus::NeedData { param_name } if param_name == "@a"));
 
     let a_value = [0xA1u8; 4];
     client.write_streamed_chunk(&a_value).await.unwrap();
     let status = client.end_streamed_param().await.unwrap();
-    assert!(
-        matches!(&status, StreamedParamStatus::NeedData { param_name } if param_name == "@b")
-    );
+    assert!(matches!(&status, StreamedParamStatus::NeedData { param_name } if param_name == "@b"));
 
     let b_value = [0xB2u8; 5];
     client.write_streamed_chunk(&b_value).await.unwrap();
@@ -446,8 +441,7 @@ async fn begin_while_stream_active_errors() {
 #[tokio::test]
 async fn begin_rejects_unnamed_data_at_exec_param() {
     let mut client = create_test_client_with_tokens(vec![]);
-    let bad =
-        RpcParameter::data_at_exec(None, StatusFlags::NONE, StreamedSqlType::VarBinaryMax);
+    let bad = RpcParameter::data_at_exec(None, StatusFlags::NONE, StreamedSqlType::VarBinaryMax);
 
     let err = client
         .begin_sp_executesql("INSERT INTO t(v) VALUES (@v)".to_string(), vec![bad], ())
@@ -869,8 +863,7 @@ async fn prepared_stream_partial_cancel_retains_orphan_and_metadata() {
 async fn prepared_stream_interrupted_send_retires_without_writing_again() {
     use crate::security::describe_parameter_encryption::DescribeParameterEncryptionResult;
 
-    for (prior_packet, final_packet) in
-        [(false, true), (true, true), (false, false), (true, false)]
+    for (prior_packet, final_packet) in [(false, true), (true, true), (false, false), (true, false)]
     {
         let cancel = CancelHandle::new();
         let mut transport = TestTransport::with_tokens(vec![done_no_more()]);
@@ -1513,9 +1506,9 @@ async fn bulk_transaction_requests_use_subsecond_response_deadline() {
     let timeouts = timeouts.lock().unwrap();
     assert_eq!(timeouts.len(), 2);
     assert!(
-        timeouts.iter().all(|timeout| timeout
-            .is_some_and(|remaining| remaining > Duration::ZERO
-                && remaining <= Duration::from_millis(200)))
+        timeouts.iter().all(|timeout| timeout.is_some_and(
+            |remaining| remaining > Duration::ZERO && remaining <= Duration::from_millis(200)
+        ))
     );
 }
 
@@ -1534,12 +1527,18 @@ async fn rejected_transaction_names_leave_connection_usable() {
             .await,
         client.commit_transaction(Some(name.clone()), None).await,
         client.rollback_transaction(Some(name.clone()), None).await,
-        client.commit_transaction(None, Some(new_transaction())).await,
-        client.rollback_transaction(None, Some(new_transaction())).await,
+        client
+            .commit_transaction(None, Some(new_transaction()))
+            .await,
+        client
+            .rollback_transaction(None, Some(new_transaction()))
+            .await,
         client.save_transaction(name).await,
     ];
     for error in errors {
-        assert!(matches!(error, Err(UsageError(message)) if message.contains("32 UTF-16 code units")));
+        assert!(
+            matches!(error, Err(UsageError(message)) if message.contains("32 UTF-16 code units"))
+        );
     }
     assert!(matches!(
         client.save_transaction(String::new()).await,
@@ -1581,7 +1580,9 @@ async fn empty_rollback_name_preserves_active_transaction() {
         }),
         done_no_more(),
     ]);
-    client.execution_context.set_transaction_descriptor(descriptor);
+    client
+        .execution_context
+        .set_transaction_descriptor(descriptor);
     client.last_rows_affected = 7;
 
     assert!(matches!(
@@ -1619,9 +1620,11 @@ async fn transaction_options_bound_reads_without_leaking_into_later_requests() {
         )
         .await
         .unwrap();
-    assert!(timeouts.lock().unwrap()[0].is_some_and(|timeout| {
-        timeout > Duration::ZERO && timeout <= Duration::from_secs(1)
-    }));
+    assert!(
+        timeouts.lock().unwrap()[0].is_some_and(|timeout| {
+            timeout > Duration::ZERO && timeout <= Duration::from_secs(1)
+        })
+    );
     assert!(client.remaining_request_timeout.is_none());
     assert!(client.cancel_handle.is_none());
 

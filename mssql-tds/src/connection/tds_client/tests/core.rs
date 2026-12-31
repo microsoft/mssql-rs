@@ -2,32 +2,9 @@
 // Licensed under the MIT License.
 
 use super::*;
-use crate::connection::client_context::ClientContext;
-use crate::connection::cursor_ops::CursorClient;
 use crate::connection::transport::network_transport::TransportSslHandler;
 use crate::connection::transport::tds_transport::TdsTransport;
-use crate::core::{CancelHandle, TdsResult};
-use crate::datatypes::row_writer::RowWriter;
-use crate::error::Error;
-use crate::io::packet_reader::TdsPacketReader;
 use crate::io::reader_writer::{NetworkReader, NetworkWriter};
-use crate::io::token_stream::{
-    ColumnPolicy, ParserContext, RowHeader, RowPauseState, RowReadResult, TdsTokenStreamReader,
-};
-use crate::message::parameters::rpc_parameters::StreamedSqlType;
-use crate::test_client_support::byte_stream::tds_client_over_raw_bytes as client_over_bytes;
-use crate::test_client_support::byte_stream::tds_client_over_raw_bytes_with_column_encryption as client_over_bytes_with_ae;
-use crate::test_packet_support::{
-    TestPacketBuilder, create_network_transport_with_data,
-    create_network_transport_with_live_peer,
-    create_network_transport_with_live_peer_capturing_writes,
-};
-use crate::token::tokens::{
-    ColMetadataToken, CurrentCommand, DoneStatus, DoneToken, InfoToken, ReturnStatusToken,
-    TokenType, Tokens,
-};
-use async_trait::async_trait;
-use std::collections::VecDeque;
 
 #[tokio::test]
 async fn cancel_query_without_an_open_batch_does_not_touch_transport() {
@@ -40,11 +17,11 @@ async fn cancel_query_without_an_open_batch_does_not_touch_transport() {
 // ── Minimal mock transport for reconnect() unit tests ──
 
 #[derive(Debug)]
-struct TestTransport {
+pub(super) struct TestTransport {
     closed: bool,
-    last_response_at: Option<Instant>,
-    close_calls: Arc<std::sync::atomic::AtomicUsize>,
-    close_should_hang: bool,
+    pub(super) last_response_at: Option<Instant>,
+    pub(super) close_calls: Arc<std::sync::atomic::AtomicUsize>,
+    pub(super) close_should_hang: bool,
     pending_tokens: VecDeque<Tokens>,
     reset_mode: ResetConnectionMode,
     /// Mirrors the production writer's dispatch record so client tests can
@@ -52,80 +29,80 @@ struct TestTransport {
     reset_dispatched: bool,
     /// Every byte handed to `send` (request framing + payload), so tests can
     /// assert what was actually written to the wire.
-    sent: Arc<std::sync::Mutex<Vec<u8>>>,
+    pub(super) sent: Arc<std::sync::Mutex<Vec<u8>>>,
     packet_data: Vec<u8>,
     packet_pos: usize,
     /// Results the mock replays from `resume_row_into`, so tests can drive
     /// `read_row_column` down a specific arm (e.g. a `PlpPaused` result that
     /// makes the cursor emit `CursorColumn::PlpStreaming`).
-    resume_results: VecDeque<RowReadResult>,
+    pub(super) resume_results: VecDeque<RowReadResult>,
     /// Byte counts the mock replays from `read_active_plp_bytes` before it
     /// fails as a closed connection.
-    plp_read_results: VecDeque<usize>,
+    pub(super) plp_read_results: VecDeque<usize>,
     /// When set, the next (and every subsequent) `send` fails, simulating a
     /// mid-message wire failure. Shared so a test can flip it after setup.
     send_should_fail: Arc<std::sync::atomic::AtomicBool>,
     /// When set, `send` never returns, so a test can drive a write deadline
     /// without a real stalled peer.
-    send_should_hang: Arc<std::sync::atomic::AtomicBool>,
-    send_prefix_before_hang: bool,
-    stall_packet_type: Option<PacketType>,
+    pub(super) send_should_hang: Arc<std::sync::atomic::AtomicBool>,
+    pub(super) send_prefix_before_hang: bool,
+    pub(super) stall_packet_type: Option<PacketType>,
     /// Fires after the first successful send, allowing a multi-packet
     /// request to be cancelled while the server holds its first packet.
-    cancel_after_send: Option<tokio_util::sync::CancellationToken>,
-    cancel_on_writer_creation: Option<tokio_util::sync::CancellationToken>,
-    cancel_during_send: Option<tokio_util::sync::CancellationToken>,
-    sends_before_cancel: usize,
-    send_delay: Option<Duration>,
-    send_completion_delay: Option<Duration>,
+    pub(super) cancel_after_send: Option<tokio_util::sync::CancellationToken>,
+    pub(super) cancel_on_writer_creation: Option<tokio_util::sync::CancellationToken>,
+    pub(super) cancel_during_send: Option<tokio_util::sync::CancellationToken>,
+    pub(super) sends_before_cancel: usize,
+    pub(super) send_delay: Option<Duration>,
+    pub(super) send_completion_delay: Option<Duration>,
     /// Attentions requested, so a test can tell the cancel-a-sent-request
     /// path from the withdraw-a-partial-one path.
-    attentions: Arc<std::sync::atomic::AtomicUsize>,
+    pub(super) attentions: Arc<std::sync::atomic::AtomicUsize>,
     /// Cached liveness flag toggled by `mark_known_dead`, surfaced through
     /// `connection_known_dead` so tests can assert the fatal-error path.
     known_dead: bool,
     /// Reported by `response_fully_received`, as if the response's final
     /// packet had been framed.
-    response_complete: bool,
+    pub(super) response_complete: bool,
     receive_error: Option<crate::error::Error>,
-    receive_delay: Option<Duration>,
-    receive_should_hang: bool,
-    sync_header_available: bool,
+    pub(super) receive_delay: Option<Duration>,
+    pub(super) receive_should_hang: bool,
+    pub(super) sync_header_available: bool,
     /// Returned by the next `try_receive_row_header`, as if the buffered
     /// bytes it read were rejected.
-    sync_header_error: Option<crate::error::Error>,
-    sync_columns: VecDeque<ColumnValues>,
+    pub(super) sync_header_error: Option<crate::error::Error>,
+    pub(super) sync_columns: VecDeque<ColumnValues>,
     encryption_setting: NegotiatedEncryptionSetting,
     /// The `remaining_request_timeout` handed to each `receive_token`, so a
     /// test can assert which budget a read ran under without waiting for one
     /// to elapse.
-    receive_timeouts: Arc<std::sync::Mutex<Vec<Option<Duration>>>>,
+    pub(super) receive_timeouts: Arc<std::sync::Mutex<Vec<Option<Duration>>>>,
     /// Real time each `receive_data_classification` takes, so a test can
     /// see whether the client charges it to the request budget.
-    classification_delay: Option<Duration>,
+    pub(super) classification_delay: Option<Duration>,
     classification_calls: usize,
     /// Returned by the `receive_data_classification` call with this
     /// zero-based index instead of reading.
-    classification_error: Option<(usize, crate::error::Error)>,
+    pub(super) classification_error: Option<(usize, crate::error::Error)>,
     /// Returned by `receive_row_into` once the queued tokens run out,
     /// instead of the default `ConnectionClosed`.
-    row_read_error: Option<crate::error::Error>,
+    pub(super) row_read_error: Option<crate::error::Error>,
     /// Queued-token count at which the response stalls past the request's
     /// timeout: a read there times out, while a short wait for more of it
     /// finds nothing, after which the rest has arrived.
     response_pause_at: Option<usize>,
     /// Every wait `wanted_token_within` was given.
-    response_waits: Arc<std::sync::Mutex<Vec<Duration>>>,
+    pub(super) response_waits: Arc<std::sync::Mutex<Vec<Duration>>>,
     /// Cancelled by `wanted_token_within` before it reports the next token,
     /// as when a cancellation lands while the procedure tail arrives.
-    cancel_during_wait: Option<tokio_util::sync::CancellationToken>,
+    pub(super) cancel_during_wait: Option<tokio_util::sync::CancellationToken>,
     /// Cancelled by `receive_token`, before it checks its handle, when this
     /// many tokens remain, as when a cancellation lands as that token is read.
-    cancel_on_receive_at: Option<(usize, tokio_util::sync::CancellationToken)>,
+    pub(super) cancel_on_receive_at: Option<(usize, tokio_util::sync::CancellationToken)>,
 }
 
 impl TestTransport {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             closed: false,
             last_response_at: None,
@@ -171,7 +148,7 @@ impl TestTransport {
         }
     }
 
-    fn with_tokens(tokens: Vec<Tokens>) -> Self {
+    pub(super) fn with_tokens(tokens: Vec<Tokens>) -> Self {
         Self {
             pending_tokens: VecDeque::from(tokens),
             ..Self::new()
@@ -179,21 +156,21 @@ impl TestTransport {
     }
 
     /// `tokens`, with the response stalling before `tokens[pause_before]`.
-    fn with_tokens_pausing_before(tokens: Vec<Tokens>, pause_before: usize) -> Self {
+    pub(super) fn with_tokens_pausing_before(tokens: Vec<Tokens>, pause_before: usize) -> Self {
         Self {
             response_pause_at: Some(tokens.len() - pause_before),
             ..Self::with_tokens(tokens)
         }
     }
 
-    fn with_tokens_then_error(tokens: Vec<Tokens>, error: crate::error::Error) -> Self {
+    pub(super) fn with_tokens_then_error(tokens: Vec<Tokens>, error: crate::error::Error) -> Self {
         Self {
             receive_error: Some(error),
             ..Self::with_tokens(tokens)
         }
     }
 
-    fn with_packet_data(packet_data: Vec<u8>) -> Self {
+    pub(super) fn with_packet_data(packet_data: Vec<u8>) -> Self {
         Self {
             packet_data,
             ..Self::new()
@@ -306,8 +283,7 @@ impl TdsTokenStreamReader for TestTransport {
         _context: &ParserContext,
         remaining_request_timeout: Option<Duration>,
         cancel_handle: Option<&CancelHandle>,
-    ) -> TdsResult<Option<crate::token::data_classification::DataClassificationMetadata>>
-    {
+    ) -> TdsResult<Option<crate::token::data_classification::DataClassificationMetadata>> {
         self.receive_timeouts
             .lock()
             .unwrap()
@@ -659,15 +635,15 @@ impl crate::io::packet_reader::TdsPacketReader for TestTransport {
     }
 }
 
-fn create_test_client() -> TdsClient {
+pub(super) fn create_test_client() -> TdsClient {
     create_test_client_with_transport(TestTransport::new())
 }
 
-fn create_test_client_with_transport(transport: TestTransport) -> TdsClient {
+pub(super) fn create_test_client_with_transport(transport: TestTransport) -> TdsClient {
     create_test_client_with_any_transport(AnyTransport::dynamic(transport))
 }
 
-fn create_test_client_with_any_transport(transport: AnyTransport) -> TdsClient {
+pub(super) fn create_test_client_with_any_transport(transport: AnyTransport) -> TdsClient {
     create_test_client_with_context(
         transport,
         ClientContext::with_data_source("tcp:localhost,1433"),
@@ -687,22 +663,24 @@ fn create_test_client_with_context(
     )
 }
 
-const TEST_LIVENESS_INTERVAL: Duration = Duration::from_millis(5);
+pub(super) const TEST_LIVENESS_INTERVAL: Duration = Duration::from_millis(5);
 
 /// A client whose context sets a liveness check interval and whose session
 /// negotiated recovery, so its pre-send check may skip the socket poll.
-fn create_throttled_test_client() -> TdsClient {
+pub(super) fn create_throttled_test_client() -> TdsClient {
     let mut client_context = ClientContext::with_data_source("tcp:localhost,1433");
     client_context.liveness_check_interval = TEST_LIVENESS_INTERVAL;
-    let mut client =
-        create_test_client_with_context(AnyTransport::dynamic(TestTransport::new()), client_context);
+    let mut client = create_test_client_with_context(
+        AnyTransport::dynamic(TestTransport::new()),
+        client_context,
+    );
     client.recovery_context.session_recovery_negotiated = true;
     client
 }
 
 /// The synthetic context has no resolved connection policy, so a recovery
 /// attempt fails with this configuration error.
-fn assert_reconnect_attempted(result: TdsResult<Duration>) {
+pub(super) fn assert_reconnect_attempted(result: TdsResult<Duration>) {
     assert!(
         matches!(result, Err(crate::error::Error::ImplementationError(_))),
         "Expected a reconnect attempt's configuration error, got: {result:?}"
@@ -970,8 +948,7 @@ fn row_fetch_futures_stay_small() {
     let next_row_into = std::mem::size_of_val(&client.next_row_into(&mut sink));
     let next_row_into_dyn =
         std::mem::size_of_val(&client.next_row_into(&mut sink as &mut (dyn RowWriter + Send)));
-    let read_active_plp_chunk =
-        std::mem::size_of_val(&client.read_active_plp_chunk(&mut plp_out));
+    let read_active_plp_chunk = std::mem::size_of_val(&client.read_active_plp_chunk(&mut plp_out));
 
     for (name, size) in [
         ("next_row_cursor", next_row_cursor),
@@ -1040,9 +1017,8 @@ fn command_futures_stay_small() {
         &mut orphaned,
         (),
     ));
-    let begin_transaction = std::mem::size_of_val(
-        &client.begin_transaction(TransactionIsolationLevel::NoChange, None),
-    );
+    let begin_transaction =
+        std::mem::size_of_val(&client.begin_transaction(TransactionIsolationLevel::NoChange, None));
 
     for (name, size) in [
         ("execute", execute),
@@ -1089,7 +1065,7 @@ fn prepare_reset_connection_routes_mode_to_transport() {
     );
 }
 
-fn create_test_client_with_tokens(tokens: Vec<Tokens>) -> TdsClient {
+pub(super) fn create_test_client_with_tokens(tokens: Vec<Tokens>) -> TdsClient {
     let transport = AnyTransport::dynamic(TestTransport::with_tokens(tokens));
     let negotiated_settings =
         crate::handler::handler_factory::create_test_negotiated_settings_internal();
@@ -1165,7 +1141,9 @@ fn an_unflagged_done_still_closes_the_error_completion_chain() {
 
 /// Builds a client whose transport replays `tokens` and captures every byte
 /// written to the wire, returning the shared capture buffer alongside it.
-fn create_capturing_client(tokens: Vec<Tokens>) -> (TdsClient, Arc<std::sync::Mutex<Vec<u8>>>) {
+pub(super) fn create_capturing_client(
+    tokens: Vec<Tokens>,
+) -> (TdsClient, Arc<std::sync::Mutex<Vec<u8>>>) {
     let transport = TestTransport::with_tokens(tokens);
     let sent = Arc::clone(&transport.sent);
     let transport = AnyTransport::dynamic(transport);
@@ -1183,7 +1161,7 @@ fn create_capturing_client(tokens: Vec<Tokens>) -> (TdsClient, Arc<std::sync::Mu
     (client, sent)
 }
 
-fn set_vector_ack(client: &mut TdsClient, acknowledgement: Option<(u8, bool)>) {
+pub(super) fn set_vector_ack(client: &mut TdsClient, acknowledgement: Option<(u8, bool)>) {
     use crate::message::features::vectorfeature::VectorFeature;
     use crate::message::login::Feature;
 
@@ -1284,14 +1262,7 @@ async fn execute_vector_rpc(
         "execute_positional" => {
             let id = client.register_prepared_handle_for_test(7);
             client
-                .execute_sp_execute(
-                    id,
-                    Some(vec![param]),
-                    None,
-                    ValueBinding::ByName,
-                    false,
-                    (),
-                )
+                .execute_sp_execute(id, Some(vec![param]), None, ValueBinding::ByName, false, ())
                 .await
                 .map(|_| ())
         }
@@ -1345,7 +1316,13 @@ async fn float16_rpc_requires_acknowledged_version_two_before_writes() {
                     } else {
                         let err = result.expect_err(route);
                         assert!(
-                            matches!(&err, crate::error::Error::VectorVersionUnsupported { operation: crate::error::VectorOperation::Parameters, .. }),
+                            matches!(
+                                &err,
+                                crate::error::Error::VectorVersionUnsupported {
+                                    operation: crate::error::VectorOperation::Parameters,
+                                    ..
+                                }
+                            ),
                             "{route}: {err}"
                         );
                         assert!(sent.lock().unwrap().is_empty(), "{route}");
@@ -1469,7 +1446,13 @@ async fn vector_tvp_checks_templates_and_cells_before_writes() {
                     .await
                     .expect_err(case);
                 assert!(
-                    matches!(&err, crate::error::Error::VectorVersionUnsupported { operation: crate::error::VectorOperation::Parameters, .. }),
+                    matches!(
+                        &err,
+                        crate::error::Error::VectorVersionUnsupported {
+                            operation: crate::error::VectorOperation::Parameters,
+                            ..
+                        }
+                    ),
                     "{case}/{route}: {err}"
                 );
                 assert!(sent.lock().unwrap().is_empty(), "{case}/{route}");
@@ -1568,13 +1551,9 @@ async fn vector_bulk_load_checks_negotiation_before_insert_bulk() {
                 set_vector_ack(&mut client, acknowledgement);
                 let length = (VECTOR_HEADER_SIZE + base_type.element_size_bytes()) as i32;
                 let columns = vec![
-                    BulkCopyColumnMetadata::new(
-                        "v",
-                        SqlDbType::Vector,
-                        TdsDataType::Vector as u8,
-                    )
-                    .with_length(length, TypeLength::Variable(length))
-                    .with_scale(base_type as u8),
+                    BulkCopyColumnMetadata::new("v", SqlDbType::Vector, TdsDataType::Vector as u8)
+                        .with_length(length, TypeLength::Variable(length))
+                        .with_scale(base_type as u8),
                     BulkCopyColumnMetadata::new("id", SqlDbType::Int, TdsDataType::Int4 as u8)
                         .with_length(4, TypeLength::Fixed(4)),
                 ];
@@ -1606,7 +1585,13 @@ async fn vector_bulk_load_checks_negotiation_before_insert_bulk() {
                     && !map_only_int
                     && acknowledgement != Some((2, true))
                 {
-                    assert!(matches!(result, Err(crate::error::Error::VectorVersionUnsupported { operation: crate::error::VectorOperation::BulkCopy, .. })));
+                    assert!(matches!(
+                        result,
+                        Err(crate::error::Error::VectorVersionUnsupported {
+                            operation: crate::error::VectorOperation::BulkCopy,
+                            ..
+                        })
+                    ));
                     assert!(sent.lock().unwrap().is_empty());
                     assert!(!client.has_open_batch());
                 } else {
@@ -1644,7 +1629,16 @@ async fn vector_validation_runs_after_recovery_check() {
         let err = execute_vector_rpc(&mut client, route, param)
             .await
             .unwrap_err();
-        assert!(matches!(err, crate::error::Error::VectorVersionUnsupported { operation: crate::error::VectorOperation::Parameters, .. }), "{route}");
+        assert!(
+            matches!(
+                err,
+                crate::error::Error::VectorVersionUnsupported {
+                    operation: crate::error::VectorOperation::Parameters,
+                    ..
+                }
+            ),
+            "{route}"
+        );
         assert!(client.reconnect_elapsed_for_test.is_none(), "{route}");
         assert!(sent.lock().unwrap().is_empty(), "{route}");
     }
@@ -1687,7 +1681,7 @@ fn parameter_feature_validation_uses_current_session_settings() {
 
 /// Like [`create_capturing_client`], but shares the timeout each
 /// `receive_token` was given instead of the bytes written.
-fn create_timeout_observing_client(
+pub(super) fn create_timeout_observing_client(
     tokens: Vec<Tokens>,
 ) -> (TdsClient, Arc<std::sync::Mutex<Vec<Option<Duration>>>>) {
     let transport = TestTransport::with_tokens(tokens);
@@ -1710,7 +1704,7 @@ fn create_timeout_observing_client(
 /// Like [`create_capturing_client`], but also returns a shared flag that,
 /// when set, makes the transport's next `send` fail — used to exercise the
 /// mid-stream abort path of the streamed PLP write.
-fn create_failing_capturing_client(
+pub(super) fn create_failing_capturing_client(
     tokens: Vec<Tokens>,
 ) -> (TdsClient, std::sync::Arc<std::sync::atomic::AtomicBool>) {
     let transport = TestTransport::with_tokens(tokens);
@@ -1730,7 +1724,7 @@ fn create_failing_capturing_client(
     (client, fail)
 }
 
-fn done_no_more() -> Tokens {
+pub(super) fn done_no_more() -> Tokens {
     Tokens::Done(DoneToken {
         status: DoneStatus::FINAL,
         cur_cmd: CurrentCommand::Insert,

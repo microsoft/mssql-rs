@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+use super::*;
 
 #[tokio::test]
 async fn final_streamed_param_retires_unsettled_cancellation() {
@@ -278,8 +279,7 @@ async fn begin_execute_prepared_cancels_during_release_without_opening_stream() 
             transport.cancel_on_writer_creation = Some(cancel.cancel_token.clone());
         }
         let sent = Arc::clone(&transport.sent);
-        let mut client =
-            create_test_client_with_any_transport(AnyTransport::dynamic(transport));
+        let mut client = create_test_client_with_any_transport(AnyTransport::dynamic(transport));
         let id = client.issue_statement_id();
         client.prepared_handles.insert(id, 77);
         client

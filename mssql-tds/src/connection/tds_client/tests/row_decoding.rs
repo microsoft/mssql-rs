@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+use super::*;
 
 /// A decode failure in a synchronous column pull ends a `Continue` walk like
 /// one on the async path: a sql_variant whose base type byte is not a type.
@@ -9,11 +10,8 @@ async fn a_decode_failure_in_try_read_row_column_ends_the_walk() {
     let column = crate::query::metadata::ColumnMetadata {
         user_type: 0,
         flags: 0,
-        type_info: crate::datatypes::sqldatatypes::TypeInfo::var_len(
-            TdsDataType::SsVariant,
-            8009,
-        )
-        .unwrap(),
+        type_info: crate::datatypes::sqldatatypes::TypeInfo::var_len(TdsDataType::SsVariant, 8009)
+            .unwrap(),
         data_type: TdsDataType::SsVariant,
         column_name: "variant".to_string(),
         multi_part_name: None,
@@ -28,10 +26,8 @@ async fn a_decode_failure_in_try_read_row_column_ends_the_walk() {
     payload.extend_from_slice(&6_u32.to_le_bytes());
     payload.extend_from_slice(&[0x01, 0]);
     payload.extend_from_slice(&42_i32.to_le_bytes());
-    let mut packet =
-        TestPacketBuilder::new(crate::message::messages::PacketType::TabularResult);
-    let mut transport =
-        create_network_transport_with_data(&packet.append_bytes(&payload).build());
+    let mut packet = TestPacketBuilder::new(crate::message::messages::PacketType::TabularResult);
+    let mut transport = create_network_transport_with_data(&packet.append_bytes(&payload).build());
     assert_eq!(transport.read_byte().await.unwrap(), 0xff);
     let mut client = create_test_client_with_any_transport(AnyTransport::network(transport));
     client.current_metadata = Some(metadata);
@@ -57,11 +53,8 @@ async fn sync_cursor_decodes_buffered_sql_variant_with_base_type() {
     let column = crate::query::metadata::ColumnMetadata {
         user_type: 0,
         flags: 0,
-        type_info: crate::datatypes::sqldatatypes::TypeInfo::var_len(
-            TdsDataType::SsVariant,
-            8009,
-        )
-        .unwrap(),
+        type_info: crate::datatypes::sqldatatypes::TypeInfo::var_len(TdsDataType::SsVariant, 8009)
+            .unwrap(),
         data_type: TdsDataType::SsVariant,
         column_name: "variant".to_string(),
         multi_part_name: None,
@@ -76,10 +69,8 @@ async fn sync_cursor_decodes_buffered_sql_variant_with_base_type() {
     payload.extend_from_slice(&6_u32.to_le_bytes());
     payload.extend_from_slice(&[TdsDataType::Int4 as u8, 0]);
     payload.extend_from_slice(&42_i32.to_le_bytes());
-    let mut packet =
-        TestPacketBuilder::new(crate::message::messages::PacketType::TabularResult);
-    let mut transport =
-        create_network_transport_with_data(&packet.append_bytes(&payload).build());
+    let mut packet = TestPacketBuilder::new(crate::message::messages::PacketType::TabularResult);
+    let mut transport = create_network_transport_with_data(&packet.append_bytes(&payload).build());
     assert_eq!(transport.read_byte().await.unwrap(), 0xff);
     let mut client = create_test_client_with_any_transport(AnyTransport::network(transport));
     client.current_metadata = Some(metadata);
@@ -103,10 +94,8 @@ async fn buffered_row_poll_completes_without_parking_cursor_state() {
     let expected = [0x1234_5678_i32, -42_i32];
     let mut payload = vec![0xff, TokenType::Row as u8];
     payload.extend(expected.iter().flat_map(|value| value.to_le_bytes()));
-    let mut packet =
-        TestPacketBuilder::new(crate::message::messages::PacketType::TabularResult);
-    let mut transport =
-        create_network_transport_with_data(&packet.append_bytes(&payload).build());
+    let mut packet = TestPacketBuilder::new(crate::message::messages::PacketType::TabularResult);
+    let mut transport = create_network_transport_with_data(&packet.append_bytes(&payload).build());
     assert_eq!(transport.read_byte().await.unwrap(), 0xff);
     let mut client = create_test_client_with_any_transport(AnyTransport::network(transport));
     client.current_metadata = Some(int_column_metadata(expected.len()));
@@ -140,10 +129,8 @@ async fn buffered_prefix_capture_leaves_and_consumes_complete_plp() {
     payload.extend_from_slice(&4_u32.to_le_bytes());
     payload.extend_from_slice(&[b'o', 0, b'k', 0]);
     payload.extend_from_slice(&0_u32.to_le_bytes());
-    let mut packet =
-        TestPacketBuilder::new(crate::message::messages::PacketType::TabularResult);
-    let mut transport =
-        create_network_transport_with_data(&packet.append_bytes(&payload).build());
+    let mut packet = TestPacketBuilder::new(crate::message::messages::PacketType::TabularResult);
+    let mut transport = create_network_transport_with_data(&packet.append_bytes(&payload).build());
     assert_eq!(transport.read_byte().await.unwrap(), 0xff);
     let mut client = create_test_client_with_any_transport(AnyTransport::network(transport));
     client.current_metadata = Some(metadata);
@@ -167,8 +154,7 @@ async fn buffered_prefix_capture_leaves_and_consumes_complete_plp() {
     ));
 
     let mut bytes = [0_u8; 4];
-    let CursorPoll::Ready(Some(chunk)) =
-        client.try_read_row_plp_complete(2, &mut bytes).unwrap()
+    let CursorPoll::Ready(Some(chunk)) = client.try_read_row_plp_complete(2, &mut bytes).unwrap()
     else {
         panic!("complete buffered PLP should not require async continuation");
     };
@@ -185,10 +171,8 @@ async fn buffered_prefix_capture_updates_the_remaining_timeout() {
     let metadata = mixed_lob_metadata(1);
     let mut payload = vec![0xff, TokenType::Row as u8];
     payload.extend_from_slice(&42_i32.to_le_bytes());
-    let mut packet =
-        TestPacketBuilder::new(crate::message::messages::PacketType::TabularResult);
-    let mut transport =
-        create_network_transport_with_data(&packet.append_bytes(&payload).build());
+    let mut packet = TestPacketBuilder::new(crate::message::messages::PacketType::TabularResult);
+    let mut transport = create_network_transport_with_data(&packet.append_bytes(&payload).build());
     assert_eq!(transport.read_byte().await.unwrap(), 0xff);
     let mut client = create_test_client_with_any_transport(AnyTransport::network(transport));
     client.current_metadata = Some(metadata);
@@ -231,10 +215,8 @@ async fn buffered_prefix_capture_propagates_a_column_decode_error() {
         cek_table: vec![],
     });
     let payload = vec![0xff, TokenType::Row as u8, 3];
-    let mut packet =
-        TestPacketBuilder::new(crate::message::messages::PacketType::TabularResult);
-    let mut transport =
-        create_network_transport_with_data(&packet.append_bytes(&payload).build());
+    let mut packet = TestPacketBuilder::new(crate::message::messages::PacketType::TabularResult);
+    let mut transport = create_network_transport_with_data(&packet.append_bytes(&payload).build());
     assert_eq!(transport.read_byte().await.unwrap(), 0xff);
     let mut client = create_test_client_with_any_transport(AnyTransport::network(transport));
     client.current_metadata = Some(metadata);
@@ -255,8 +237,7 @@ async fn buffered_prefix_capture_continues_across_packets() {
     first_payload.extend_from_slice(&10_i32.to_le_bytes());
     first_payload.extend_from_slice(&second_value[..2]);
     let mut first = TestPacketBuilder::new(crate::message::messages::PacketType::TabularResult);
-    let mut second =
-        TestPacketBuilder::new(crate::message::messages::PacketType::TabularResult);
+    let mut second = TestPacketBuilder::new(crate::message::messages::PacketType::TabularResult);
     let mut stream = first.continuation().append_bytes(&first_payload).build();
     stream.extend_from_slice(
         &second
@@ -299,10 +280,8 @@ async fn positioned_before_buffered_plp_column(
     payload.extend_from_slice(&10_i32.to_le_bytes());
     payload.extend_from_slice(&20_i32.to_le_bytes());
     payload.extend_from_slice(plp_payload);
-    let mut packet =
-        TestPacketBuilder::new(crate::message::messages::PacketType::TabularResult);
-    let mut transport =
-        create_network_transport_with_data(&packet.append_bytes(&payload).build());
+    let mut packet = TestPacketBuilder::new(crate::message::messages::PacketType::TabularResult);
+    let mut transport = create_network_transport_with_data(&packet.append_bytes(&payload).build());
     assert_eq!(transport.read_byte().await.unwrap(), 0xff);
     let mut client = create_test_client_with_any_transport(AnyTransport::network(transport));
     client.current_metadata = Some(metadata);
@@ -468,8 +447,7 @@ async fn try_read_active_plp_chunk_defers_when_the_socket_has_no_more_data_yet()
     payload.extend_from_slice(&20_i32.to_le_bytes());
     payload.extend_from_slice(&4_i64.to_le_bytes()); // known-length PLP header
     payload.extend_from_slice(&[0, 0]); // partial chunk-length header only
-    let mut packet =
-        TestPacketBuilder::new(crate::message::messages::PacketType::TabularResult);
+    let mut packet = TestPacketBuilder::new(crate::message::messages::PacketType::TabularResult);
     let mut transport =
         create_network_transport_with_live_peer(&packet.append_bytes(&payload).build());
     assert_eq!(transport.read_byte().await.unwrap(), 0xff);
@@ -550,10 +528,8 @@ async fn try_read_row_plp_complete_leaves_row_paused_when_more_columns_remain() 
     payload.extend_from_slice(&[b'o', 0, b'k', 0]);
     payload.extend_from_slice(&0_u32.to_le_bytes());
     payload.extend_from_slice(&30_i32.to_le_bytes());
-    let mut packet =
-        TestPacketBuilder::new(crate::message::messages::PacketType::TabularResult);
-    let mut transport =
-        create_network_transport_with_data(&packet.append_bytes(&payload).build());
+    let mut packet = TestPacketBuilder::new(crate::message::messages::PacketType::TabularResult);
+    let mut transport = create_network_transport_with_data(&packet.append_bytes(&payload).build());
     assert_eq!(transport.read_byte().await.unwrap(), 0xff);
     let mut client = create_test_client_with_any_transport(AnyTransport::network(transport));
     client.current_metadata = Some(metadata);
@@ -584,10 +560,8 @@ async fn try_finish_row_into_completes_a_fully_buffered_row() {
     let expected = [11_i32, 22_i32];
     let mut payload = vec![0xff];
     payload.extend(expected.iter().flat_map(|value| value.to_le_bytes()));
-    let mut packet =
-        TestPacketBuilder::new(crate::message::messages::PacketType::TabularResult);
-    let mut transport =
-        create_network_transport_with_data(&packet.append_bytes(&payload).build());
+    let mut packet = TestPacketBuilder::new(crate::message::messages::PacketType::TabularResult);
+    let mut transport = create_network_transport_with_data(&packet.append_bytes(&payload).build());
     // Force a packet read so the int columns are already buffered before
     // `try_finish_row_into` runs its synchronous, buffer-only pass.
     assert_eq!(transport.read_byte().await.unwrap(), 0xff);
@@ -619,10 +593,8 @@ async fn next_row_into_uses_buffered_dispatch() {
     let expected = [0x1234_5678_i32, -42_i32];
     let mut payload = vec![0xff, TokenType::Row as u8];
     payload.extend(expected.iter().flat_map(|value| value.to_le_bytes()));
-    let mut packet =
-        TestPacketBuilder::new(crate::message::messages::PacketType::TabularResult);
-    let mut transport =
-        create_network_transport_with_data(&packet.append_bytes(&payload).build());
+    let mut packet = TestPacketBuilder::new(crate::message::messages::PacketType::TabularResult);
+    let mut transport = create_network_transport_with_data(&packet.append_bytes(&payload).build());
     assert_eq!(transport.read_byte().await.unwrap(), 0xff);
     let mut client = create_test_client_with_any_transport(AnyTransport::network(transport));
     client.current_metadata = Some(int_column_metadata(expected.len()));
@@ -1307,7 +1279,10 @@ async fn complete_current_result_drains_rpc_tail_and_captures_prepared_handle() 
         assert_eq!(client.complete_current_result().await.unwrap(), !assignment);
         if assignment {
             assert!(client.has_open_batch());
-            assert!(matches!(client.last_return_status, ReturnStatus::NotReceived));
+            assert!(matches!(
+                client.last_return_status,
+                ReturnStatus::NotReceived
+            ));
             assert_eq!(client.advance().await.unwrap(), StatementResult::End);
         }
 

@@ -217,9 +217,10 @@ Check these in addition to the general areas above.
 - **Excluded crates**: `mssql-py-core` and `mssql-mock-tds-py` are outside the workspace.
   If either changed, verify formatting and lint with `scripts/bfmt.*` and `scripts/bclippy.*`.
 - **Validation**: the PR checklist claims `cargo bfmt`, `cargo bclippy`, and
-  `cargo btest` pass. Flag a checked box that the CI run contradicts. `cargo bfmt` skips
-  files reached only through `include!`; run `rustfmt --edition 2024 --check` on any such
-  file the PR changes.
+  `cargo btest` pass. Flag a checked box that the CI run contradicts.
+  Check that split Rust test files are reached through `mod` declarations; `cargo bfmt`
+  does not follow `include!`. Run `rustfmt --edition 2024 --check` on any changed file
+  still reached only through `include!`.
 - **No AI slop**: no comments restating what the code does, no filler phrases, no
   redundant validation or duplicated logic.
 
@@ -326,6 +327,12 @@ the rule exists and do not need re-deriving. Last reviewed 2026-08.
 The counterpart to the list above: not findings that were raised and were wrong, but
 places a careful pass never examined. Each entry names the spot, not the PR.
 
+- **Formatter discovery can skip a sibling while still rejecting the batch.** Does the gate
+  name every drifted file, and do checked-in build helpers have a Cargo module path too?
+  Distinguish checked-in sources from generated output.
+- **A clean merge can break a module split.** Do incoming tests assume the old
+  shared scope, or does incoming guidance still describe the old layout? Compile
+  all affected test targets on the merged revision and run the affected tests.
 - **A changed shared conversion helper changes every caller.** When a diff changes what a
   conversion or delivery helper returns, does its stated scope list every API that reaches the
   helper (for ODBC: bound fetch, cursor fetch, `SQLGetData` and output parameters)? Grep the

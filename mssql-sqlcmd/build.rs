@@ -4,9 +4,8 @@
 use std::env;
 use std::path::PathBuf;
 
-mod i18n_build {
-    include!("i18n/build_i18n.rs");
-}
+#[path = "i18n/build_i18n.rs"]
+mod i18n_build;
 
 fn main() {
     if let Err(error) = run() {

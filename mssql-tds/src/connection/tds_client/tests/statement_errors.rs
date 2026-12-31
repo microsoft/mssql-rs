@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+use super::*;
 
 /// Returning an error must not cost the connection its retirement. A
 /// severity >= 20 error kills the session server-side, so even under
@@ -86,7 +87,7 @@ async fn a_prepared_batch_keeps_its_errors_on_the_row_under_continue() {
 
 /// A DONE token carrying the `DONE_COUNT` flag (a DML row count). `more`
 /// sets `DONE_MORE` so it is treated as a non-terminal result in a batch.
-fn done_count(cmd: CurrentCommand, rows: u64, more: bool) -> Tokens {
+pub(super) fn done_count(cmd: CurrentCommand, rows: u64, more: bool) -> Tokens {
     let status = if more {
         DoneStatus::COUNT | DoneStatus::MORE
     } else {
@@ -99,7 +100,7 @@ fn done_count(cmd: CurrentCommand, rows: u64, more: bool) -> Tokens {
     })
 }
 
-fn info_token(number: u32, severity: u8, message: &str) -> Tokens {
+pub(super) fn info_token(number: u32, severity: u8, message: &str) -> Tokens {
     Tokens::Info(InfoToken {
         number,
         state: 1,
@@ -111,13 +112,13 @@ fn info_token(number: u32, severity: u8, message: &str) -> Tokens {
     })
 }
 
-fn empty_col_metadata() -> Tokens {
+pub(super) fn empty_col_metadata() -> Tokens {
     Tokens::from(ColMetadataToken::default())
 }
 
 /// A COLMETADATA token for `n` nullable `int` columns, so tests can assert
 /// the client is positioned on a real row set rather than a 0-column one.
-fn int_col_metadata(n: usize) -> Tokens {
+pub(super) fn int_col_metadata(n: usize) -> Tokens {
     let columns = crate::test_client_support::int_columns(n);
     Tokens::from(ColMetadataToken {
         column_count: u16::try_from(columns.len()).unwrap_or(u16::MAX),
@@ -126,11 +127,11 @@ fn int_col_metadata(n: usize) -> Tokens {
     })
 }
 
-fn stale_metadata() -> Arc<ColMetadataToken> {
+pub(super) fn stale_metadata() -> Arc<ColMetadataToken> {
     Arc::new(ColMetadataToken::default())
 }
 
-fn int_column_metadata(column_count: usize) -> Arc<ColMetadataToken> {
+pub(super) fn int_column_metadata(column_count: usize) -> Arc<ColMetadataToken> {
     let columns = (0..column_count)
         .map(|index| crate::query::metadata::ColumnMetadata {
             user_type: 0,
@@ -152,7 +153,7 @@ fn int_column_metadata(column_count: usize) -> Arc<ColMetadataToken> {
     })
 }
 
-fn mixed_lob_metadata(prefix_columns: usize) -> Arc<ColMetadataToken> {
+pub(super) fn mixed_lob_metadata(prefix_columns: usize) -> Arc<ColMetadataToken> {
     let mut columns = int_column_metadata(prefix_columns).columns.clone();
     columns.push(crate::query::metadata::ColumnMetadata {
         user_type: 0,
@@ -177,7 +178,7 @@ fn mixed_lob_metadata(prefix_columns: usize) -> Arc<ColMetadataToken> {
 
 /// Like [`mixed_lob_metadata`], but with `suffix_columns` plain int
 /// columns after the PLP column instead of the PLP column being last.
-fn mixed_lob_metadata_with_int_suffix(
+pub(super) fn mixed_lob_metadata_with_int_suffix(
     prefix_columns: usize,
     suffix_columns: usize,
 ) -> Arc<ColMetadataToken> {
@@ -190,7 +191,7 @@ fn mixed_lob_metadata_with_int_suffix(
     })
 }
 
-fn done_more() -> Tokens {
+pub(super) fn done_more() -> Tokens {
     Tokens::Done(DoneToken {
         status: DoneStatus::MORE,
         cur_cmd: CurrentCommand::Insert,
@@ -198,7 +199,7 @@ fn done_more() -> Tokens {
     })
 }
 
-fn done_in_proc_more() -> Tokens {
+pub(super) fn done_in_proc_more() -> Tokens {
     Tokens::DoneInProc(DoneToken {
         status: DoneStatus::MORE,
         cur_cmd: CurrentCommand::Select,
@@ -207,7 +208,7 @@ fn done_in_proc_more() -> Tokens {
 }
 
 /// The `DONEINPROC` of a `SET @v = ...` under `SET NOCOUNT OFF`.
-fn done_in_proc_assignment() -> Tokens {
+pub(super) fn done_in_proc_assignment() -> Tokens {
     Tokens::DoneInProc(DoneToken {
         status: DoneStatus::MORE | DoneStatus::COUNT,
         cur_cmd: CurrentCommand::Select,
@@ -215,7 +216,7 @@ fn done_in_proc_assignment() -> Tokens {
     })
 }
 
-fn done_proc_no_more() -> Tokens {
+pub(super) fn done_proc_no_more() -> Tokens {
     Tokens::DoneProc(DoneToken {
         status: DoneStatus::FINAL,
         cur_cmd: CurrentCommand::Select,
@@ -223,7 +224,7 @@ fn done_proc_no_more() -> Tokens {
     })
 }
 
-fn done_more_with_count(row_count: u64) -> Tokens {
+pub(super) fn done_more_with_count(row_count: u64) -> Tokens {
     Tokens::Done(DoneToken {
         status: DoneStatus::MORE | DoneStatus::COUNT,
         cur_cmd: CurrentCommand::Insert,
@@ -396,8 +397,7 @@ async fn execute_skips_consecutive_select_counts() {
 
     let result = client
         .execute(
-            "DECLARE @a int = 1; SET @a = 2; SELECT @a = v FROM t; SELECT * FROM t;"
-                .to_string(),
+            "DECLARE @a int = 1; SET @a = 2; SELECT @a = v FROM t; SELECT * FROM t;".to_string(),
             (),
         )
         .await
@@ -1488,15 +1488,13 @@ async fn a_cancellation_ends_the_procedure_tail_wait() {
 #[tokio::test]
 async fn a_cancellation_during_the_procedure_tail_wait_leaves_an_arrived_tail() {
     let cancellation = CancelHandle::new();
-    let transport = TestTransport {
-        cancel_during_wait: Some(cancellation.cancel_token.clone()),
-        ..TestTransport::with_tokens(vec![
-            Tokens::Error(error_token_with_severity(16)),
-            done_in_proc_more(),
-            return_status(-6),
-            done_proc_no_more(),
-        ])
-    };
+    let mut transport = TestTransport::with_tokens(vec![
+        Tokens::Error(error_token_with_severity(16)),
+        done_in_proc_more(),
+        return_status(-6),
+        done_proc_no_more(),
+    ]);
+    transport.cancel_during_wait = Some(cancellation.cancel_token.clone());
     let attentions = Arc::clone(&transport.attentions);
     let mut client = create_test_client_with_transport(transport);
     client
@@ -1525,15 +1523,13 @@ async fn a_cancellation_during_the_procedure_tail_wait_leaves_an_arrived_tail() 
 #[tokio::test]
 async fn a_cancellation_during_a_procedure_tail_read_ends_the_look_ahead_after_it() {
     let cancellation = CancelHandle::new();
-    let transport = TestTransport {
-        cancel_on_receive_at: Some((2, cancellation.cancel_token.clone())),
-        ..TestTransport::with_tokens(vec![
-            Tokens::Error(error_token_with_severity(16)),
-            done_in_proc_more(),
-            return_status(-6),
-            done_proc_no_more(),
-        ])
-    };
+    let mut transport = TestTransport::with_tokens(vec![
+        Tokens::Error(error_token_with_severity(16)),
+        done_in_proc_more(),
+        return_status(-6),
+        done_proc_no_more(),
+    ]);
+    transport.cancel_on_receive_at = Some((2, cancellation.cancel_token.clone()));
     let attentions = Arc::clone(&transport.attentions);
     let mut client = create_test_client_with_transport(transport);
     client
