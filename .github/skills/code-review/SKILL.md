@@ -430,17 +430,10 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   too, see the ledger), so require a not-reusable assertion per token reader. Also ask, for every
   caller of a shared drain helper, whether it decides success from collected ERROR tokens alone.
   When a rejection returns with tokens still unread, require `abort_transport` over the dead flag,
-  and a real-transport follow-up send that skips the liveness check. That includes dead flags the
-  transport sets itself, such as an ATTENTION that never reached DONE_ATTN, not only
-  `mark_known_dead()` callers. When a change converts an
-  existing dead-flag return to an abort, ask whether its gate was ever right: a MORE-only gate
-  then drops a stream whose response already ended. Require a terminal-DONE control per site.
-  When the rejection is a protocol mismatch that leaves tokens unread, ask whether it also
-  disarms session recovery (through `retire_after_failed_drain`): a bare abort lets later cleanup
-  read the dropped stream as transport loss, so a later command reconnects past the desync. At
-  the DONE that ended the response, ask whether the change preserves the site's existing
-  retirement and recovery policy: the wire is in sync there, so the response boundary does not
-  decide it. Require a recovery assertion on each side.
+  and a real-transport follow-up send that skips the liveness check. Apply the unread-response
+  audit questions in `mssql-tds.instructions.md` (transport-set dead flags, re-derived gates,
+  recovery disarm on a desync, the site's own policy at a terminal DONE) and check the tests
+  against [`audit-test-honesty` ? Unread-response retirement tests](../audit-test-honesty/SKILL.md#unread-response-retirement-tests).
 - **Can an error or log format a token, or the payload a match arm binds, with Debug?** `{token:?}`,
   `?other`, `?return_status` and `"{:?}", return_status` all carry ROW, RETURNVALUE or RETURNSTATUS
   values, at any level. Check every arm that binds one of these tokens rather than grepping one

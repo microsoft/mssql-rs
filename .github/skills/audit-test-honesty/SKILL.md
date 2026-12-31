@@ -212,10 +212,7 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
       right after a rejection, before any cleanup call, through an entry point with no cleanup
       of its own after the guard), build each named precondition into the fixture, assert each
       step the case names before the failing one (a "row path" leg reads a row first), and
-      send a reuse control's reply only after the peer has read its request as a whole message
-      and asserted it is that request (packet type and body, not merely that bytes arrived),
-      carrying a token only that reply has (a distinctive INFO) that the test asserts was
-      received. Mutant: change the follow-up's request type on the wire; the peer must fail.
+      build reuse controls as in [Unread-response retirement tests](#unread-response-retirement-tests).
     - a fault trigger (a cancel, timeout or injected error) fires on a timer or on the peer's
       write before the steps ahead of the target have run, so the expected error comes from an
       earlier step or site (steps that propagate with `?`, or a pre-cancelled read that takes the
@@ -352,6 +349,65 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
     carried) and assert it, alongside the after-state.
     *Falsify:* keep the stale value at entry while leaving the exit cleanup intact; the test must
     fail.
+
+## Unread-response retirement tests
+
+Test recipes for the `mssql-tds` rules on response consumers and early rejects that leave tokens
+unread ([`mssql-tds.instructions.md`](../../instructions/mssql-tds.instructions.md)). Each item
+closes a way such a test passed with the guard reverted.
+
+- **Failure legs.** Drive a decode failure and a rejected side effect (a malformed token fails the
+  read, a well-formed but rejected ENVCHANGE the side effect) at the top level and inside a row
+  set, with and without a preceding fatal ERROR that already marked the connection dead. Cover
+  `ConnectionResetNotAcknowledged`, with and without a preceding nonfatal ERROR, under every
+  reader the change touches.
+- **Discarded-ERROR counts.** Where a reader logs discarded ERRORs, test the count at every exit
+  that fails the request (read and side-effect failures at each nesting level, DONE-error
+  rejections, count mismatches) with ERRORs in a completed set, in the failing set, in both and in
+  neither, delivering the failing set's ERROR at the failing level so the nested collector is the
+  one counted.
+- **Settled cancellation.** For each interruptible read routed through the retire helper (a token
+  read or a nested row-set drain; synchronous side-effect handlers cannot raise one), the peer
+  acknowledges ATTENTION only after the whole next message after the request equals the ATTENTION
+  packet (smell 3). Require the error the reader's precedence requires, the connection live,
+  recovery armed, and a follow-up reading its own reply.
+- **Recovery.** Arm recovery first. After a protocol reject with unread data, assert peer EOF and
+  recovery disarmed right after the rejection and after any cleanup call; after a terminal one,
+  the site's own policy. Assert it in a leg with no internal cleanup after the site. Vary the DONE
+  kind and each continuation bit on every read path, rows included, and assert per
+  `BatchErrorMode` where the modes retire differently.
+- **Site isolation.** A site whose error later reaches a retiring helper or `close_query()`
+  survives the dead-flag mutant alone, so every leg that claims a site reads the peer to EOF right
+  after the rejection, before any cleanup or follow-up. An entry point that retires before
+  returning (an `advance_*` that abandons, any `BatchErrorMode::Continue` read) pins the public
+  outcome only: reach the site through a path without internal cleanup, or drive it directly, and
+  say which legs isolate which sites. A follow-up refused as busy proves only the busy guard: call
+  `close_query()` first when the rejection leaves the batch open. Add a leg that withholds the
+  fixture bytes a cleanup call could fail on, so it meets the dropped stream (smell 10).
+- **Reuse controls.** Send the follow-up's reply only after the peer reads the follow-up as a whole
+  message and asserts it is that request (packet type, ALL_HEADERS, request body; payloads joined
+  without continuation headers), never preloaded. Put a token only that reply carries (a
+  distinctive INFO) before its DONE and assert the client received it: any leftover DONE,
+  DONE_ATTN included, satisfies a success status. Mutant: change the follow-up's request type on
+  the wire; the peer must fail.
+- **Interruption arms.** Each failure arm that sets the dead flag needs its own leg: a transport
+  already dead (assert nothing was sent), a read that never finishes, a read that finishes but
+  DONE_ATTN is withheld, an undecodable reply to ATTENTION, a stalled ATTENTION write, and a peer
+  dropped before the write (assert the stream is gone). Falsify each arm's abort on its own.
+- **`[MC-SMP]` teardown.** After DONE_ATTN with a failed framing tail, require the session released,
+  that session's FIN as the next non-ACK frame while the transport is alive, and a sibling send
+  that succeeds. With DONE_ATTN withheld, on both the explicit send and the interrupted read,
+  require the session released, peer EOF with no FIN, and a sibling send that fails.
+  `SmpSettlement::Close` also describes a dead session still attached, so assert the release.
+- **Bounds and oracles.** Bound every client call (setup and sibling sends included) and join every
+  spawned peer under a timeout whose message names the case (smell 6). Before pushing, grep the
+  diff for a `JoinHandle` awaited outside a timeout, and falsify each new bound with a peer that
+  never finishes. An EOF or no-FIN oracle returns nothing only at EOF and panics when its wait
+  elapses, never one that also returns nothing on timeout.
+- **Falsify** by removing the retire call at each site, replacing it with an unconditional
+  `abort_transport()`, a dead-flag-only mutant, and flipping the precedence.
+- **Process.** When a gate changes, rewrite its comment as one rule rather than appending a clause
+  that contradicts it. When a merge widens a rule, re-run its sweep over the branch's own tests.
 
 ## Falsification protocol
 

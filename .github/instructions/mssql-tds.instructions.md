@@ -351,76 +351,40 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   any changed file reached only through `include!`? Run `rustfmt --edition 2024 --check <file>` on
   each such file and format the lines the change adds, keeping a trailing newline.
 - A response consumer that loops past a non-final DONE (`DONE_MORE`, MS-TDS 2.2.7.6, or a batched
-  RPC's `DONE_RPCINBATCH` sets) must read to the final DONE and
-  route every read, decode, unexpected-token or token side-effect failure (an ENVCHANGE or
-  SESSIONSTATE it rejects) through `retire_after_failed_drain` (which
-  exempts an interruption whose ATTENTION settled), not a direct `mark_known_dead` or a bare `?`
-  whose caller only closes the batch. Which error the caller sees is decided separately from where
-  retirement happens. A consumer whose collected server ERRORs are the request's outcome (the
-  Abort-mode drain after a statement error in `advance_to_result_boundary`,
-  `consume_transaction_response`, the bulk-load `consume_done_token`) returns them as the primary
-  error, with one exception: `ConnectionResetNotAcknowledged` keeps its variant (the bulk-load
-  reader does this; the Abort drain and `consume_transaction_response` do not yet, tracked in
-  #1253). Where the stream was dropped decides nothing here: a cancellation or timeout whose
-  ATTENTION failed also dropped it, and collected ERRORs still outrank that. A consumer whose ERRORs
-  would reach the caller only inside a successful result (a prepared-batch drain's per-set
-  results, which retires before returning; `close_query` and the `Continue` walk via
-  `abandon_failed_statement`, whose caller retires from the returned error type) returns the
-  drain failure and logs the discarded ERRORs at every exit that fails the batch (read and
-  side-effect failures, each at the top level and inside a nested row-set drain, DONE-error
-  rejections, count mismatches), counting every one discarded (those already filed under
-  completed parameter sets as well as the failing set's), without changing each exit's recovery
-  policy; test the count per exit with ERRORs in a completed set, in the failing set, in both and
-  in neither, driving read and side-effect failures separately (a malformed token fails the read,
-  a well-formed but rejected one the side effect) at each nesting level, with the failing set's
-  ERROR delivered at that level so the nested drain's collector is the one counted. Find the consumers by listing every production
-  `next_response_token` and `receive_token` loop, not by name: a reader called something other
-  than "drain" escapes a sweep by name. Then check each `?` and early `return` in it, including
-  ENVCHANGE and SESSIONSTATE side effects and an unexpected-token arm, unless the caller keeps the
-  batch open for a later retiring drain. When adding cleanup or error precedence to a reader,
-  keep that reader's existing handling of `ConnectionResetNotAcknowledged`, whose site already
-  dropped the stream: the same recovery state and the same error variant it
-  returned before, so neither a new retire call nor a collected-ERROR precedence rule replaces
-  it. Readers still differ in their recovery policy for it (some disarm by design), so do not
-  impose one reader's policy on another as part of an unrelated fix. Cover that error, with and
-  without a preceding nonfatal ERROR, under every reader the change touches. *Audit question:* what does the caller see, and is the connection reusable,
+  RPC's `DONE_RPCINBATCH` sets) must read to the final DONE and route every read, decode,
+  unexpected-token or token side-effect failure (a rejected ENVCHANGE or SESSIONSTATE) through
+  `retire_after_failed_drain` (which exempts an interruption whose ATTENTION settled), not a direct
+  `mark_known_dead` or a bare `?` whose caller only closes the batch. `retire_after_failed_drain`
+  drops the stream (`abort_transport`, no I/O) as well as marking it dead, because some requests
+  send without checking the cached dead flag. Precedence of server ERRORs collected before that
+  failure depends on where retirement is decided: a consumer that retires *before* returning and
+  whose ERRORs are the request's outcome (the Abort-mode drain after a statement error in
+  `advance_to_result_boundary`, `consume_transaction_response`, the bulk-load `consume_done_token`)
+  returns the ERRORs as the primary error, whether or not the failure already dropped the stream;
+  one whose ERRORs would reach the caller only inside a successful result (a prepared-batch
+  drain's per-set results) or whose caller decides retirement from the returned error type
+  (`close_query`, the `Continue` walk via `abandon_failed_statement`) must return the drain failure
+  and log every discarded ERROR at each exit that fails the request, without changing that exit's
+  recovery policy. A reader's existing handling
+  of `ConnectionResetNotAcknowledged`, whose site already dropped the stream, keeps its recovery
+  state and error variant through new retire calls and precedence rules (#1253 tracks readers
+  that do not yet keep the variant). Find the consumers by listing every production
+  `next_response_token` and `receive_token` loop, not by name, then check each `?` and early
+  `return` in it, unless the caller keeps the batch open for a later retiring drain. On `[MC-SMP]`, end a failed session according to whether its request may still
+  run (`retire_if_request_may_be_active`): after DONE_ATTN with only a failed framing tail, release
+  the session with a FIN and keep the connection; after an unacknowledged ATTENTION, retire the
+  shared connection with no FIN (`docs/protocols/spec-ambiguities.md`, `MC-SMP 3.1.4.4`).
+  *Audit question:* what does the caller see, and is the connection reusable,
   when the stream ends or desyncs *after* a non-final DONE, with and without ERRORs before it?
-  *Required test shape:* drive the public request entry over `DONE_MORE` → end of stream
-  (transport loss: dead, recovery still armed) and ERROR → `DONE_MORE` → unexpected token (dead,
-  recovery disarmed, and the error variant the site's precedence requires), plus a decode failure
-  and a rejected side effect at the top level and inside a row set, with and without a preceding
-  fatal ERROR that has already marked the connection dead. For each interruptible read newly
-  routed through `retire_after_failed_drain` (a token read or a nested row-set drain; the
-  synchronous ENVCHANGE and SESSIONSTATE handlers cannot raise a cancellation), add a
-  cancellation whose ATTENTION the peer acknowledges only after the whole next message after the
-  request equals the ATTENTION packet. Do not match a suffix of everything received or count
-  end-of-message packets. Require the error the reader's precedence requires (the original
-  cancellation, or a server ERROR collected before it where collected ERRORs are the outcome),
-  the connection live, recovery armed, and a follow-up reading its own reply. For each synchronous protocol reject with unread data, assert that the stream closed
-  (peer EOF) and that recovery is disarmed. On `[MC-SMP]`, a session's failure must end it in a
-  way that matches whether its request may still run (`retire_if_request_may_be_active`). If
-  DONE_ATTN arrived and only its framing tail failed, the request is over: the transport releases
-  the session, the next non-ACK frame the peer reads is that session's FIN (not merely some FIN
-  among other frames) while the transport is still alive, and a sibling session can still send. If the ATTENTION was never acknowledged, the request may still run, and
-  a FIN can put the whole connection in the kill state (`docs/protocols/spec-ambiguities.md`,
-  `MC-SMP 3.1.4.4`): retire the shared connection and send no FIN. Test both the explicit send
-  and the interrupted read with the peer withholding DONE_ATTN, asserting immediate release of the
-  session, peer EOF with no FIN, and a sibling send that fails. `SmpSettlement::Close` alone also describes a dead session that is still
-  attached, so assert the release itself. Bound every client call in these tests, the setup
-  request's send and the sibling's send included, and join every spawned peer under a timeout, so
-  an assertion inside the peer fails the test with its own message rather than as a later symptom.
-  An EOF or no-FIN oracle must tell a closed stream from a silent open one: read with a helper
-  that returns nothing only at EOF and panics when its wait elapses, never one that also returns
-  nothing on timeout. Falsify by
-  removing the retire call at each site, by replacing it with an unconditional
-  `abort_transport()`, and by flipping the precedence. Every read after a non-final DONE is a new
+  *Required test shape:* drive the public request entry over `DONE_MORE` ? end of stream
+  (transport loss: dead, recovery still armed) and ERROR ? `DONE_MORE` ? unexpected token (dead,
+  recovery disarmed, and the error variant the site's precedence requires), plus the legs in
+  [`audit-test-honesty` ? Unread-response retirement tests](../skills/audit-test-honesty/SKILL.md#unread-response-retirement-tests).
+  Every read after a non-final DONE is a new
   `.await` the caller can drop: arm a request-boundary guard before the drain (a flag settled at
   both `begin_command` and `check_connection`, as for reset verification) and pin it with the
   external-drop shape (poll to `Pending` after `DONE_MORE`, drop, assert the next request through
-  each boundary returns `Error::ConnectionClosed(_)`, not merely any error).
-  `retire_after_failed_drain` drops the stream (`abort_transport`, no I/O) as well as marking it
-  dead, because the drain stopped with tokens unread and some requests send without checking the
-  cached dead flag. Preserve the settled-ATTENTION
+  each boundary returns `Error::ConnectionClosed(_)`, not merely any error). Preserve the settled-ATTENTION
   exemption. Does the warning claim retirement even when ATTENTION settled? Log the actual
   retirement outcome and assert it alongside connection liveness in the settled-cancellation test.
   Test stream retirement on a real local transport by queuing an unexpected token followed by a valid
@@ -514,30 +478,20 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   (`abort_transport`), not just the dead flag: some requests send without checking liveness and
   would read the leftover tokens as their own reply. A bare `mark_known_dead()` is correct only
   where the reader goes on to the response end or the wire is already in sync (DONE_ATTN). A
-  rejection that leaves tokens unread after a protocol mismatch (a desync, not a lost transport)
-  drops the stream through `retire_after_failed_drain` with its `ProtocolError`, not a bare
-  `abort_transport()`, so session recovery is disarmed too: a later close or drain that meets the
-  dropped stream fails with `ConnectionClosed`, which reads as transport loss and leaves recovery
-  armed. At the DONE that ended the response the wire is in sync, so nothing on the wire decides
-  the outcome: keep the site's existing retirement and recovery policy rather than inferring one
-  from the response boundary. For example, a prepared batch drops the stream and leaves recovery
-  as it was, a statement's DONE validation in Abort mode keeps the connection for a terminal
-  `DONE_ERROR` (`DONE_SRVERROR` and Continue mode retire it on other grounds), and a
-  transaction-manager drain retires and disarms. The test arms recovery and covers both sides:
-  disarmed right after a rejection that leaves tokens unread and after any cleanup call, and the
-  site's own policy after a terminal one. Vary the DONE kind and each continuation bit on every
-  read path, rows included, and assert recovery per `BatchErrorMode` where the modes retire
-  differently.
-  Assert it in a leg with no internal cleanup after the site, because a cleanup path that retires
-  on its own masks a missing disarm.
-  *Audit question:* does every early return that stops mid-response abort the transport — new
-  ones, pre-existing ones (list every `mark_known_dead()` caller that returns before the terminal
-  DONE, including protocol-state checks such as count mismatches and an unacknowledged reset,
-  and every place the transport sets `known_dead` itself, such as an interrupted read or
-  ATTENTION send that never reached DONE_ATTN), and rejections made newly reachable
-  by widening a shared predicate such as `has_error()`? Find them by listing every caller of the
-  widened predicate, shared validation helpers included, not only the reject sites the change
-  adds. Does it judge "response ended" from the
+  rejection after a protocol mismatch (a desync, not a lost transport) goes through
+  `retire_after_failed_drain` with its `ProtocolError`, so session recovery is disarmed too: a
+  bare abort lets later cleanup read the dropped stream as transport loss. At the DONE that ended
+  the response the wire is in sync, so keep the site's existing retirement and recovery policy
+  rather than inferring one from the response boundary. Converting a pre-existing dead-flag
+  return re-derives its gate (a MORE-only gate aborts a response that already ended; use
+  `ends_response()`). *Audit question:* does every early return that stops mid-response abort the
+  transport ? new ones, pre-existing ones (list every `mark_known_dead()` caller that returns
+  before the terminal DONE, including protocol-state checks such as count mismatches and an
+  unacknowledged reset, and every place the transport sets `known_dead` itself, such as an
+  interrupted read or ATTENTION send that never reached DONE_ATTN), and rejections made newly
+  reachable by widening a shared predicate such as `has_error()`? Find them by listing every
+  caller of the widened predicate, shared validation helpers included, not only the reject sites
+  the change adds. Does it judge "response ended" from the
   token kind and `ends_response()` (DONEINPROC never ends one; neither do MORE or RPC_IN_BATCH),
   not from MORE alone? A loop that exits when MORE is clear has not reached the response end, so
   any rejection after it needs the same check. *Required test shape:* over a real duplex
@@ -547,43 +501,9 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   with MORE clear, and DONE/DONEPROC with RPC_IN_BATCH; falsify with a dead-flag-only mutant.
   Pin both halves of the gate: add the leading-DONE-with-MORE row to every matrix at each reject
   site, and a control where the rejected DONE ends the response and asserts that site's existing
-  outcome, so neither an RPC_IN_BATCH-only gate nor an unconditional abort survives. Where unread
-  tokens were the only reason to retire, that outcome is a usable connection. Converting a
-  pre-existing dead-flag return re-derives its gate rather than keeping it: a MORE-only gate there
-  aborts a response that already ended, so switch it to `ends_response()` and give that site the
-  terminal control too. A site whose error later reaches `retire_after_failed_drain` or
-  `close_query()` survives the dead-flag mutant alone: read the peer to EOF right after the
-  rejection, before any cleanup, so each site discriminates on its own. That isolates the site
-  only when no cleanup runs inside the call after it: an entry point that retires the connection
-  before returning (an `advance_*` that calls an abandon helper, or any `BatchErrorMode::Continue`
-  read, whose `end_walk_on_read_error` retires on every non-SQL error) pins the public outcome
-  only, so reach the site through a path without internal cleanup (an Abort-mode read), or drive
-  it directly, and say in the test which legs isolate which sites. Every leg that claims a site,
-  not only those whose follow-up would mask it, reads the peer to EOF before the follow-up. A
-  follow-up refused as
-  busy proves only the busy guard: when the rejection leaves the batch open, call
-  `close_query()` first, as a caller would. A reuse control sends the follow-up's reply only
-  after the peer reads the follow-up request as a whole message and asserts it is that request
-  (packet type and request body; reading "some bytes" lets a stray message take the reply),
-  never preloaded with the first response, and puts
-  a token only that reply carries (a distinctive INFO) before its DONE, asserting the client
-  received it: a success status alone is satisfied by any leftover DONE, DONE_ATTN included. An
-  interruption has several failure arms that each set the dead flag on their own (the read
-  starts on a transport already known dead and sends no ATTENTION; the read never finishes; it
-  finishes but DONE_ATTN never arrives; the drain toward DONE_ATTN fails on a bad token; the
-  ATTENTION write stalls; the ATTENTION write fails); a silent peer on a live transport reaches
-  only the second, so give the matrix a leg per arm (a transport marked dead first, asserting
-  nothing was sent; a peer that completes the read then withholds DONE_ATTN; one that answers
-  ATTENTION with an undecodable token; a peer that never drains the ATTENTION; a peer dropped
-  before the write, asserting the transport's stream is gone since EOF cannot be observed) and
-  falsify each arm's abort on its own. Bound every awaited client call and every
-  peer-task join in these tests with a timeout whose message names the regression, so a reader
-  that runs past the response end, or a client that neither writes nor closes, fails instead of
-  hanging. A test adapted from a template whose peer never ends (it parks on a pending future)
-  gains a join without the bound, so before pushing, grep the diff for a spawned task's handle
-  awaited outside a timeout (`.await.unwrap()` on a `JoinHandle`) and falsify each new bound
-  with a peer that never finishes. When a gate changes, rewrite the comment that explains
-  it as one rule rather than appending a clause that contradicts the old one.
+  outcome, so neither an RPC_IN_BATCH-only gate nor an unconditional abort survives. Isolate each
+  site, cover each interruption arm and bound every call as in
+  [`audit-test-honesty` ? Unread-response retirement tests](../skills/audit-test-honesty/SKILL.md#unread-response-retirement-tests).
 - Protocol errors and logs name a ROW, RETURNVALUE or RETURNSTATUS token by
   `TdsClient::token_variant_name`, never by Debug: not `{token:?}`, and not the payload a match
   arm binds, in either field form (`?return_status`, or `?other` when the catch-all can receive
@@ -599,8 +519,7 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   dedicated arm before it, not only the kinds that prompted the fix), capture logs at `debug`,
   assert the returned error's full message (exact equality, not a prefix match) and that the log
   names the variant without the value, on every exit that logs the failure (including a warning
-  that reports it after collected server ERRORs). When a merge widens this rule, re-run the
-  sweep over the merged branch's own tests.
+  that reports it after collected server ERRORs).
 - When tightening a shared authentication fixture, enumerate its existing consumers, including
   ignored end-to-end tests selected by CI. Verify positive explicit-target tests still name a
   registered principal and retain wrong-target rejection; token-only tests do not cover login.

@@ -59,21 +59,55 @@ pub(crate) async fn read_tds_message<R: AsyncRead + Unpin>(peer: &mut R) -> Vec<
     }
 }
 
-/// Reads one TDS message and returns its transaction-manager request body
-/// after ALL_HEADERS (MS-TDS 2.2.6.9): RequestType, then RequestPayload. A peer
-/// that answers a follow-up checks it with this, so a stray message cannot
-/// receive the follow-up's reply.
+/// Reads one transaction-manager message and returns its request body after
+/// ALL_HEADERS (MS-TDS 2.2.6.9): RequestType, then RequestPayload. A peer that
+/// answers a follow-up checks it with this, so a stray message cannot receive
+/// the follow-up's reply. Every packet must be a transaction-manager packet;
+/// their payloads are joined without headers, and ALL_HEADERS must be exactly
+/// one transaction descriptor header (MS-TDS 2.2.5.3, 2.2.5.3.2).
 pub(crate) async fn read_transaction_manager_request<R: AsyncRead + Unpin>(
     peer: &mut R,
 ) -> Vec<u8> {
-    let message = read_tds_message(peer).await;
-    assert_eq!(
-        message[0],
-        PacketType::TransactionManager as u8,
-        "expected a transaction-manager request, got {message:?}"
+    const ALL_HEADERS_LENGTH: usize = 22;
+    let mut payload = Vec::new();
+    loop {
+        let mut header = [0u8; 8];
+        peer.read_exact(&mut header)
+            .await
+            .expect("the stream ended before a packet header");
+        assert_eq!(
+            header[0],
+            PacketType::TransactionManager as u8,
+            "expected a transaction-manager packet, got header {header:?}"
+        );
+        let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
+        assert!(
+            length >= 8,
+            "packet length {length} is shorter than its header"
+        );
+        let body = payload.len();
+        payload.resize(body + length - 8, 0);
+        peer.read_exact(&mut payload[body..])
+            .await
+            .expect("the stream ended mid-packet");
+        if header[1] & PacketStatusFlags::Eom as u8 != 0 {
+            break;
+        }
+    }
+    assert!(
+        payload.len() >= ALL_HEADERS_LENGTH,
+        "the request has no ALL_HEADERS: {payload:?}"
     );
-    let all_headers = LittleEndian::read_u32(&message[8..12]) as usize;
-    message[8 + all_headers..].to_vec()
+    assert_eq!(
+        (
+            LittleEndian::read_u32(&payload[0..4]),
+            LittleEndian::read_u32(&payload[4..8]),
+            LittleEndian::read_u16(&payload[8..10]),
+        ),
+        (ALL_HEADERS_LENGTH as u32, 18, 2),
+        "ALL_HEADERS is not one transaction descriptor header: {payload:?}"
+    );
+    payload.split_off(ALL_HEADERS_LENGTH)
 }
 
 /// TM_SAVE_XACT (RequestType 9) with its savepoint name as a UTF-16 byte
@@ -374,6 +408,68 @@ mod tests {
             20,
             "header must carry total length, not payload length"
         );
+    }
+
+    /// ALL_HEADERS with one transaction descriptor header (MS-TDS 2.2.5.3.2):
+    /// TotalLength 22, HeaderLength 18, HeaderType 2, descriptor, and an
+    /// outstanding request count of 1.
+    fn transaction_descriptor_headers() -> Vec<u8> {
+        let mut headers = Vec::new();
+        headers.extend_from_slice(&22_u32.to_le_bytes());
+        headers.extend_from_slice(&18_u32.to_le_bytes());
+        headers.extend_from_slice(&2_u16.to_le_bytes());
+        headers.extend_from_slice(&0x0102_0304_0506_0708_u64.to_le_bytes());
+        headers.extend_from_slice(&1_u32.to_le_bytes());
+        headers
+    }
+
+    async fn read_request_from(packets: &[Vec<u8>]) -> Vec<u8> {
+        let (mut client, mut peer) = duplex(1024);
+        client.write_all(&packets.concat()).await.unwrap();
+        read_transaction_manager_request(&mut peer).await
+    }
+
+    #[tokio::test]
+    async fn transaction_manager_request_joins_split_payloads_without_headers() {
+        let message = [
+            transaction_descriptor_headers(),
+            save_transaction_request("point"),
+        ]
+        .concat();
+        let (first, second) = message.split_at(17);
+        let packets = [
+            TestPacketBuilder::new(PacketType::TransactionManager)
+                .continuation()
+                .append_bytes(first)
+                .build(),
+            TestPacketBuilder::new(PacketType::TransactionManager)
+                .append_bytes(second)
+                .build(),
+        ];
+        assert_eq!(
+            read_request_from(&packets).await,
+            save_transaction_request("point")
+        );
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "the request has no ALL_HEADERS")]
+    async fn transaction_manager_request_without_all_headers_is_rejected() {
+        let packet = TestPacketBuilder::new(PacketType::TransactionManager)
+            .append_bytes(&GET_DTC_ADDRESS_REQUEST)
+            .build();
+        read_request_from(&[packet]).await;
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "ALL_HEADERS is not one transaction descriptor header")]
+    async fn transaction_manager_request_with_a_zero_header_length_is_rejected() {
+        let mut message = vec![0; 22];
+        message.extend_from_slice(&GET_DTC_ADDRESS_REQUEST);
+        let packet = TestPacketBuilder::new(PacketType::TransactionManager)
+            .append_bytes(&message)
+            .build();
+        read_request_from(&[packet]).await;
     }
 
     #[test]
