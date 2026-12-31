@@ -415,7 +415,7 @@ impl TdsClient {
             }
             Tokens::ReturnStatus(return_status) => {
                 self.last_return_status = ReturnStatus::Received(return_status.value);
-                info!(?return_status);
+                debug!("Draining RETURNSTATUS");
             }
             // Belongs to a result set the drain discards. Only the token is
             // named: its labels and information types describe the data.
@@ -423,7 +423,10 @@ impl TdsClient {
                 debug!("Skipping DATACLASSIFICATION while draining");
             }
             other => {
-                info!(?other);
+                info!(
+                    token = Self::token_variant_name(&other),
+                    "Skipping token while draining"
+                );
             }
         }
         Ok(())
@@ -791,7 +794,7 @@ impl TdsClient {
                 }
                 Tokens::ReturnStatus(return_status) => {
                     self.last_return_status = ReturnStatus::Received(return_status.value);
-                    info!("Received return_status token: {:?}", return_status);
+                    debug!("Received RETURNSTATUS");
                     continue;
                 }
                 Tokens::Error(error_token) => {
@@ -904,9 +907,10 @@ impl TdsClient {
                     continue;
                 }
                 _ => {
-                    info!("advance_to_result_boundary: {:?}", token);
+                    let token = Self::token_variant_name(&token);
+                    info!(token, "Unexpected token in advance_to_result_boundary");
                     return Err(UsageError(format!(
-                        "Unexpected token while moving to next result boundary: {token:?}"
+                        "Unexpected token while moving to next result boundary: {token}"
                     )));
                 }
             }

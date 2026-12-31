@@ -79,7 +79,11 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
    When the contract requires a specific error variant, `is_err()` accepts unrelated failures.
    *Audit question:* could a timeout, protocol error, or I/O error satisfy a test that promises
    `ConnectionClosed` (or another named variant)? *Required test shape:* assert the exact variant
-   with `matches!` and make an alternate error variant fail the test. Likewise, asserting only
+   with `matches!` and make an alternate error variant fail the test. If the same variant can
+   also come from a guard that rejects the call before the request is sent (a busy-connection or
+   input check), the variant alone can't show that the request was sent. Ask whether removing
+   the step that makes the request sendable still passes; *required test shape:* assert the
+   distinguishing message and the request bytes on the wire. Likewise, asserting only
    one field of a multi-field state-machine outcome struct (such as one wake or cleanup flag)
    leaves sibling flags unpinned — ask whether flipping any other field still passes; *fix:* assert
    full struct equality (`assert_eq!`) on every transition arm and falsify by flipping each boolean

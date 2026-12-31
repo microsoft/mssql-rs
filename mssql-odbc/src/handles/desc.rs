@@ -27,12 +27,13 @@
 //! why this is safe in practice. Catalog-style descriptive fields
 //! (`SQL_DESC_LABEL`, `TABLE_NAME`/`CATALOG_NAME`/`SCHEMA_NAME`,
 //! `LITERAL_PREFIX`/`SUFFIX`, `LOCAL_TYPE_NAME`, `TYPE_NAME`, `SEARCHABLE`,
-//! `UPDATABLE`, `CASE_SENSITIVE`, `AUTO_UNIQUE_VALUE`, `FIXED_PREC_SCALE`,
-//! `UNSIGNED`, `NUM_PREC_RADIX`, `DISPLAY_SIZE`) remain out of scope here:
+//! `UPDATABLE`, `AUTO_UNIQUE_VALUE`, `FIXED_PREC_SCALE`, `UNSIGNED`,
+//! `NUM_PREC_RADIX`, `DISPLAY_SIZE`) remain out of scope here:
 //! they stay answerable via the already-implemented `SQLColAttributeW`
 //! (`api::col_attribute`) alone, deliberately not duplicated into descriptor
 //! storage, since nothing above needs them to close the ARD/APD/IRD/IPD
-//! binding-and-metadata gap this module used to describe.
+//! binding-and-metadata gap this module used to describe. `CASE_SENSITIVE`
+//! is the exception: the IRD stores it per record (AB#52302).
 //! Native JSON's fixed descriptive fields are shared with SQLColAttribute
 //! and answered directly by SQLGetDescField without per-record storage.
 //!
@@ -86,12 +87,12 @@ use crate::api::odbc_types::{
     SQL_CA_SS_UDT_ASSEMBLY_TYPE_NAME, SQL_CA_SS_UDT_CATALOG_NAME, SQL_CA_SS_UDT_SCHEMA_NAME,
     SQL_CA_SS_UDT_TYPE_NAME, SQL_DESC_ALLOC_AUTO, SQL_DESC_ALLOC_TYPE, SQL_DESC_ALLOC_USER,
     SQL_DESC_ARRAY_SIZE, SQL_DESC_ARRAY_STATUS_PTR, SQL_DESC_BIND_OFFSET_PTR, SQL_DESC_BIND_TYPE,
-    SQL_DESC_CONCISE_TYPE, SQL_DESC_COUNT, SQL_DESC_DATA_PTR, SQL_DESC_DATETIME_INTERVAL_CODE,
-    SQL_DESC_INDICATOR_PTR, SQL_DESC_LENGTH, SQL_DESC_NAME, SQL_DESC_NULLABLE,
-    SQL_DESC_OCTET_LENGTH, SQL_DESC_OCTET_LENGTH_PTR, SQL_DESC_PARAMETER_TYPE, SQL_DESC_PRECISION,
-    SQL_DESC_ROWS_PROCESSED_PTR, SQL_DESC_SCALE, SQL_DESC_TYPE, SQL_DESC_UNNAMED, SQL_ERROR,
-    SQL_NULLABLE, SQL_PARAM_INPUT, SQL_ROWSET_SIZE_DEFAULT, SQL_SUCCESS, SqlInteger, SqlLen,
-    SqlPointer, SqlReturn, SqlSmallInt, SqlULen, SqlUSmallInt,
+    SQL_DESC_CASE_SENSITIVE, SQL_DESC_CONCISE_TYPE, SQL_DESC_COUNT, SQL_DESC_DATA_PTR,
+    SQL_DESC_DATETIME_INTERVAL_CODE, SQL_DESC_INDICATOR_PTR, SQL_DESC_LENGTH, SQL_DESC_NAME,
+    SQL_DESC_NULLABLE, SQL_DESC_OCTET_LENGTH, SQL_DESC_OCTET_LENGTH_PTR, SQL_DESC_PARAMETER_TYPE,
+    SQL_DESC_PRECISION, SQL_DESC_ROWS_PROCESSED_PTR, SQL_DESC_SCALE, SQL_DESC_TYPE,
+    SQL_DESC_UNNAMED, SQL_ERROR, SQL_NULLABLE, SQL_PARAM_INPUT, SQL_ROWSET_SIZE_DEFAULT,
+    SQL_SUCCESS, SqlInteger, SqlLen, SqlPointer, SqlReturn, SqlSmallInt, SqlULen, SqlUSmallInt,
 };
 use crate::api::sqlstate::{ERR_FUNCTION_SEQUENCE, SQLSTATE_HY000, post_diag};
 use crate::error::{DiagRecord, DiagRecords, HasDiagnostics, free_errors, post_sql_error};
@@ -294,6 +295,10 @@ pub(crate) struct DescRecord {
     /// until set or executed, like msodbcsql's `vecDimension`; it never
     /// changes the parameter declaration, which comes from the bound shape.
     pub(crate) vector_dimension: u16,
+    /// `SQL_DESC_CASE_SENSITIVE`. IRD only: the result column's case bit as
+    /// `SQLColAttribute` reports it, msodbcsql's `fFlags.fCaseSensitive`
+    /// (`GetIRDField`, `sqlcdesc.cpp:6418`).
+    pub(crate) case_sensitive: bool,
 }
 
 /// Which wire-name fields the application claimed.
@@ -483,6 +488,7 @@ impl DescRecord {
             udt_names: None,
             udt_name_claimed: UdtNameClaims::default(),
             vector_dimension: 0,
+            case_sensitive: false,
         }
     }
 
@@ -1508,7 +1514,8 @@ pub(crate) struct FieldAccess {
 /// always return `None` here and are reported `HY091`, not because they are
 /// invalid ODBC fields, but because this driver answers them through
 /// `SQLColAttributeW` today and folding them into descriptor storage is
-/// deferred to AB#47437's IRD-population design.
+/// deferred to AB#47437's IRD-population design. `SQL_DESC_CASE_SENSITIVE` is
+/// the exception: the IRD answers it (AB#52302).
 pub(crate) fn classify_field(kind: DescKind, field: SqlUSmallInt) -> Option<FieldAccess> {
     use FieldScope::{Header, Record};
 
@@ -1560,6 +1567,11 @@ pub(crate) fn classify_field(kind: DescKind, field: SqlUSmallInt) -> Option<Fiel
         // Readable on every kind, writable except on the IRD
         // (`sqlcdesc.cpp:4242`, `5114`, `6426`, `7409`, `7524`).
         crate::api::odbc_types::SQL_CA_SS_VECTOR_DIMENSION => (Record, !is_ird),
+        // Answered from the result column, as `SQLColAttribute` answers it
+        // (`GetIRDField`, `sqlcdesc.cpp:6418`). msodbcsql also answers it on
+        // the IPD from the server's case capability (`sqlcdesc.cpp:7285`);
+        // this driver does not yet.
+        SQL_DESC_CASE_SENSITIVE if is_ird => (Record, false),
         // The server type identity. The UDT trio (1218-1220) is UDT-specific;
         // the un-prefixed trio (`SQL_CA_SS_CATALOG_NAME`/`SCHEMA_NAME`/
         // `TYPE_NAME`, 1225-1227) is what a TVP uses for its three-part table
@@ -2022,6 +2034,19 @@ mod tests {
         for kind in [DescKind::ImpRow, DescKind::ImpParam] {
             let access = classify_field(kind, SQL_DESC_NULLABLE).unwrap();
             assert!(!access.writable, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn case_sensitive_is_a_read_only_ird_record_field() {
+        let access = classify_field(DescKind::ImpRow, SQL_DESC_CASE_SENSITIVE).unwrap();
+        assert_eq!(access.scope, FieldScope::Record);
+        assert!(!access.writable);
+        for kind in [DescKind::AppRow, DescKind::AppParam, DescKind::ImpParam] {
+            assert!(
+                classify_field(kind, SQL_DESC_CASE_SENSITIVE).is_none(),
+                "{kind:?}"
+            );
         }
     }
 
