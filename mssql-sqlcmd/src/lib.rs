@@ -18,6 +18,7 @@
 //!   of linking it, so native sqlcmd runs with OpenSSL 1.1, 3 or 4.
 
 pub mod caller;
+pub mod container;
 pub mod device_id;
 #[cfg(target_pointer_width = "64")]
 pub mod diagnostics;
@@ -25,6 +26,8 @@ pub mod ffi;
 pub mod formatter;
 pub mod i18n;
 mod ingestion;
+#[cfg(target_pointer_width = "64")]
+pub mod modern;
 #[cfg(all(target_pointer_width = "64", target_os = "linux"))]
 mod openssl_runtime;
 pub mod server_info;
