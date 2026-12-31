@@ -288,6 +288,10 @@ impl SmpMultiplexer {
         self.shared.is_dead()
     }
 
+    pub(crate) fn had_truncated_rx_on_failure(&self) -> bool {
+        self.shared.truncated_rx_on_failure()
+    }
+
     pub(crate) fn dead_error(&self) -> Error {
         self.shared.dead_error()
     }
@@ -485,6 +489,15 @@ impl SmpSession {
         core.state() == SmpSessionState::FinReceived && !core.has_recv_data()
     }
 
+    /// Monotonic count of non-empty inbound `DATA` payloads dequeued so far.
+    pub(crate) fn recv_payload_epoch(&self) -> u64 {
+        self.entry
+            .core
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .recv_payload_epoch()
+    }
+
     /// True when at least one non-empty received `DATA` payload sits queued on
     /// this session (`Session.ReceivePacketQueue`).
     pub(crate) fn has_queued_recv_bytes(&self) -> bool {
@@ -523,19 +536,19 @@ impl SmpSession {
     /// session (`Some(true)`). Returns `false` when `io.rx` holds no bytes for
     /// this SID or when the I/O cell is contended (`None`), so clean concurrent
     /// check-ins are never falsely retired by busy siblings.
+    #[cfg(test)]
     pub(crate) fn has_confirmed_rx_payload(&self) -> bool {
         self.mux_rx_holds_payload() == Some(true)
     }
 
-    /// True when undispatched bytes in `io.rx` cannot be ruled out as an
-    /// unscannable inbound payload (potentially carrying fatal `DONE_SRVERROR`)
-    /// for this session: an actual `DATA` prefix (`Some(true)`), or a contended
-    /// I/O cell (`None`) while the session is still open (`!FinReceived`). Once
-    /// `FinReceived`, `MC-SMP 3.1.5.1.3` forbids further `DATA` for this SID,
-    /// so `recv_queue` and the incremental scanner are complete even under
-    /// contention.
-    pub(crate) fn has_unscannable_rx_payload(&self) -> bool {
-        match self.mux_rx_holds_payload() {
+    /// Evaluates whether an already-collected [`Self::mux_rx_holds_payload`]
+    /// probe leaves an unscannable inbound payload possible for this session:
+    /// an actual `DATA` prefix (`Some(true)`), or a contended I/O cell (`None`)
+    /// while the session is still open (`!FinReceived`). Once `FinReceived`,
+    /// `MC-SMP 3.1.5.1.3` forbids further `DATA` for this SID, so `recv_queue`
+    /// and the incremental scanner are complete even under contention.
+    pub(crate) fn rx_probe_is_unscannable(&self, probe: Option<bool>) -> bool {
+        match probe {
             Some(true) => true,
             Some(false) => false,
             None => self.state() != SmpSessionState::FinReceived,

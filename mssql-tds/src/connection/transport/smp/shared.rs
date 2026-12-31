@@ -378,6 +378,10 @@ pub(crate) struct SmpShared {
     /// Commands queued for the driver task that it has not taken yet: frames are
     /// written inline only while there are none, so none waits behind them.
     queued_cmds: AtomicUsize,
+    /// Set before publishing physical transport failure when `io.rx` still held
+    /// undispatched/truncated bytes (an incomplete SMP header or `DATA` frame),
+    /// disqualifying idle session recovery (`BrokenIdle`).
+    truncated_rx_on_failure: AtomicBool,
     /// Buffers of written `DATA` frames, which the driver task hands back for the
     /// next queued frame, at most [`SPARE_FRAMES`].
     spare_frames: Mutex<Vec<Vec<u8>>>,
@@ -433,6 +437,7 @@ impl SmpShared {
             caught_up: AtomicU64::new(0),
             caught_up_notify: Notify::new(),
             queued_cmds: AtomicUsize::new(0),
+            truncated_rx_on_failure: AtomicBool::new(false),
             spare_frames: Mutex::new(Vec::new()),
             #[cfg(test)]
             frame_buffers_allocated: AtomicUsize::new(0),
@@ -447,6 +452,14 @@ impl SmpShared {
 
     pub(crate) fn wake_driver(&self) {
         self.driver_waker.wake();
+    }
+
+    pub(crate) fn note_truncated_rx_on_failure(&self) {
+        self.truncated_rx_on_failure.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn truncated_rx_on_failure(&self) -> bool {
+        self.truncated_rx_on_failure.load(Ordering::Acquire)
     }
 
     // The demand counters are changed and read `SeqCst`. A reader counts its wait

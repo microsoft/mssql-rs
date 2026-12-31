@@ -349,6 +349,8 @@ pub(crate) struct MarsClientDisposition {
     #[cfg(test)]
     pause_before_rearm_lifecycle: Mutex<PauseHook>,
     #[cfg(test)]
+    pause_after_rearm_phase_check: Mutex<PauseHook>,
+    #[cfg(test)]
     panic_in_disposal: AtomicBool,
 }
 
@@ -385,6 +387,22 @@ impl MarsClientDisposition {
         }
     }
 
+    /// Marks `disposal = Done` and, while keeping `phase` held (caller holds
+    /// `lifecycle` — strict `lifecycle -> phase` order), runs `on_rearm` if a
+    /// deferred carrier re-arm is ready to release.
+    pub(super) fn with_finish_disposal(&self, on_rearm: impl FnOnce(ResetConnectionMode)) -> bool {
+        let mut phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
+        phase.disposal = DisposalStage::Done;
+        if phase.invalidation != DisposalStage::InProgress
+            && let Some(mode) = phase.deferred_rearm.take()
+        {
+            on_rearm(mode);
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn claim_invalidation(&self) -> bool {
         let mut phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
         if phase.invalidation == DisposalStage::Open {
@@ -405,12 +423,37 @@ impl MarsClientDisposition {
         }
     }
 
+    /// Marks `invalidation = Done` and, while keeping `phase` held (caller
+    /// holds `lifecycle` — strict `lifecycle -> phase` order), runs `on_rearm`
+    /// if a deferred carrier re-arm is ready to release.
+    pub(super) fn with_finish_invalidation(
+        &self,
+        on_rearm: impl FnOnce(ResetConnectionMode),
+    ) -> bool {
+        let mut phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
+        phase.invalidation = DisposalStage::Done;
+        if phase.disposal != DisposalStage::InProgress
+            && let Some(mode) = phase.deferred_rearm.take()
+        {
+            on_rearm(mode);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Atomically decides whether `ResetCarrierGuard::drop` may release
-    /// `ResetPhase::InFlight -> Armed(mode)` now. If either `disposal` or
-    /// `invalidation` is `InProgress` on another thread, hands off `mode` in
-    /// `deferred_rearm` and returns `false` so `InFlight` stays held until the
-    /// last in-progress finisher completes.
-    pub(super) fn try_release_rearm(&self, mode: ResetConnectionMode) -> bool {
+    /// `ResetPhase::InFlight -> Armed(mode)` now and runs `on_allowed` *while
+    /// keeping `phase` locked* (caller holds `lifecycle` — strict
+    /// `lifecycle -> phase` order), so no concurrent `claim_disposal` or
+    /// `claim_invalidation` can slip between the check and the `Armed` write.
+    /// If either `disposal` or `invalidation` is `InProgress`, hands off `mode`
+    /// in `deferred_rearm` and returns `false`.
+    pub(super) fn with_rearm_allowed(
+        &self,
+        mode: ResetConnectionMode,
+        on_allowed: impl FnOnce() -> bool,
+    ) -> bool {
         let mut phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
         if phase.disposal == DisposalStage::InProgress
             || phase.invalidation == DisposalStage::InProgress
@@ -418,7 +461,9 @@ impl MarsClientDisposition {
             phase.deferred_rearm = Some(mode);
             false
         } else {
-            true
+            #[cfg(test)]
+            self.maybe_pause_after_rearm_phase_check_for_test();
+            on_allowed()
         }
     }
 
@@ -534,6 +579,47 @@ impl MarsClientDisposition {
         if let Some((entered, resume)) = hook {
             let _ = entered.send(());
             let _ = resume.recv();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_pause_after_rearm_phase_check_for_test(
+        &self,
+        entered: std::sync::mpsc::Sender<()>,
+        resume: std::sync::mpsc::Receiver<()>,
+    ) {
+        *self
+            .pause_after_rearm_phase_check
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((entered, resume));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn maybe_pause_after_rearm_phase_check_for_test(&self) {
+        let hook = self
+            .pause_after_rearm_phase_check
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some((entered, resume)) = hook {
+            let _ = entered.send(());
+            let _ = resume.recv();
+        }
+    }
+
+    /// Non-blocking attempt to acquire `phase` and claim `disposal = InProgress`.
+    /// Returns `false` if `phase` is currently locked by another thread or if
+    /// disposal was already claimed.
+    #[cfg(test)]
+    pub(crate) fn try_claim_disposal_nonblocking_for_test(&self) -> bool {
+        let Ok(mut phase) = self.phase.try_lock() else {
+            return false;
+        };
+        if phase.disposal == DisposalStage::Open {
+            phase.disposal = DisposalStage::InProgress;
+            true
+        } else {
+            false
         }
     }
 
@@ -766,9 +852,10 @@ impl Drop for ResetCarrierGuard {
                             #[cfg(test)]
                             disp.maybe_pause_after_open_in_guard_for_test();
                             let session = weak_session.as_ref().and_then(std::sync::Weak::upgrade);
-                            let confirmed_rx = session
-                                .as_deref()
-                                .is_some_and(crate::connection::transport::smp::SmpSession::has_confirmed_rx_payload);
+                            let rx_probe = session.as_deref().map(
+                                crate::connection::transport::smp::SmpSession::mux_rx_holds_payload,
+                            );
+                            let confirmed_rx = rx_probe == Some(Some(true));
                             let refused_dirty = self.was_refused_dirty();
                             let dirty = disp.is_dirty_inbound()
                                 || refused_dirty
@@ -779,13 +866,15 @@ impl Drop for ResetCarrierGuard {
                             if dirty {
                                 // Reverse drop order (`drop(op)` before `drop(client)`) on a
                                 // dirty carrier: fail closed on any confirmed or contended
-                                // open-SID `io.rx` prefix or on a fatal `DONE_SRVERROR` across
+                                // open-SID `io.rx` prefix (reusing `rx_probe` with zero
+                                // double probing) or on a fatal `DONE_SRVERROR` across
                                 // dequeued + queued chunks; otherwise run once-only shared
                                 // invalidation while `InFlight` still holds the reset barrier.
-                                let rx_unscannable = confirmed_rx
-                                    || session
+                                let rx_unscannable = rx_probe.is_some_and(|probe| {
+                                    session
                                         .as_deref()
-                                        .is_some_and(crate::connection::transport::smp::SmpSession::has_unscannable_rx_payload);
+                                        .is_some_and(|s| s.rx_probe_is_unscannable(probe))
+                                });
                                 if rx_unscannable
                                     || disp.has_fatal_including_queue(session.as_deref())
                                 {
@@ -828,23 +917,26 @@ impl Drop for ResetCarrierGuard {
                 }
             }
             // Acquire `lifecycle` BEFORE leaf lock `phase` (`lifecycle -> phase`)
-            // so `try_release_rearm` and `ResetPhase::InFlight -> Armed` execute
-            // in one atomic critical section with zero window for late disposal.
+            // and keep `phase` locked across the `ResetPhase::InFlight -> Armed`
+            // write so no concurrent `claim_disposal` / `claim_invalidation` can
+            // slip between the phase check and publishing `Armed`.
             let rearmed = {
                 let mut lc = self.mars.lifecycle.lock();
-                let allow_rearm = disp_for_rearm
-                    .as_deref()
-                    .is_none_or(|disp| disp.try_release_rearm(self.mode));
-                if allow_rearm
-                    && let ConnectionLifecycleState::Live {
+                let mut apply_rearm = || {
+                    if let ConnectionLifecycleState::Live {
                         reset: reset @ ResetPhase::InFlight(_),
                         ..
                     } = &mut *lc
-                {
-                    *reset = ResetPhase::Armed(self.mode);
-                    true
-                } else {
-                    false
+                    {
+                        *reset = ResetPhase::Armed(self.mode);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                match disp_for_rearm.as_deref() {
+                    Some(disp) => disp.with_rearm_allowed(self.mode, apply_rearm),
+                    None => apply_rearm(),
                 }
             };
             if rearmed {
@@ -1501,13 +1593,16 @@ impl CachedMarsSession {
         }
     }
 
-    pub(super) fn is_clean_peer_fin_without_payload(&self) -> bool {
+    pub(super) fn is_clean_peer_fin_without_payload_with_rx_probe(
+        &self,
+        rx_probe: Option<Option<bool>>,
+    ) -> bool {
         match self {
             Self::Client(client) => client
                 .transport
                 .as_network()
-                .is_some_and(NetworkTransport::is_clean_peer_fin_without_payload),
-            Self::Transport(net) => net.is_clean_peer_fin_without_payload(),
+                .is_some_and(|net| net.is_clean_peer_fin_without_payload_with_rx_probe(rx_probe)),
+            Self::Transport(net) => net.is_clean_peer_fin_without_payload_with_rx_probe(rx_probe),
         }
     }
 
@@ -1531,23 +1626,23 @@ impl CachedMarsSession {
         }
     }
 
-    pub(super) fn has_confirmed_rx_payload(&self) -> bool {
+    pub(super) fn probe_rx_payload(&self) -> Option<Option<bool>> {
         match self {
             Self::Client(client) => client
                 .transport
                 .as_network()
-                .is_some_and(NetworkTransport::has_confirmed_smp_rx_payload),
-            Self::Transport(net) => net.has_confirmed_smp_rx_payload(),
+                .and_then(NetworkTransport::probe_smp_rx_payload),
+            Self::Transport(net) => net.probe_smp_rx_payload(),
         }
     }
 
-    pub(super) fn has_unscannable_rx_payload(&self) -> bool {
+    pub(super) fn rx_probe_is_unscannable(&self, rx_probe: Option<Option<bool>>) -> bool {
         match self {
             Self::Client(client) => client
                 .transport
                 .as_network()
-                .is_some_and(NetworkTransport::has_unscannable_smp_rx_payload),
-            Self::Transport(net) => net.has_unscannable_smp_rx_payload(),
+                .is_some_and(|net| net.rx_probe_is_unscannable(rx_probe)),
+            Self::Transport(net) => net.rx_probe_is_unscannable(rx_probe),
         }
     }
 
@@ -1668,7 +1763,7 @@ impl MarsSessionCache {
     /// Caches a clean transport, or hands back a dirty or unkept one, or the
     /// session it replaces, for the caller to drop once the lock is released.
     pub(super) fn push(&mut self, mut transport: NetworkTransport) -> Option<CachedMarsSession> {
-        if !transport.is_smp_clean() {
+        if !transport.is_smp_clean() || transport.probe_smp_rx_payload() == Some(Some(true)) {
             return Some(CachedMarsSession::Transport(transport));
         }
         let admission = self.admission(transport.smp_granted_growth());
@@ -1688,7 +1783,7 @@ impl MarsSessionCache {
         let Some(transport) = client.transport.as_network_mut() else {
             return Some(CachedMarsSession::Client(client));
         };
-        if !transport.is_smp_clean() {
+        if !transport.is_smp_clean() || transport.probe_smp_rx_payload() == Some(Some(true)) {
             return Some(CachedMarsSession::Client(client));
         }
         let admission = self.admission(transport.smp_granted_growth());
@@ -1720,7 +1815,7 @@ pub(super) fn prepare_for_session_cache(transport: &mut NetworkTransport) {
     transport.release_smp_recv_arena();
     transport.set_on_reset_enqueued(None);
     transport.set_carrier_disposition(None);
-    transport.clear_refused_start_fatal_scanner();
+    transport.reset_inbound_fatal_scanner();
     transport.clear_reset_arm();
     transport.set_pending_bulk_load_preamble(false);
 }

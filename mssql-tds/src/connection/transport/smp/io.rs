@@ -458,6 +458,9 @@ fn read_held(
         reserve_rx(io, needed);
         match poll_read_rx(io, &mut cx) {
             Poll::Ready(Ok(0)) => {
+                if !io.rx.is_empty() {
+                    shared.note_truncated_rx_on_failure();
+                }
                 io.fatal = Some(closed_while_reading(&io.rx));
                 return InlineRead::Stopped;
             }

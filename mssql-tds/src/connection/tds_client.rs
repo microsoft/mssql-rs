@@ -1351,10 +1351,23 @@ impl TdsClient {
             .transport
             .as_network()
             .map(NetworkTransport::smp_settlement);
+        let rx_probe = self
+            .transport
+            .as_network()
+            .and_then(NetworkTransport::probe_smp_rx_payload);
+        // Only consult `s.disposition`'s incremental scanner when this
+        // transport actually has `carrier_disposition` attached (an active,
+        // unacknowledged, unwithdrawn reset carrier); ordinary and detached
+        // children rely solely on `NetworkTransport::unread_has_fatal_error`'s
+        // byte-0-aligned `inbound_fatal_scanner`.
+        let has_attached_carrier = self
+            .transport
+            .as_network()
+            .is_some_and(NetworkTransport::has_carrier_disposition);
         let unverified_carrier_history = self
             .mars_state
             .as_ref()
-            .filter(|s| !s.reset_acked && !s.reset_withdrawn);
+            .filter(|s| has_attached_carrier && !s.reset_acked && !s.reset_withdrawn);
         let fatal_carrier_history = unverified_carrier_history.is_some_and(|s| {
             let session = self
                 .transport
@@ -1368,9 +1381,11 @@ impl TdsClient {
         if self.transaction_response_pending
             || matches!(self.reset_state, ResetAckState::AwaitingAck)
             || fatal_carrier_history
-            || self.transport.as_network().is_some_and(|net| {
-                net.unread_has_fatal_error() || net.has_confirmed_smp_rx_payload()
-            })
+            || rx_probe == Some(Some(true))
+            || self
+                .transport
+                .as_network()
+                .is_some_and(NetworkTransport::unread_has_fatal_error)
             || matches!(
                 settlement,
                 Some(
@@ -1392,13 +1407,13 @@ impl TdsClient {
             || self.transport.as_network().is_some_and(|net| {
                 net.has_unapplied_attention_settlement()
                     || (net.smp_settlement().skips_response()
-                        && !net.is_clean_peer_fin_without_payload())
+                        && !net.is_clean_peer_fin_without_payload_with_rx_probe(rx_probe))
             });
         if skips_response {
             if self
                 .transport
                 .as_network()
-                .is_some_and(NetworkTransport::has_unscannable_smp_rx_payload)
+                .is_some_and(|net| net.rx_probe_is_unscannable(rx_probe))
             {
                 return MarsClientCheckin::Retire;
             }

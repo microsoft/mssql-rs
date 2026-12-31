@@ -243,6 +243,9 @@ impl SmpDriver {
                 if let WriteState::ShuttingDown { done_tx } = &mut io.write {
                     self.orphaned_done.extend(done_tx.take());
                 }
+                if !io.rx().is_empty() {
+                    self.shared.note_truncated_rx_on_failure();
+                }
                 io.stream.abort();
             }
             self.orphaned_done.append(&mut io.batch_done);
