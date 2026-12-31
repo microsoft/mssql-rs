@@ -2050,3 +2050,52 @@ msodbcsql build is measured.
     owner) on 2026-12-29, in the
     [AB#52304](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/52304)
     plan review.
+
+60. **A streamed `SQL_C_WCHAR` value with an odd number of bytes is sent
+    whole, and SQL Server rejects the statement.** msodbcsql sends only whole
+    UTF-16 code units of a data-at-execution `SQL_C_WCHAR` value, rejoining a
+    unit split across pieces, and drops a trailing half unit: the first five
+    bytes of UTF-16 `abc` are stored as `ab`. It reports the drop as `01000`
+    "SQL_C_WCHAR data has an odd number of bytes; the incomplete last
+    character was not sent", which turns `SQL_SUCCESS` into
+    `SQL_SUCCESS_WITH_INFO` (`NoteOddWideInput`/`PostOddWideInput` in
+    `odbc/sqlccmd.cpp`; msodbcsql bugs 50590 and 50982). This driver streams
+    an untranscoded `nvarchar`, `ntext` or `xml` parameter to the server as
+    its pieces arrive, with every byte the application supplies, so SQL Server
+    fails the statement: `nvarchar` and `ntext` report `42000`, native 8028
+    ("The incoming tabular data stream (TDS) remote procedure call (RPC)
+    protocol stream is incorrect"), and `xml` reports `42000`, native 9420 (an
+    XML parse error). The connection stays usable. The driver does not
+    silently change a value it streams; the error surfaces the invalid UTF-16
+    input instead of storing a shortened value. The server numbers the
+    parameter within the RPC, after the procedure's own parameters, so a
+    prepared statement's
+    first parameter is reported as parameter 4 of `sp_prepexec`. A value the
+    driver collects and converts whole instead drops the byte without a
+    diagnostic, where msodbcsql drops it and warns. That covers a bound value
+    with an odd length, a data-at-execution value for a fixed-length target
+    such as `nchar`, and an `nvarchar` or `xml` value between two collected
+    data-at-execution parameters, which the driver holds until the later one
+    is in. With a collected parameter on one side only, the value is still
+    streamed and rejected. The byte is also dropped from `SQL_C_WCHAR` input
+    converted to `varchar` or `text`. A `json` parameter fails the closing
+    `SQLParamData` with `22026` instead: the driver converts its UTF-16 to
+    UTF-8 on the client, so it decodes every code unit and finds the
+    incomplete one itself. An `nvarchar`, `ntext` or `xml` value is passed
+    through without decoding, so the driver leaves validating it to the
+    server, which rejects the incomplete unit with the errors above.
+    Measured on SQL Server 2022 and 2025 LocalDB against a msodbcsql build
+    with the fixes for bugs 50590 and 50982 (`SQL_DRIVER_VER` `18.07.0002`),
+    which warns as described, and against 18.7.1.1 (`18.07.0001`), which
+    predates them and drops the byte without the warning, as CI's reference
+    18.6.2.1 also does. Pinned by
+    `a_streamed_wide_value_sends_an_odd_trailing_byte` in
+    `src/api/param_data.rs`,
+    `transcode_wide_to_narrow_drops_an_odd_trailing_byte` in
+    `src/conversion/param_convert.rs` and the e2e tests
+    `CharConversionLiveTest.OddByteCountStreamedValueIsSentWhole` and
+    `CharConversionLiveTest.OddByteCountCollectedWideValueIsFloored` in
+    `tests/e2e/tests/param_char_conversions_test.cpp`, which assert each
+    driver's result; the streamed cases run prepared and direct. Signed off
+    by Theekshna Kotian (product owner) on 2026-12-31, for
+    [AB#52277](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/52277).
