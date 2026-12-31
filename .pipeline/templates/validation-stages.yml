@@ -33,6 +33,10 @@ parameters:
   type: boolean
   default: false
 
+- name: IncludeAzureSqlArmSmoke
+  type: boolean
+  default: false
+
 - name: includeInfraStages
   displayName: Include infra stages (Long-Haul, Private Link Smoke) that require the 'Magnitude Test' service connection
   type: boolean
@@ -1786,3 +1790,31 @@ stages:
         parameters:
           poolName: ${{ parameters.poolName }}
           poolImageOverride: imageOverride -equals ${{ parameters.linuxImage }}
+
+- ${{ if parameters.IncludeAzureSqlArmSmoke }}:
+  - stage: AzureSqlArmSmoke
+    displayName: Azure SQL Database container (Linux ARM64)
+    dependsOn: []
+    condition: and(not(canceled()), eq(variables['Build.Reason'], 'Manual'))
+    jobs:
+    # Keep the experiment isolated from the build job and its cross-pool SQL host.
+    - job: AzureSqlArmSmoke
+      timeoutInMinutes: 45
+      cancelTimeoutInMinutes: 2
+      pool:
+        name: ${{ parameters.armPoolName }}
+        demands:
+          - imageOverride -equals ${{ parameters.linuxArmImage }}
+      steps:
+      - template: generate-sql-password-template.yml
+      - bash: bash .pipeline/scripts/smoke-azure-sql-arm.sh run
+        displayName: Pull, start and query the native ARM64 image
+        timeoutInMinutes: 35
+        env:
+          SQL_PASSWORD: $(SQL_PASSWORD)
+      - bash: bash .pipeline/scripts/smoke-azure-sql-arm.sh cleanup
+        displayName: Collect container logs and remove the smoke container
+        condition: always()
+        timeoutInMinutes: 2
+        env:
+          SQL_PASSWORD: $(SQL_PASSWORD)

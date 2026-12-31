@@ -15,6 +15,17 @@ gone. Each affected stage now boots its own SQL Server in a docker container
 on an x64 1ES agent for the duration of that stage and tears it down when the
 ARM tests finish. No new Azure-service dependency is introduced.
 
+### Native Azure SQL Database experiment
+
+The [Azure SQL Database preview container](https://learn.microsoft.com/en-us/azure/azure-sql/database/azure-sql-database-container-quickstart?view=azuresql)
+ships a native Linux ARM64 image, but runs the Azure SQL Database engine, not
+the SQL Server engine used by the integration suite. To check startup on the
+same ARM64 pool as `Build_Linux_ARM`, manually queue PR validation on the
+experiment branch with `IncludeAzureSqlArmSmoke` enabled and select only the
+`AzureSqlArmSmoke` stage. The stage reports image architecture, startup time
+through the first query, engine identity, and container logs. It doesn't
+replace or exercise the cross-pool integration path.
+
 ## Goals
 
 - Remove the standing dependency on the ACI-hosted SQL Server.
