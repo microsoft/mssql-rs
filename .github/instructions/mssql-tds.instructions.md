@@ -563,7 +563,9 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   follow-up refused as
   busy proves only the busy guard: when the rejection leaves the batch open, call
   `close_query()` first, as a caller would. A reuse control sends the follow-up's reply only
-  after the peer reads the follow-up request, never preloaded with the first response, and puts
+  after the peer reads the follow-up request as a whole message and asserts it is that request
+  (packet type and request body; reading "some bytes" lets a stray message take the reply),
+  never preloaded with the first response, and puts
   a token only that reply carries (a distinctive INFO) before its DONE, asserting the client
   received it: a success status alone is satisfied by any leftover DONE, DONE_ATTN included. An
   interruption has several failure arms that each set the dead flag on their own (the read

@@ -932,27 +932,13 @@ async fn prepared_batch_count_mismatch_drops_the_stream_before_a_followup_send()
             .append_bytes(&done_proc(DoneStatus::empty()))
             .build();
         let server = tokio::spawn(async move {
-            // Complete TDS messages received: packets whose status has EOM.
-            let messages = |bytes: &[u8]| {
-                let (mut count, mut at) = (0, 0);
-                while at + 8 <= bytes.len() {
-                    let length = usize::from(u16::from_be_bytes([bytes[at + 2], bytes[at + 3]]));
-                    if length < 8 || at + length > bytes.len() {
-                        break;
-                    }
-                    count += usize::from(bytes[at + 1] & 0x01 == 0x01);
-                    at += length;
-                }
-                count
-            };
-            let mut received = Vec::new();
-            let mut buffer = [0u8; 512];
             // The batch request, then the follow-up's.
-            while messages(&received) < 2 {
-                let read = peer.read(&mut buffer).await.unwrap();
-                assert_ne!(read, 0);
-                received.extend_from_slice(&buffer[..read]);
-            }
+            crate::test_packet_support::read_tds_message(&mut peer).await;
+            assert_eq!(
+                crate::test_packet_support::read_transaction_manager_request(&mut peer).await,
+                crate::test_packet_support::save_transaction_request("point"),
+                "the next message was not the follow-up"
+            );
             peer.write_all(&reply).await.unwrap();
             peer
         });
@@ -1410,7 +1396,11 @@ async fn prepared_batch_drain_settled_cancellation_keeps_the_connection() {
                 .build();
             peer.write_all(&ack).await.unwrap();
             // The follow-up gets a reply only it can claim.
-            crate::test_packet_support::read_tds_message(&mut peer).await;
+            assert_eq!(
+                crate::test_packet_support::read_transaction_manager_request(&mut peer).await,
+                crate::test_packet_support::save_transaction_request("point"),
+                "the next message was not the follow-up"
+            );
             let reply = TestPacketBuilder::new(PacketType::TabularResult)
                 .append_bytes(&info_token_bytes(50_001, "follow-up reply"))
                 .append_bytes(&tail_done_bytes(TokenType::DoneProc, DoneStatus::empty()))

@@ -212,8 +212,10 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
       right after a rejection, before any cleanup call, through an entry point with no cleanup
       of its own after the guard), build each named precondition into the fixture, assert each
       step the case names before the failing one (a "row path" leg reads a row first), and
-      send a reuse control's reply only after its request arrives, carrying a token only that
-      reply has (a distinctive INFO) that the test asserts was received.
+      send a reuse control's reply only after the peer has read its request as a whole message
+      and asserted it is that request (packet type and body, not merely that bytes arrived),
+      carrying a token only that reply has (a distinctive INFO) that the test asserts was
+      received. Mutant: change the follow-up's request type on the wire; the peer must fail.
     - a fault trigger (a cancel, timeout or injected error) fires on a timer or on the peer's
       write before the steps ahead of the target have run, so the expected error comes from an
       earlier step or site (steps that propagate with `?`, or a pre-cancelled read that takes the

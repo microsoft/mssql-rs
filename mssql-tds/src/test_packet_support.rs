@@ -59,6 +59,34 @@ pub(crate) async fn read_tds_message<R: AsyncRead + Unpin>(peer: &mut R) -> Vec<
     }
 }
 
+/// Reads one TDS message and returns its transaction-manager request body
+/// after ALL_HEADERS (MS-TDS 2.2.6.9): RequestType, then RequestPayload. A peer
+/// that answers a follow-up checks it with this, so a stray message cannot
+/// receive the follow-up's reply.
+pub(crate) async fn read_transaction_manager_request<R: AsyncRead + Unpin>(
+    peer: &mut R,
+) -> Vec<u8> {
+    let message = read_tds_message(peer).await;
+    assert_eq!(
+        message[0],
+        PacketType::TransactionManager as u8,
+        "expected a transaction-manager request, got {message:?}"
+    );
+    let all_headers = LittleEndian::read_u32(&message[8..12]) as usize;
+    message[8 + all_headers..].to_vec()
+}
+
+/// TM_SAVE_XACT (RequestType 9) with its savepoint name as a UTF-16 byte
+/// length and the name (MS-TDS 2.2.6.9).
+pub(crate) fn save_transaction_request(name: &str) -> Vec<u8> {
+    let name = encode_utf16_le(name);
+    [&[9, 0, name.len() as u8][..], &name].concat()
+}
+
+/// TM_GET_DTC_ADDRESS (RequestType 0) with an empty US_VARBYTE payload
+/// (MS-TDS 2.2.6.9).
+pub(crate) const GET_DTC_ADDRESS_REQUEST: [u8; 4] = [0, 0, 0, 0];
+
 macro_rules! append_method {
     ($name:ident, $type:ty, $size:expr_2021, $write_fn:ident) => {
         pub(crate) fn $name(&mut self, number: $type) -> &mut TestPacketBuilder {

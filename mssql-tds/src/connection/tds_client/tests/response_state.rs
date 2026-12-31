@@ -725,7 +725,7 @@ async fn consume_done_token_broken_connection_keeps_recovery_armed() {
 /// still outrank the cancellation.
 #[tokio::test(start_paused = true)]
 async fn consume_done_token_settled_cancellation_keeps_the_connection() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     use tracing::instrument::WithSubscriber;
     for server_error in [false, true] {
         let case = format!("server_error={server_error}");
@@ -764,15 +764,11 @@ async fn consume_done_token_settled_cancellation_keeps_the_connection() {
                 crate::test_packet_support::ATTENTION_PACKET
             );
             peer.write_all(&attention_ack).await.unwrap();
-            let mut buffer = [0u8; 512];
-            let mut request = Vec::new();
-            while request.len() < 8
-                || request.len() < u16::from_be_bytes([request[2], request[3]]) as usize
-            {
-                let read = peer.read(&mut buffer).await.unwrap();
-                assert_ne!(read, 0, "the connection was dropped before the follow-up");
-                request.extend_from_slice(&buffer[..read]);
-            }
+            assert_eq!(
+                crate::test_packet_support::read_transaction_manager_request(&mut peer).await,
+                crate::test_packet_support::save_transaction_request("point"),
+                "the next message was not the follow-up"
+            );
             peer.write_all(&follow_up_reply).await.unwrap();
             peer
         });
@@ -1048,7 +1044,7 @@ async fn unacknowledged_reset_drops_the_stream_before_a_followup_send() {
 #[tokio::test(start_paused = true)]
 async fn unsettled_interruption_drops_the_stream_before_a_followup_send() {
     use crate::connection::bulk_copy_state::ATTENTION_TIMEOUT_SECONDS;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     #[derive(Debug, Clone, Copy)]
     enum Read {
         Execute,
@@ -1087,6 +1083,12 @@ async fn unsettled_interruption_drops_the_stream_before_a_followup_send() {
                 // The cancel fires only once the reads before the target read
                 // have succeeded, so the cancellation can come from nowhere
                 // else.
+                let follow_up = match next_request {
+                    Next::Save => crate::test_packet_support::save_transaction_request("point"),
+                    Next::DtcAddress => {
+                        crate::test_packet_support::GET_DTC_ADDRESS_REQUEST.to_vec()
+                    }
+                };
                 let (ready, armed) = tokio::sync::oneshot::channel::<()>();
                 let server = tokio::spawn(async move {
                     armed.await.unwrap();
@@ -1098,11 +1100,14 @@ async fn unsettled_interruption_drops_the_stream_before_a_followup_send() {
                         crate::test_packet_support::read_tds_message(&mut peer).await,
                         crate::test_packet_support::ATTENTION_PACKET
                     );
-                    let mut buffer = [0u8; 512];
                     if acknowledged {
                         peer.write_all(&ack).await.unwrap();
-                        let read = peer.read(&mut buffer).await.unwrap();
-                        assert_ne!(read, 0, "the follow-up request never arrived");
+                        assert_eq!(
+                            crate::test_packet_support::read_transaction_manager_request(&mut peer)
+                                .await,
+                            follow_up,
+                            "the next message was not the follow-up"
+                        );
                         peer.write_all(&reply).await.unwrap();
                         (peer, None)
                     } else {
