@@ -268,12 +268,13 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   thread-locals are destroyed, where `LocalKey::with` panics. Test by calling the path from a
   thread-local destructor.
 - Follow hot-path borrowing/zero-copy rules in [copilot-instructions.md](../copilot-instructions.md#performance-and-data-movement).
-- Enforce compile-time field exhaustiveness on every `reset` / `reset_*` / `clear` / `clear_*`
-  method of a pooled or reused struct — and recursively on every nested helper it delegates to —
-  using `*self = Self::new()`, a full struct-literal overwrite, or `let Self { ... } = self;`
-  destructuring rather than manual `self.field = ...` lists that silently miss newly added fields.
-  When carrying or adding any `clear*`/`reset*` helper, sweep every touched `clear*`/`reset*`
-  method in the diff for exhaustiveness before pushing.
+- Enforce compile-time field exhaustiveness on every `reset` / `reset_*` / `clear` / `clear_*` /
+  `restore*` / `adopt*` method of a pooled or reused struct — and recursively on every nested
+  helper it delegates to — using `*self = Self::new()`, a full struct-literal overwrite, or
+  `let Self { ... } = self;` destructuring rather than manual `self.field = ...` lists that
+  silently miss newly added fields. When carrying or adding any
+  `clear*`/`reset*`/`restore*`/`adopt*` helper, sweep every touched
+  `clear*`/`reset*`/`restore*`/`adopt*` method in the diff for exhaustiveness before pushing.
 - Release transient per-session receive arenas inside the reusable-session cache's own admission
   preparation helper rather than relying on higher-level check-in wrappers to remember before
   caching (especially when carving a cache layer ahead of its callers). *Audit question:* after a

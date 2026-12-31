@@ -731,7 +731,7 @@ impl TdsClient {
             }
         }
 
-        self.rearm_withdrawn_reset(carried_reset);
+        let hand_back_reset = self.rearm_withdrawn_reset(carried_reset);
 
         // The server acknowledges an ignored message with a DONE. Leaving it
         // unread would desynchronize the next command.
@@ -758,7 +758,12 @@ impl TdsClient {
         self.cancel_handle = saved_cancel;
         self.remaining_request_timeout = saved_timeout;
         match drained {
-            Ok(_) => Withdrawal::Done,
+            Ok(_) => {
+                if hand_back_reset && !self.transport.connection_known_dead() {
+                    self.hand_back_withdrawn_mars_reset();
+                }
+                Withdrawal::Done
+            }
             Err(error) => Withdrawal::Failed(error),
         }
     }
@@ -774,12 +779,31 @@ impl TdsClient {
     /// as the bit goes out (`SendPacket`, `tds/TdsSend.cpp`) and re-arms only on
     /// pooled reuse (`odbc/sqlcmisc.cpp`). It has the same hole and never
     /// notices, having no reset-acknowledgement check to break.
-    pub(super) fn rearm_withdrawn_reset(&mut self, carried_reset: ResetConnectionMode) {
+    ///
+    /// A MARS reset is re-armed on the connection, where any session's next
+    /// request can take it, so only once the server has answered the withdrawal:
+    /// returns `true` when [`Self::hand_back_withdrawn_mars_reset`] must follow
+    /// that answer.
+    pub(super) fn rearm_withdrawn_reset(&mut self, carried_reset: ResetConnectionMode) -> bool {
         if carried_reset == ResetConnectionMode::None {
-            return;
+            return false;
+        }
+        if self.mars_state.is_some() {
+            self.transport.as_writer().take_reset_dispatched();
+            self.reset_state = ResetAckState::Idle;
+            return true;
         }
         // Also clears the dispatch record packet 1 left behind.
         self.transport.as_writer().set_reset_mode(carried_reset);
+        false
+    }
+
+    /// Records that a MARS reset's carrying message was answered as withdrawn so
+    /// its carrier guard re-arms the reset on the connection.
+    fn hand_back_withdrawn_mars_reset(&mut self) {
+        if let Some(state) = self.mars_state.as_mut() {
+            state.reset_withdrawn = true;
+        }
     }
 
     /// Completes a send, retracting the half-sent message when serialization

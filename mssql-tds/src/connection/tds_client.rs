@@ -4,8 +4,12 @@
 use crate::connection::bulk_copy::{BulkCopyOptions, BulkLoadRow, ResolvedColumnMapping};
 use crate::connection::bulk_copy_state::ATTENTION_TIMEOUT_SECONDS;
 use crate::connection::client_context::{ClientContext, ExecutionColumnEncryptionSetting};
+use crate::connection::mars::{MarsConnection, RequestInterval};
 use crate::connection::session_recovery::{RecoveryContext, SessionRecoveryData};
 use crate::connection::transport::any_transport::AnyTransport;
+use crate::connection::transport::network_transport::{
+    NetworkTransport, SmpSettlement, SmpTransportTemplate,
+};
 use crate::connection_provider::tds_connection_provider::ConnectionParts;
 use crate::datatypes::bulk_copy_metadata::BulkCopyColumnMetadata;
 use crate::datatypes::encoder::GenericEncoder;
@@ -695,6 +699,61 @@ impl TdsServerSpid {
     }
 }
 
+/// Disposition of a MARS child [`TdsClient`] evaluated before check-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum MarsClientCheckin {
+    Clean,
+    Reject,
+    Invalidate,
+    Retire,
+}
+
+/// Per-client MARS bookkeeping, boxed inside [`TdsClient`] so non-MARS clients
+/// pay zero heap or inline-state overhead.
+#[derive(Debug)]
+struct MarsClientState {
+    is_child_session: bool,
+    reset_acked: bool,
+    /// The reset this session carried was withdrawn with its message, for the
+    /// holder of the carrier guard to re-arm on the connection.
+    reset_withdrawn: bool,
+    /// When the request this session client serves was admitted, relative to the
+    /// connection's other requests.
+    request_interval: Option<RequestInterval>,
+    /// `SharedEnvState::database_change_count` last synced into `negotiated_settings`.
+    synced_env_version: Option<u64>,
+}
+
+#[allow(dead_code)]
+impl MarsClientState {
+    fn new_child() -> Self {
+        Self {
+            is_child_session: true,
+            reset_acked: false,
+            reset_withdrawn: false,
+            request_interval: None,
+            synced_env_version: None,
+        }
+    }
+
+    fn reset_for_reuse(&mut self) {
+        let Self {
+            is_child_session,
+            reset_acked,
+            reset_withdrawn,
+            request_interval,
+            // Cleared until W1-6 invalidates per local env ENVCHANGE.
+            synced_env_version,
+        } = self;
+        debug_assert!(*is_child_session);
+        *reset_acked = false;
+        *reset_withdrawn = false;
+        *request_interval = None;
+        *synced_env_version = None;
+    }
+}
+
 /// Active TDS connection to a SQL Server instance.
 ///
 /// Created by [`TdsConnectionProvider::create_client()`](crate::connection_provider::tds_connection_provider::TdsConnectionProvider::create_client).
@@ -706,6 +765,8 @@ pub struct TdsClient {
     pub(crate) negotiated_settings: NegotiatedSettings,
     pub(crate) execution_context: ExecutionContext,
     pub(crate) recovery_context: Box<RecoveryContext>,
+    mars: Option<Arc<MarsConnection>>,
+    mars_state: Option<Box<MarsClientState>>,
     /// Where this connection stands in the RESETCONNECTION handshake. Driven by
     /// [`prepare_reset_connection`](TdsClient::prepare_reset_connection),
     /// [`observe_response_token`](TdsClient::observe_response_token), and
@@ -1058,6 +1119,20 @@ pub(crate) async fn reconnect_with_policy(
     )))
 }
 
+impl Drop for TdsClient {
+    fn drop(&mut self) {
+        let Some(mars) = self.mars.clone() else {
+            return;
+        };
+        let Some(state) = self.mars_state.as_ref() else {
+            return;
+        };
+        if state.is_child_session {
+            mars.recycle_session_settings(self.negotiated_settings.take());
+        }
+    }
+}
+
 impl TdsClient {
     pub(crate) fn new(
         transport: AnyTransport,
@@ -1076,12 +1151,52 @@ impl TdsClient {
             &login_session_state_tokens,
         );
 
-        let mut client = Self {
+        let mut client = Self::from_parts(
+            transport,
+            negotiated_settings,
+            execution_context,
+            recovery_context,
+        );
+        // Login just read a complete response.
+        client.start_response_clock();
+        client
+    }
+
+    /// Constructs an internal per-SMP-session [`TdsClient`] backed by a logical
+    /// `[MC-SMP]` session on `mars`.
+    #[allow(dead_code)]
+    pub(crate) fn new_mars_session(
+        transport: AnyTransport,
+        negotiated_settings: NegotiatedSettings,
+        execution_context: ExecutionContext,
+        mars: Arc<MarsConnection>,
+    ) -> Self {
+        let mut client = Self::from_parts(
+            transport,
+            negotiated_settings,
+            execution_context,
+            RecoveryContext::new(),
+        );
+        client.mars = Some(mars);
+        client.mars_state = Some(Box::new(MarsClientState::new_child()));
+        client
+    }
+
+    /// A plain client with no command started.
+    fn from_parts(
+        transport: AnyTransport,
+        negotiated_settings: NegotiatedSettings,
+        execution_context: ExecutionContext,
+        recovery_context: RecoveryContext,
+    ) -> Self {
+        Self {
             transport,
             shared_server_spid: None,
             negotiated_settings,
             execution_context,
             recovery_context: Box::new(recovery_context),
+            mars: None,
+            mars_state: None,
             reset_state: ResetAckState::Idle,
             current_metadata: None,
             current_data_classification: None,
@@ -1132,10 +1247,481 @@ impl TdsClient {
             streamed_write_state: StreamedWriteState::Idle,
             #[cfg(feature = "test-util")]
             reset_ack_filter: None,
-        };
-        // Login just read a complete response.
-        client.start_response_clock();
-        client
+        }
+    }
+}
+
+#[allow(dead_code)]
+impl TdsClient {
+    pub(crate) fn arm_mars_reset_carrier(
+        &mut self,
+        mode: ResetConnectionMode,
+        on_reset_enqueued: Arc<dyn Fn() + Send + Sync>,
+    ) {
+        if let Some(state) = self.mars_state.as_mut() {
+            state.reset_acked = false;
+            state.reset_withdrawn = false;
+        }
+        self.transport.as_writer().set_reset_mode(mode);
+        self.reset_state = ResetAckState::Armed(mode);
+        if let Some(net) = self.transport.as_network_mut() {
+            net.set_on_reset_enqueued(Some(on_reset_enqueued));
+        }
+    }
+
+    pub(crate) fn mars_reset_was_acknowledged(&self) -> bool {
+        self.mars_state.as_ref().is_some_and(|s| s.reset_acked)
+    }
+
+    pub(crate) fn take_mars_reset_withdrawn(&mut self) -> bool {
+        self.mars_state
+            .as_mut()
+            .is_some_and(|s| std::mem::take(&mut s.reset_withdrawn))
+    }
+
+    pub(crate) fn bind_mars_request(&mut self, request: Option<RequestInterval>) {
+        if let Some(state) = self.mars_state.as_mut() {
+            state.request_interval = request;
+        }
+    }
+
+    pub(crate) fn take_network_transport_with_template(
+        &mut self,
+        template: &SmpTransportTemplate,
+    ) -> Option<NetworkTransport> {
+        let placeholder =
+            AnyTransport::network(NetworkTransport::from_smp_template_parked(template));
+        std::mem::replace(&mut self.transport, placeholder).into_network()
+    }
+
+    /// Evaluates check-in disposition *before* `prepare_for_mars_cache` clears state.
+    pub(crate) fn classify_for_mars_cache(&self) -> MarsClientCheckin {
+        let settlement = self
+            .transport
+            .as_network()
+            .map(NetworkTransport::smp_settlement);
+        if self.transaction_response_pending
+            || matches!(self.reset_state, ResetAckState::AwaitingAck)
+            || matches!(
+                settlement,
+                Some(
+                    SmpSettlement::Withdrawal
+                        | SmpSettlement::Attention
+                        | SmpSettlement::Unsettleable
+                )
+            )
+        {
+            return MarsClientCheckin::Retire;
+        }
+        let skips_response = self.has_open_batch()
+            || !matches!(self.streamed_write_state, StreamedWriteState::Idle)
+            || !matches!(self.active_row_read_state, ActiveRowReadState::Idle)
+            || self.parked_token.is_some()
+            || self.statement_error_completion_pending
+            || self.failed_statement_done_pending
+            || self.transport.as_network().is_some_and(|net| {
+                net.has_unapplied_attention_settlement() || net.smp_settlement().skips_response()
+            });
+        if skips_response {
+            return MarsClientCheckin::Invalidate;
+        }
+        let is_child = self.mars_state.as_ref().is_some_and(|s| s.is_child_session);
+        #[cfg(feature = "test-util")]
+        let has_filter = self.reset_ack_filter.is_some();
+        #[cfg(not(feature = "test-util"))]
+        let has_filter = false;
+        if is_child
+            && !self.probe_found_dead
+            && !has_filter
+            && settlement == Some(SmpSettlement::Clean)
+        {
+            MarsClientCheckin::Clean
+        } else {
+            MarsClientCheckin::Reject
+        }
+    }
+
+    pub(crate) fn detach_mars_backlink(&mut self) {
+        self.mars = None;
+    }
+
+    /// Resets per-command state and breaks the `Arc<MarsConnection>` back-link.
+    /// `MarsSessionCache::push_clean_client` handles transport reader reset and
+    /// SMP receive-arena release via `prepare_for_session_cache`.
+    pub(crate) fn prepare_for_mars_cache(&mut self) {
+        // Exhaustive destructuring ensures any field added to `TdsClient` must
+        // be explicitly reset or justified for reuse.
+        let Self {
+            transport: _,
+            shared_server_spid,
+            negotiated_settings: _,
+            execution_context,
+            recovery_context: _,
+            mars,
+            mars_state,
+            reset_state,
+            current_metadata,
+            current_data_classification,
+            current_decryptor,
+            buffered_row_support,
+            count_map,
+            requests_admitted,
+            probe_found_dead,
+            last_rows_affected,
+            dml_result_counts,
+            prepared_batch,
+            batch_error_mode,
+            statement_error_completion_pending,
+            failed_statement_done_pending,
+            row_set_errors,
+            row_set_error_tokens,
+            row_set_error_bytes,
+            last_result_row_count,
+            return_values,
+            info_messages,
+            next_diagnostic_ordinal,
+            code_page_conversion_loss,
+            prepared_param_encryption,
+            query_metadata_cache,
+            describe_round_trips,
+            output_param_ceks,
+            output_names_by_ordinal,
+            last_return_status,
+            current_result_set_has_been_read_till_end,
+            current_result_ended_with_done_in_proc,
+            current_command_ce_setting,
+            pending_capture,
+            pending_prepared_param_encryption,
+            next_statement_id,
+            prepared_handles,
+            remaining_request_timeout,
+            cancel_handle,
+            interrupted_read_settled,
+            transaction_response_pending,
+            discarding_response,
+            empty_metadata,
+            active_row_read_state,
+            row_already_positioned,
+            parked_token,
+            #[cfg(test)]
+            reconnect_elapsed_for_test,
+            streamed_write_state,
+            #[cfg(feature = "test-util")]
+            reset_ack_filter,
+        } = self;
+
+        *shared_server_spid = None;
+        *mars = None;
+        execution_context.reset_for_mars_reuse();
+        if let Some(state) = mars_state.as_mut() {
+            state.reset_for_reuse();
+        }
+        *reset_state = ResetAckState::Idle;
+        *current_metadata = None;
+        *current_data_classification = None;
+        *current_decryptor = None;
+        *buffered_row_support = None;
+        count_map.clear();
+        *requests_admitted = 0;
+        *probe_found_dead = false;
+        *last_rows_affected = -1;
+        dml_result_counts.clear();
+        *prepared_batch = None;
+        *batch_error_mode = BatchErrorMode::Abort;
+        *statement_error_completion_pending = false;
+        *failed_statement_done_pending = false;
+        row_set_errors.clear();
+        *row_set_error_tokens = 0;
+        *row_set_error_bytes = 0;
+        *last_result_row_count = None;
+        return_values.clear();
+        info_messages.clear();
+        *next_diagnostic_ordinal = 0;
+        *code_page_conversion_loss = false;
+        prepared_param_encryption.clear();
+        query_metadata_cache.clear();
+        *describe_round_trips = 0;
+        output_param_ceks.clear();
+        output_names_by_ordinal.clear();
+        *last_return_status = ReturnStatus::NotReceived;
+        *current_result_set_has_been_read_till_end = false;
+        *current_result_ended_with_done_in_proc = false;
+        *current_command_ce_setting =
+            crate::connection::client_context::ExecutionColumnEncryptionSetting::default();
+        *pending_capture = None;
+        *pending_prepared_param_encryption = None;
+        *next_statement_id = 0;
+        prepared_handles.clear();
+        *remaining_request_timeout = None;
+        *cancel_handle = None;
+        *interrupted_read_settled = false;
+        *transaction_response_pending = false;
+        *discarding_response = false;
+        debug_assert!(empty_metadata.is_empty());
+        *active_row_read_state = ActiveRowReadState::Idle;
+        *row_already_positioned = false;
+        *parked_token = None;
+        #[cfg(test)]
+        {
+            *reconnect_elapsed_for_test = None;
+        }
+        *streamed_write_state = StreamedWriteState::Idle;
+        #[cfg(feature = "test-util")]
+        {
+            *reset_ack_filter = None;
+        }
+    }
+
+    pub(crate) fn reattach_cached_mars_client(
+        &mut self,
+        mars: Arc<MarsConnection>,
+        txn_descriptor: u64,
+        request: Option<RequestInterval>,
+    ) {
+        self.mars = Some(mars);
+        self.execution_context
+            .set_transaction_descriptor(txn_descriptor);
+        if let Some(state) = self.mars_state.as_mut() {
+            state.request_interval = request;
+        }
+    }
+
+    pub(crate) fn mars_synced_env_version(&self) -> Option<u64> {
+        self.mars_state.as_ref().and_then(|s| s.synced_env_version)
+    }
+
+    pub(crate) fn set_mars_synced_env_version(&mut self, version: Option<u64>) {
+        if let Some(state) = self.mars_state.as_mut() {
+            state.synced_env_version = version;
+        }
+    }
+}
+
+impl TdsClient {
+    #[cfg(test)]
+    pub(crate) fn mars_request_interval_for_test(&self) -> Option<RequestInterval> {
+        self.mars_state
+            .as_ref()
+            .and_then(|state| state.request_interval)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_mars_backlink_for_test(&self) -> bool {
+        self.mars.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dirty_fields_for_mars_cache_test(&mut self) {
+        self.shared_server_spid = Some(TdsServerSpid::default());
+        self.reset_state = ResetAckState::Armed(ResetConnectionMode::Reset);
+        self.current_metadata = Some(Arc::new(ColMetadataToken::default()));
+        self.count_map.insert(CurrentCommand::Select, 3);
+        self.requests_admitted = 7;
+        self.probe_found_dead = true;
+        self.last_rows_affected = 42;
+        self.dml_result_counts.push(9);
+        self.batch_error_mode = BatchErrorMode::Continue;
+        self.statement_error_completion_pending = true;
+        self.failed_statement_done_pending = true;
+        self.row_set_error_tokens = 2;
+        self.row_set_error_bytes = 64;
+        self.last_result_row_count = Some(12);
+        self.info_messages.push(SqlInfoMessage {
+            diagnostic_ordinal: 1,
+            parameter_set: None,
+            message: "info".to_string(),
+            state: 1,
+            class: 0,
+            number: 50000,
+            server_name: None,
+            proc_name: None,
+            line_number: Some(1),
+        });
+        self.next_diagnostic_ordinal = 5;
+        self.code_page_conversion_loss = true;
+        self.prepared_param_encryption.insert(
+            StatementId::from_raw_for_test(1),
+            Arc::new(
+                crate::security::describe_parameter_encryption::DescribeParameterEncryptionResult::default(),
+            ),
+        );
+        self.query_metadata_cache.insert(
+            crate::security::query_metadata_cache::QueryMetadataCache::key("db", "SELECT 1"),
+            Arc::new(
+                crate::security::describe_parameter_encryption::DescribeParameterEncryptionResult::default(),
+            ),
+        );
+        self.describe_round_trips = 4;
+        self.output_param_ceks.insert(
+            "P".to_string(),
+            Arc::new(zeroize::Zeroizing::new(vec![1, 2, 3])),
+        );
+        self.output_names_by_ordinal
+            .push((0, ParameterName::from("@p")));
+        self.last_return_status = ReturnStatus::Received(11);
+        self.current_result_set_has_been_read_till_end = true;
+        self.current_result_ended_with_done_in_proc = true;
+        self.current_command_ce_setting = ExecutionColumnEncryptionSetting::Disabled;
+        self.pending_capture = Some(StatementId::from_raw_for_test(2));
+        self.pending_prepared_param_encryption = Some(Arc::new(
+            crate::security::describe_parameter_encryption::DescribeParameterEncryptionResult::default(),
+        ));
+        self.next_statement_id = 9;
+        self.prepared_handles
+            .insert(StatementId::from_raw_for_test(1), 100);
+        self.remaining_request_timeout = Some(Duration::from_secs(3));
+        self.cancel_handle = Some(CancelHandle::new());
+        self.interrupted_read_settled = true;
+        self.transaction_response_pending = true;
+        self.discarding_response = true;
+        self.row_already_positioned = true;
+        self.parked_token = Some(Box::new(Tokens::Done(DoneToken {
+            status: DoneStatus::empty(),
+            cur_cmd: CurrentCommand::None,
+            row_count: 0,
+        })));
+        self.reconnect_elapsed_for_test = Some(Duration::from_millis(5));
+        self.execution_context.set_transaction_descriptor(0x55);
+        self.execution_context.set_has_open_batch(true);
+        if let Some(state) = self.mars_state.as_mut() {
+            state.reset_acked = true;
+            state.reset_withdrawn = true;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn assert_clean_after_prepare_for_mars_cache(&mut self) {
+        assert!(self.shared_server_spid.is_none());
+        assert!(self.mars.is_none());
+        assert_eq!(self.execution_context.get_transaction_descriptor(), 0);
+        assert!(!self.execution_context.has_open_batch());
+        assert_eq!(self.reset_state, ResetAckState::Idle);
+        assert!(self.current_metadata.is_none());
+        assert!(self.current_data_classification.is_none());
+        assert!(self.current_decryptor.is_none());
+        assert!(self.buffered_row_support.is_none());
+        assert!(self.count_map.is_empty());
+        assert_eq!(self.requests_admitted, 0);
+        assert!(!self.probe_found_dead);
+        assert_eq!(self.last_rows_affected, -1);
+        assert!(self.dml_result_counts.is_empty());
+        assert!(self.prepared_batch.is_none());
+        assert_eq!(self.batch_error_mode, BatchErrorMode::Abort);
+        assert!(!self.statement_error_completion_pending);
+        assert!(!self.failed_statement_done_pending);
+        assert!(self.row_set_errors.is_empty());
+        assert_eq!(self.row_set_error_tokens, 0);
+        assert_eq!(self.row_set_error_bytes, 0);
+        assert!(self.last_result_row_count.is_none());
+        assert!(self.return_values.is_empty());
+        assert!(self.info_messages.is_empty());
+        assert_eq!(self.next_diagnostic_ordinal, 0);
+        assert!(!self.code_page_conversion_loss);
+        assert!(self.prepared_param_encryption.is_empty());
+        assert!(
+            self.query_metadata_cache
+                .get(
+                    &crate::security::query_metadata_cache::QueryMetadataCache::key(
+                        "db", "SELECT 1"
+                    )
+                )
+                .is_none()
+        );
+        assert_eq!(self.describe_round_trips, 0);
+        assert!(self.output_param_ceks.is_empty());
+        assert!(self.output_names_by_ordinal.is_empty());
+        assert_eq!(self.last_return_status, ReturnStatus::NotReceived);
+        assert!(!self.current_result_set_has_been_read_till_end);
+        assert!(!self.current_result_ended_with_done_in_proc);
+        assert_eq!(
+            self.current_command_ce_setting,
+            ExecutionColumnEncryptionSetting::default()
+        );
+        assert!(self.pending_capture.is_none());
+        assert!(self.pending_prepared_param_encryption.is_none());
+        assert_eq!(self.next_statement_id, 0);
+        assert!(self.prepared_handles.is_empty());
+        assert!(self.remaining_request_timeout.is_none());
+        assert!(self.cancel_handle.is_none());
+        assert!(!self.interrupted_read_settled);
+        assert!(!self.transaction_response_pending);
+        assert!(!self.discarding_response);
+        assert!(matches!(
+            self.active_row_read_state,
+            ActiveRowReadState::Idle
+        ));
+        assert!(!self.row_already_positioned);
+        assert!(self.parked_token.is_none());
+        assert!(self.reconnect_elapsed_for_test.is_none());
+        assert!(matches!(
+            self.streamed_write_state,
+            StreamedWriteState::Idle
+        ));
+        let state = self.mars_state.as_ref().expect("child mars state");
+        assert!(state.is_child_session);
+        assert!(!state.reset_acked);
+        assert!(!state.reset_withdrawn);
+        assert!(state.request_interval.is_none());
+        assert!(state.synced_env_version.is_none());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_mars_dirty_clause_for_test(&mut self, clause: &str) {
+        match clause {
+            "not_child" => {
+                if let Some(state) = self.mars_state.as_mut() {
+                    state.is_child_session = false;
+                }
+            }
+            "open_batch" => self.execution_context.set_has_open_batch(true),
+            "active_row" => {
+                self.active_row_read_state =
+                    ActiveRowReadState::RowPaused(Box::new(RowPauseState {
+                        next_column_index: 0,
+                        metadata: Arc::new(ColMetadataToken::default()),
+                        nbc_null_bitmap: None,
+                        decryptor: None,
+                    }));
+            }
+            "parked_token" => {
+                self.parked_token = Some(Box::new(Tokens::Done(DoneToken {
+                    status: DoneStatus::empty(),
+                    cur_cmd: CurrentCommand::None,
+                    row_count: 0,
+                })));
+            }
+            "statement_error_completion_pending" => {
+                self.statement_error_completion_pending = true;
+            }
+            "failed_statement_done_pending" => {
+                self.failed_statement_done_pending = true;
+            }
+            "transaction_response_pending" => {
+                self.transaction_response_pending = true;
+            }
+            "probe_found_dead" => {
+                self.probe_found_dead = true;
+            }
+            "reset_awaiting_ack" => {
+                self.reset_state = ResetAckState::AwaitingAck;
+            }
+            "reset_armed" => {
+                self.reset_state = ResetAckState::Armed(ResetConnectionMode::Reset);
+            }
+            other => panic!("unknown dirty clause: {other}"),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn test_withdraw_partial_reset_message(&mut self) -> bool {
+        let mut pw =
+            PacketWriter::new(PacketType::SqlBatch, self.transport.as_writer(), None, None);
+        pw.write_async(&[0u8; 4096]).await.unwrap();
+        let suspended = pw.suspend();
+        matches!(
+            self.withdraw_sent_message(suspended).await,
+            Withdrawal::Done
+        )
     }
 
     /// Attempt to reconnect a dead connection by replaying session state, under
@@ -1319,6 +1905,9 @@ impl TdsClient {
     fn on_reset_connection_ack_with_origin(&mut self, pre_stamp: bool) {
         if matches!(self.reset_state, ResetAckState::AwaitingAck) && !pre_stamp {
             self.reset_state = ResetAckState::Idle;
+            if let Some(state) = self.mars_state.as_mut() {
+                state.reset_acked = true;
+            }
         }
         self.recovery_context.session_state_table.reset();
         self.clear_session_bound_caches();

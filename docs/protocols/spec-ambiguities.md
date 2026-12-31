@@ -27,6 +27,7 @@ and pin them with a unit test rather than adding ledger noise.
 | Doc | Section | Topic | One-line resolution |
 | --- | --- | --- | --- |
 | `MS-TDS` | `2.2.1.7` | The answer to a withdrawn message | SQL Server answers a clean withdrawn SQL batch with `DONE_ERROR` and a withdrawn bulk load with `INFO` 3621 + `DONE_ERROR`, but can emit `ERROR` 4002 on multi-packet RPC withdrawals and `ENVCHANGE` 10 (rollback) + `SESSIONSTATE` when withdrawing inside a transaction; unparsed withdrawal settles only on `[INFO*] DONE_ERROR` (<= 8 KiB) and any other answer fails settlement and retires the shared connection |
+| `MS-TDS` | `2.2.3.1.2` | Server replies before a multi-packet request's `EOM` packet | LocalDB `17.0.4025.3` sent `0/428` (+ `0/17` extra runs) early replies before `EOM` (`ATTENTION` answered `16/16` in `~0.3 ms`); `open_session_settlement` treats inbound bytes while `mid_message` as `Unsettleable`, while continuation sends stay exempt from the empty-queue guard and `pre_stamp` tags at dequeue time defensively |
 | `MS-TDS` | `2.2.5.3.2` | MARS `ALL_HEADERS` `OutstandingRequestCount` and error 3981 / 3988 modeling | `mssql-mock-tds` accepts counts above `1` in an 18-byte Transaction Descriptor header. Beside unsent output on another session it refuses `TM_COMMIT`, `TM_SAVE` and a savepoint `TM_ROLLBACK` (`3981` and the rollback `ENVCHANGE`), outer `TM_BEGIN` (`3988`) and a full `TM_ROLLBACK` with `fBeginXact` (rollback `ENVCHANGE`, then `3988`), and runs a full `TM_ROLLBACK`, as SQL Server 2025 did; it also refuses beside a request with nothing sent yet, which SQL Server waits for. |
 | `MS-TDS` | `2.2.5.3.3` | Rejecting a Trace Activity header below TDS 7.4 | The spec names no error; `mssql-mock-tds` answers with its own stand-in, ERROR 50000 and `DONE_ERROR`, keeps the connection, and records the violation; SQL Server's error is unverified |
 | `MS-TDS` | `2.2.5.4.3` / `2.2.7.4` | `INTNTYPE` columns without `fNullable` | Set `fNullable` on `INTNTYPE` columns in `mssql-mock-tds`; `Microsoft.Data.SqlClient` reads a non-nullable `INTNTYPE` column as fixed-length and misreads its length byte as data |
@@ -151,6 +152,38 @@ replies, `withdrawn_smp_session_with_peer_fin_retires_shared_connection`,
 `withdrawn_smp_session_peer_fin_before_settle_retires_shared_connection`,
 `withdrawn_smp_session_peer_fin_during_credit_wait_spares_siblings`, and
 `an_oversized_withdrawal_answer_is_refused` before EOM, before EOM + `FIN`, and on EOM).
+
+## MS-TDS 2.2.3.1.2 — Server replies before a multi-packet request's `EOM` packet
+
+**What the spec says / leaves open.** `[MS-TDS] 2.2.3.1.2` defines `EOM` (`0x01`) as marking the
+last packet of a message, and `2.2.1.7` covers interrupting an in-progress message with
+`IGNORE | EOM` or `ATTENTION`. The spec does not state whether SQL Server can emit an early
+response packet while the client is still transmitting a multi-packet request before `EOM`.
+
+**What really happens.** On live SQL Server 2025 LocalDB (`17.0.4025.3`, named pipe, TDS 7.4
+plaintext), `0/428` multi-packet requests and `0/17` further runs (`3` sibling rollbacks, `12`
+`KILL`s, `2` batches over `65,536` packets) produced any reply packet before `EOM`. Issuing
+`ATTENTION` was answered `16/16` times in `~0.3 ms`.
+
+**Resolution (what we do).** `NetworkTransport::open_session_settlement` treats any unread or
+unframed inbound bytes while `smp_request.mid_message` is true as `SmpSettlement::Unsettleable`
+rather than a normal withdrawal, because SQL Server does not answer a request before `EOM`. As a
+defensive guard against an early continuation reply, `NetworkTransport::send_smp_until` still
+exempts continuation packets (`mid_message`) and `ATTENTION` from the empty-receive-queue check,
+and `SmpSession::poll_recv_chunk_with_budget` tags `RecvChunk::pre_stamp` at dequeue time rather
+than enqueue time so a defensive early reply read after the continuation commits is not
+misclassified as stale.
+
+**Authoritative source.** Live SQL Server 2025 LocalDB (`17.0.4025.3`, named pipe, TDS 7.4
+plaintext): empirical multi-packet early-reply probe (`0/428` requests + `0/17` extra runs with
+sibling rollbacks, `KILL`s, and >65,536-packet batches replied before `EOM`; `16/16` `ATTENTION`
+acks in `~0.3 ms`).
+
+**Pinned by.** `mssql-tds/src/connection/transport/network_transport/smp_io.rs`
+(`open_session_settlement`, `send_smp_until`, `frame_previous_response`) +
+`mssql-tds/src/connection/transport/network_transport/smp_tests.rs`
+(`queued_response_data_refuses_neither_a_continuation_nor_an_attention`,
+`pre_stamp_reset_phases_multi_packet_coalesced_and_early_continuation_reply`).
 
 ## MS-TDS 2.2.5.3.2 — MARS `ALL_HEADERS` `OutstandingRequestCount` and error 3981 / 3988 modeling
 

@@ -1858,3 +1858,924 @@ impl HeaderExt for SmpHeader {
         (self.flags, self.sid)
     }
 }
+
+#[test]
+fn negotiated_settings_clone_for_mars_session_and_take_preserve_all_fields() {
+    use crate::core::NegotiatedEncryptionSetting;
+    use crate::message::features::jsonfeature::JsonFeature;
+    use crate::message::login_options::TdsVersion;
+
+    let mut ns = create_test_negotiated_settings_internal();
+    let conn_id = uuid::Uuid::new_v4();
+    ns.client_connection_id = conn_id;
+    ns.session_settings.packet_size = 8192;
+    ns.session_settings.user_name = "alice".to_string();
+    ns.session_settings.mars_enabled = true;
+    ns.session_settings.pre_login_has_fedauth_supported = true;
+    ns.session_settings.negotiated_encryption_settings = NegotiatedEncryptionSetting::Mandatory;
+    ns.session_settings
+        .supported_features
+        .push(Box::new(JsonFeature::default()));
+    let cs_coll = SqlCollation {
+        info: 0,
+        lcid_language_id: 0x0409,
+        col_flags: 0x00,
+        sort_id: 0,
+    };
+    ns.apply_database_collation(cs_coll);
+    ns.database = "appdb".to_string();
+    ns.language = "Deutsch".to_string();
+    ns.char_set = Some("cp850".to_string());
+    ns.login_ack_tds_version = Some(TdsVersion::V7_4);
+    ns.login_ack_server_version = Some(Version::new(16, 0, 1000, 6));
+    ns.server_reported_name = Some("SQL16".to_string());
+    ns.database_change_count = 4;
+
+    let cloned = ns.clone_for_mars_session();
+    assert_eq!(cloned.client_connection_id, conn_id);
+    assert_eq!(cloned.session_settings.packet_size, 8192);
+    assert_eq!(cloned.session_settings.user_name, "alice");
+    assert!(cloned.session_settings.mars_enabled);
+    assert!(cloned.session_settings.pre_login_has_fedauth_supported);
+    assert_eq!(
+        cloned.session_settings.negotiated_encryption_settings,
+        NegotiatedEncryptionSetting::Mandatory
+    );
+    assert_eq!(cloned.session_settings.supported_features.len(), 1);
+    assert_eq!(cloned.database_collation, cs_coll);
+    assert!(cloned.case_sensitive_collation_seen);
+    assert_eq!(cloned.database, "appdb");
+    assert_eq!(cloned.language, "Deutsch");
+    assert_eq!(cloned.char_set.as_deref(), Some("cp850"));
+    assert_eq!(cloned.login_ack_tds_version, Some(TdsVersion::V7_4));
+    assert_eq!(
+        cloned.login_ack_server_version,
+        Some(Version::new(16, 0, 1000, 6))
+    );
+    assert_eq!(cloned.server_reported_name.as_deref(), Some("SQL16"));
+    assert_eq!(cloned.database_change_count, 4);
+
+    // Mutating the clone does not affect the source, and restore_login_defaults
+    // on the clone restores the original login defaults captured before clone.
+    let mut restored = cloned;
+    restored.restore_login_defaults();
+    assert_eq!(restored.database, "master");
+    assert_eq!(restored.language, "us_english");
+
+    let taken = ns.take();
+    assert_eq!(taken.client_connection_id, conn_id);
+    assert_eq!(taken.database, "appdb");
+    assert!(taken.case_sensitive_collation_seen);
+    assert_eq!(taken.session_settings.packet_size, 8192);
+    assert_eq!(ns.client_connection_id, uuid::Uuid::nil());
+    assert_eq!(ns.session_settings.packet_size, 0);
+    assert!(ns.database.is_empty());
+    assert!(ns.language.is_empty());
+    assert!(ns.session_settings.supported_features.is_empty());
+}
+
+#[test]
+fn shared_env_record_case_sensitive_collation_advances_change_count_once() {
+    let ns = create_test_negotiated_settings_internal();
+    let mut env = SharedEnvState::from_negotiated(&ns);
+    assert!(!env.case_sensitive_collation_seen());
+    let initial = env.database_change_count();
+
+    env.record_case_sensitive_collation();
+    assert!(env.case_sensitive_collation_seen());
+    assert_eq!(env.database_change_count(), initial.wrapping_add(1));
+
+    // Idempotent once set: does not spuriously bump database_change_count.
+    env.record_case_sensitive_collation();
+    assert!(env.case_sensitive_collation_seen());
+    assert_eq!(env.database_change_count(), initial.wrapping_add(1));
+}
+
+#[tokio::test]
+async fn environment_changes_race_requests_whose_intervals_overlap() {
+    let (client_stream, _server_stream) = duplex(1024);
+    let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+    let ns = create_test_negotiated_settings_internal();
+    let mars = MarsConnection::new(mux, test_template(), &ns, RecoveryContext::new());
+    let raced = |interval: Option<RequestInterval>| mars.lifecycle.overlapped_now(interval);
+
+    let first = mars.admit_request(None, true, None, None).await.unwrap();
+    let first_interval = first.token.interval();
+    assert!(first_interval.admitted_alone());
+    assert!(!raced(Some(first_interval)));
+
+    let second = mars.admit_request(None, true, None, None).await.unwrap();
+    assert!(!second.token.interval().admitted_alone());
+    assert!(raced(Some(second.token.interval())));
+    assert!(raced(Some(first_interval)));
+    drop(second);
+    assert!(raced(Some(first_interval)));
+    drop(first);
+
+    let next = mars.admit_request(None, true, None, None).await.unwrap();
+    assert!(next.token.interval().admitted_alone());
+    assert!(!raced(Some(next.token.interval())));
+    assert!(raced(None));
+}
+
+#[tokio::test(start_paused = true)]
+async fn grown_sessions_are_cached_with_their_growth_and_handed_out_first() {
+    let (mux, mars, mut server) = growing_mars(1024);
+    let grown = mux.open_session().unwrap();
+    let ungrown = mux.open_session().unwrap();
+    let grown_sid = grown.sid();
+    retrieve_fast(&mut server, &grown, 1, 64).await;
+    assert_eq!(
+        (grown.granted_growth(), mux.growth_pool_available()),
+        (192, 768)
+    );
+    assert!(mars.window_growths() >= 1);
+
+    mars.checkin_session(NetworkTransport::from_smp_session(grown, &test_template()));
+    mars.checkin_session(NetworkTransport::from_smp_session(
+        ungrown,
+        &test_template(),
+    ));
+    assert_eq!(mars.cached_session_count(), 2);
+
+    let reused = mars.checkout_session().unwrap();
+    assert_eq!(cached_net_sid(&reused), (grown_sid, 192));
+    reused
+        .smp_session_for_test()
+        .send_data(b"next request", None, None)
+        .await
+        .unwrap();
+    let request = next_fin_or_data(&mut server).await;
+    assert_eq!(
+        (request.flags, request.sid, request.seqnum, request.wndw),
+        (SmpFlags::Data, grown_sid, 1, 64 + 256),
+        "retrieved packets plus the grown window"
+    );
+    assert_eq!(mux.growth_pool_available(), 768);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_cache_keeps_the_grown_session_holding_the_most_growth() {
+    let (mux, mars, mut server) = growing_mars(512);
+    let a = mux.open_session().unwrap();
+    let b = mux.open_session().unwrap();
+    let d = mux.open_session().unwrap();
+    let (a_sid, b_sid, d_sid) = (a.sid(), b.sid(), d.sid());
+    retrieve_fast(&mut server, &a, 1, 64).await;
+    retrieve_fast(&mut server, &b, 1, 64).await;
+    assert_eq!(
+        (
+            a.granted_growth(),
+            b.granted_growth(),
+            mux.growth_pool_available()
+        ),
+        (192, 192, 64)
+    );
+
+    mars.checkin_session(NetworkTransport::from_smp_session(a, &test_template()));
+    mars.checkin_session(NetworkTransport::from_smp_session(b, &test_template()));
+    let fin = next_fin_or_data(&mut server).await;
+    assert_eq!(
+        (fin.flags, fin.sid),
+        (SmpFlags::Fin, b_sid),
+        "a tie keeps the cached one"
+    );
+    assert_eq!(
+        (mars.cached_session_count(), mux.growth_pool_available()),
+        (1, 256)
+    );
+
+    let a = mars.checkout_session().unwrap();
+    assert_eq!(cached_net_sid(&a), (a_sid, 192));
+    retrieve_fast(&mut server, &d, 1, 64).await;
+    retrieve_fast(&mut server, &d, 65, 256).await;
+    assert_eq!((d.granted_growth(), mux.growth_pool_available()), (256, 0));
+
+    mars.checkin_session(a);
+    mars.checkin_session(NetworkTransport::from_smp_session(d, &test_template()));
+    let fin = next_fin_or_data(&mut server).await;
+    assert_eq!(
+        (fin.flags, fin.sid),
+        (SmpFlags::Fin, a_sid),
+        "more growth replaces it"
+    );
+    assert_eq!(
+        (mars.cached_session_count(), mux.growth_pool_available()),
+        (1, 192)
+    );
+    assert_eq!(
+        cached_net_sid(&mars.checkout_session().unwrap()),
+        (d_sid, 256)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_grown_session_displaces_the_oldest_entry_of_a_full_cache() {
+    let (mux, mars, mut server) = growing_mars(1024);
+    let ungrown: Vec<_> = (0..DEFAULT_MARS_SESSION_CACHE_CAPACITY)
+        .map(|_| mux.open_session().unwrap())
+        .collect();
+    let oldest = ungrown[0].sid();
+    let grown = mux.open_session().unwrap();
+    let grown_sid = grown.sid();
+    retrieve_fast(&mut server, &grown, 1, 64).await;
+    for session in ungrown {
+        mars.checkin_session(NetworkTransport::from_smp_session(
+            session,
+            &test_template(),
+        ));
+    }
+    mars.checkin_session(NetworkTransport::from_smp_session(grown, &test_template()));
+
+    let fin = next_fin_or_data(&mut server).await;
+    assert_eq!((fin.flags, fin.sid), (SmpFlags::Fin, oldest));
+    assert_eq!(
+        (mars.cached_session_count(), mux.growth_pool_available()),
+        (DEFAULT_MARS_SESSION_CACHE_CAPACITY, 768)
+    );
+    assert_eq!(
+        cached_net_sid(&mars.checkout_session().unwrap()),
+        (grown_sid, 192)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cached_grown_session_the_server_closes_returns_its_growth() {
+    use tokio::io::AsyncWriteExt;
+
+    let (mux, mars, mut server) = growing_mars(1024);
+    let grown = mux.open_session().unwrap();
+    let grown_sid = grown.sid();
+    retrieve_fast(&mut server, &grown, 1, 64).await;
+    mars.checkin_session(NetworkTransport::from_smp_session(grown, &test_template()));
+    assert_eq!(mux.growth_pool_available(), 768);
+
+    let mut raw = [0u8; SMP_HEADER_SIZE];
+    SmpHeader::fin(grown_sid, 64, 4).encode(&mut raw);
+    server.write_all(&raw).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while mux.growth_pool_available() != 960 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the FIN returns the growth");
+
+    let fresh = mars.checkout_session().unwrap();
+    let (sid, growth) = cached_net_sid(&fresh);
+    assert_ne!(sid, grown_sid);
+    assert_eq!((growth, mars.cached_session_count()), (0, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn session_clients_cache_their_grown_sessions() {
+    let (mux, mars, mut server) = growing_mars(1024);
+    let grown = mux.open_session().unwrap();
+    let grown_sid = grown.sid();
+    retrieve_fast(&mut server, &grown, 1, 64).await;
+    mars.checkin_session(NetworkTransport::from_smp_session(grown, &test_template()));
+
+    let client = mars.build_session_client(None).unwrap();
+    assert_eq!(mars.cached_session_count(), 0);
+    mars.checkin_client(client);
+    assert_eq!(
+        (mars.cached_session_count(), mux.growth_pool_available()),
+        (1, 768)
+    );
+    assert_eq!(
+        cached_net_sid(&mars.checkout_session().unwrap()),
+        (grown_sid, 192)
+    );
+}
+
+#[tokio::test]
+async fn cached_sessions_hold_no_receive_arena_across_both_checkin_paths() {
+    use tokio::io::AsyncWriteExt;
+
+    for use_client in [false, true] {
+        let (client_stream, mut server) = duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+        let ns = create_test_negotiated_settings_internal();
+        let mars = MarsConnection::new(
+            Arc::clone(&mux),
+            test_template(),
+            &ns,
+            RecoveryContext::new(),
+        );
+        let session = mux.open_session().unwrap();
+        let mut raw = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::data(session.sid(), 2000, 1, 4)
+            .unwrap()
+            .encode(&mut raw);
+        server.write_all(&raw).await.unwrap();
+        server.write_all(&[5; 2000]).await.unwrap();
+        assert_eq!(session.recv_data().await.unwrap().unwrap().len(), 2000);
+        assert!(session.recv_arena_capacity() > 0);
+
+        let transport = NetworkTransport::from_smp_session(session, &test_template());
+        if use_client {
+            let client = Box::new(TdsClient::new_mars_session(
+                AnyTransport::network(transport),
+                ns,
+                ExecutionContext::new(),
+                Arc::clone(&mars),
+            ));
+            mars.checkin_client(client);
+        } else {
+            mars.checkin_session(transport);
+        }
+        assert_eq!(mars.cached_session_count(), 1, "use_client={use_client}");
+        let cached = mars.checkout_session().unwrap();
+        assert_eq!(
+            cached.smp_recv_arena_capacity(),
+            Some(0),
+            "use_client={use_client}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn checkout_sees_a_fin_that_arrived_while_a_response_streams() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (client_stream, mut server) = duplex(64 * 1024);
+    let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+    let ns = create_test_negotiated_settings_internal();
+    let mars = MarsConnection::new(
+        Arc::clone(&mux),
+        test_template(),
+        &ns,
+        RecoveryContext::new(),
+    );
+    let streaming = mux.open_session().unwrap();
+    let cached = mux.open_session().unwrap();
+    let cached_sid = cached.sid();
+    let mut syns = [0u8; 2 * SMP_HEADER_SIZE];
+    server.read_exact(&mut syns).await.unwrap();
+    mars.checkin_session(NetworkTransport::from_smp_session(cached, &test_template()));
+    assert_eq!(mars.cached_session_count(), 1);
+    streaming.set_streaming(true);
+    let mut fin = [0u8; SMP_HEADER_SIZE];
+    SmpHeader::fin(cached_sid, 0, 4).encode(&mut fin);
+    server.write_all(&fin).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let _fresh = mars.checkout_session().unwrap();
+    assert_eq!(mars.cached_session_count(), 0);
+    let mut frames = Vec::new();
+    for _ in 0..2 {
+        let mut raw = [0u8; SMP_HEADER_SIZE];
+        tokio::time::timeout(Duration::from_secs(5), server.read_exact(&mut raw))
+            .await
+            .expect("frame in time")
+            .unwrap();
+        let hdr = SmpHeader::decode(&raw).unwrap();
+        frames.push((hdr.flags, hdr.sid));
+    }
+    assert_eq!(frames, [(SmpFlags::Fin, cached_sid), (SmpFlags::Syn, 2)]);
+}
+
+#[tokio::test]
+async fn checkout_bypasses_the_cache_when_it_cannot_read_what_arrived() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (client_stream, mut server) = duplex(64 * 1024);
+    let window = SmpRecvWindow { base: 16, max: 16 };
+    let mux = SmpMultiplexer::start(Box::new(client_stream), window);
+    let ns = create_test_negotiated_settings_internal();
+    let mars = MarsConnection::new(
+        Arc::clone(&mux),
+        test_template(),
+        &ns,
+        RecoveryContext::new(),
+    );
+    let streaming = mux.open_session().unwrap();
+    let cached = mux.open_session().unwrap();
+    let cached_sid = cached.sid();
+    let mut syns = [0u8; 2 * SMP_HEADER_SIZE];
+    server.read_exact(&mut syns).await.unwrap();
+    mars.checkin_session(NetworkTransport::from_smp_session(cached, &test_template()));
+    streaming.set_streaming(true);
+    let mut arrived = Vec::new();
+    for seq in 1..=9 {
+        let mut raw = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::data(streaming.sid(), 1, seq, 4)
+            .unwrap()
+            .encode(&mut raw);
+        arrived.extend_from_slice(&raw);
+        arrived.push(0);
+    }
+    let mut fin = [0u8; SMP_HEADER_SIZE];
+    SmpHeader::fin(cached_sid, 0, 4).encode(&mut fin);
+    arrived.extend_from_slice(&fin);
+    server.write_all(&arrived).await.unwrap();
+
+    let _fresh = mars.checkout_session().unwrap();
+    assert_eq!(mars.cached_session_count(), 1, "the cache is not used");
+    let mut raw = [0u8; SMP_HEADER_SIZE];
+    tokio::time::timeout(Duration::from_secs(5), server.read_exact(&mut raw))
+        .await
+        .expect("SYN in time")
+        .unwrap();
+    let syn = SmpHeader::decode(&raw).unwrap();
+    assert_eq!((syn.flags, syn.sid), (SmpFlags::Syn, 2));
+}
+
+#[tokio::test]
+async fn checkout_sees_a_fin_that_arrived_before_the_last_stream_ended() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (client_stream, mut server) = duplex(64 * 1024);
+    let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+    let ns = create_test_negotiated_settings_internal();
+    let mars = MarsConnection::new(
+        Arc::clone(&mux),
+        test_template(),
+        &ns,
+        RecoveryContext::new(),
+    );
+    let streaming = mux.open_session().unwrap();
+    let cached = mux.open_session().unwrap();
+    let cached_sid = cached.sid();
+    let mut syns = [0u8; 2 * SMP_HEADER_SIZE];
+    server.read_exact(&mut syns).await.unwrap();
+    mars.checkin_session(NetworkTransport::from_smp_session(cached, &test_template()));
+    streaming.set_streaming(true);
+    let mut fin = [0u8; SMP_HEADER_SIZE];
+    SmpHeader::fin(cached_sid, 0, 4).encode(&mut fin);
+    server.write_all(&fin).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    streaming.set_streaming(false);
+    let _fresh = mars.checkout_session().unwrap();
+    assert_eq!(mars.cached_session_count(), 0);
+    let mut frames = Vec::new();
+    for _ in 0..2 {
+        let mut raw = [0u8; SMP_HEADER_SIZE];
+        tokio::time::timeout(Duration::from_secs(5), server.read_exact(&mut raw))
+            .await
+            .expect("frame in time")
+            .unwrap();
+        let hdr = SmpHeader::decode(&raw).unwrap();
+        frames.push((hdr.flags, hdr.sid));
+    }
+    assert_eq!(frames, [(SmpFlags::Fin, cached_sid), (SmpFlags::Syn, 2)]);
+}
+
+#[tokio::test]
+async fn checkout_trusts_no_cached_session_out_of_cooperative_budget() {
+    use std::task::Poll;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (client_stream, mut server) = duplex(64 * 1024);
+    let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+    let ns = create_test_negotiated_settings_internal();
+    let mars = MarsConnection::new(
+        Arc::clone(&mux),
+        test_template(),
+        &ns,
+        RecoveryContext::new(),
+    );
+    let streaming = mux.open_session().unwrap();
+    let cached = mux.open_session().unwrap();
+    let cached_sid = cached.sid();
+    let mut syns = [0u8; 2 * SMP_HEADER_SIZE];
+    server.read_exact(&mut syns).await.unwrap();
+    mars.checkin_session(NetworkTransport::from_smp_session(cached, &test_template()));
+    streaming.set_streaming(true);
+    let mut fin = [0u8; SMP_HEADER_SIZE];
+    SmpHeader::fin(cached_sid, 0, 4).encode(&mut fin);
+    server.write_all(&fin).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    (0..1000).for_each(|n| tx.send(n).unwrap());
+    std::future::poll_fn(|cx| {
+        while rx.poll_recv(cx).is_ready() {}
+        assert!(!tokio::task::coop::has_budget_remaining());
+        drop(mars.checkout_session().unwrap());
+        Poll::Ready(())
+    })
+    .await;
+
+    assert_eq!(mars.cached_session_count(), 1, "the cache is not used");
+    let mut raw = [0u8; SMP_HEADER_SIZE];
+    tokio::time::timeout(Duration::from_secs(5), server.read_exact(&mut raw))
+        .await
+        .expect("SYN in time")
+        .unwrap();
+    let syn = SmpHeader::decode(&raw).unwrap();
+    assert_eq!((syn.flags, syn.sid), (SmpFlags::Syn, 2));
+}
+
+#[tokio::test]
+async fn admission_sees_an_end_of_stream_that_arrived_while_a_response_streamed() {
+    use tokio::io::AsyncReadExt;
+
+    let (client_stream, mut server) = duplex(64 * 1024);
+    let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+    let mut rec = RecoveryContext::new();
+    rec.session_recovery_negotiated = true;
+    rec.client_context = Some(Box::new(ClientContext {
+        connect_retry_count: 1,
+        ..Default::default()
+    }));
+    let mars = MarsConnection::new(
+        Arc::clone(&mux),
+        test_template(),
+        &create_test_negotiated_settings_internal(),
+        rec,
+    );
+    let streaming = mux.open_session().unwrap();
+    let mut syn = [0u8; SMP_HEADER_SIZE];
+    server.read_exact(&mut syn).await.unwrap();
+    streaming.set_streaming(true);
+    drop(server);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!mux.is_dead(), "nobody reads while the response streams");
+
+    drop(streaming);
+    assert!(mars.multiplexer.lock().unwrap().idle_catch_up_pending());
+    let admitted = mars.admit_request_until(None, false, None, None).await;
+    assert!(
+        matches!(&admitted, Err(Error::ConnectionClosed(msg)) if msg.contains("does not permit recovery")),
+        "{:?}",
+        admitted.map(|_| ())
+    );
+}
+
+#[tokio::test]
+async fn cached_sessions_drop_a_reset_armed_on_them() {
+    let (client_stream, _server) = duplex(64 * 1024);
+    let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+    let ns = create_test_negotiated_settings_internal();
+    let mars = MarsConnection::new(
+        Arc::clone(&mux),
+        test_template(),
+        &ns,
+        RecoveryContext::new(),
+    );
+    let mut transport =
+        NetworkTransport::from_smp_session(mux.open_session().unwrap(), &test_template());
+    transport.set_reset_mode(ResetConnectionMode::Reset);
+    transport.note_reset_dispatched();
+    mars.checkin_session(transport);
+
+    let mut reused = mars.checkout_session().unwrap();
+    assert_eq!(reused.take_reset_mode(), ResetConnectionMode::None);
+    assert!(!reused.take_reset_dispatched());
+}
+
+#[tokio::test]
+async fn sessions_holding_part_of_a_message_are_not_cached_and_retire_without_fin() {
+    use tokio::io::AsyncReadExt;
+
+    let (client_stream, mut server) = duplex(64 * 1024);
+    let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+    let ns = create_test_negotiated_settings_internal();
+    let mut rec = RecoveryContext::new();
+    rec.session_recovery_negotiated = true;
+    rec.client_context = Some(Box::new(ClientContext {
+        connect_retry_count: 1,
+        ..Default::default()
+    }));
+    let mars = MarsConnection::new(Arc::clone(&mux), test_template(), &ns, rec);
+    let mut transport =
+        NetworkTransport::from_smp_session(mux.open_session().unwrap(), &test_template());
+    // Partial SQL batch packet without EOM (`MS-TDS 2.2.3.1.2`).
+    transport
+        .send(&[0x01, 0x00, 0x00, 0x08, 0x00, 0x00, 0x01, 0x00])
+        .await
+        .unwrap();
+    assert_eq!(transport.smp_settlement(), SmpSettlement::Withdrawal);
+    assert!(!transport.is_smp_clean());
+
+    mars.checkin_session(transport);
+    assert_eq!(mars.cached_session_count(), 0);
+    // Synchronous retirement: connection is dead immediately upon return.
+    assert!(mars.is_dead());
+    assert!(matches!(
+        *mars.lifecycle.lock(),
+        ConnectionLifecycleState::BrokenUnrecoverable
+    ));
+
+    let mut flags = Vec::new();
+    loop {
+        let mut raw = [0u8; SMP_HEADER_SIZE];
+        let read = tokio::time::timeout(Duration::from_secs(5), server.read_exact(&mut raw))
+            .await
+            .expect("the retired connection ends its stream");
+        if read.is_err() {
+            break;
+        }
+        let header = SmpHeader::decode(&raw).unwrap();
+        let mut payload = vec![0u8; header.length as usize - SMP_HEADER_SIZE];
+        server.read_exact(&mut payload).await.unwrap();
+        flags.push(header.flags);
+    }
+    assert!(!flags.contains(&SmpFlags::Fin), "{flags:?}");
+}
+
+#[tokio::test]
+async fn checkin_session_handles_non_live_ended_discard_close_and_active_txn_invalidation() {
+    use crate::io::packet_reader::TdsPacketReader;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // 1. Clean session checked into a non-Live (BrokenIdle) connection is dropped, not cached.
+    {
+        let (mars, _server) = recoverable_mars();
+        let transport = mars.checkout_session().unwrap();
+        mars.on_physical_transport_failure(&|| false);
+        assert!(mars.awaits_recovery());
+        mars.checkin_session(transport);
+        assert_eq!(mars.cached_session_count(), 0);
+    }
+
+    // 2. Peer-ended session (`SmpSettlement::Ended`) closes cleanly without invalidating
+    // shared env, disabling recovery, or killing the connection.
+    {
+        let (mars, mut server) = recoverable_mars();
+        let transport = mars.checkout_session().unwrap();
+        let sid = transport.smp_session_for_test().sid();
+        let mut syn = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut syn).await.unwrap();
+        let mut fin = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::fin(sid, 0, 4).encode(&mut fin);
+        server.write_all(&fin).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while transport.smp_settlement() != SmpSettlement::Ended {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("peer FIN observed");
+
+        mars.checkin_session(transport);
+        assert_eq!(mars.cached_session_count(), 0);
+        assert!(!mars.is_dead());
+        assert!(!mars.with_env(SharedEnvState::is_uncertain));
+        assert!(!mars.session_recovery_disabled());
+        let mut reply_fin = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut reply_fin).await.unwrap();
+        let hdr = SmpHeader::decode(&reply_fin).unwrap();
+        assert_eq!((hdr.flags, hdr.sid), (SmpFlags::Fin, sid));
+    }
+
+    // 3. `SmpSettlement::Discard` (complete response unread) invalidates shared env,
+    // clears query metadata cache, disables session recovery, and keeps connection alive
+    // outside a transaction; inside an active transaction, it also retires the connection.
+    for with_txn in [false, true] {
+        let (mars, mut server) = recoverable_mars();
+        mars.shared_prepared
+            .lock()
+            .unwrap()
+            .query_metadata_cache
+            .insert(
+                QueryMetadataCache::key("master", "SELECT 1"),
+                Arc::new(DescribeParameterEncryptionResult::default()),
+            );
+        if with_txn {
+            mars.txn_state
+                .lock()
+                .unwrap()
+                .apply_envchange(EnvChangeTokenSubType::BeginTransaction, 0, 0xCAFE, true)
+                .unwrap();
+        }
+        let mut transport = mars.checkout_session().unwrap();
+        let sid = transport.smp_session_for_test().sid();
+        let mut syn = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut syn).await.unwrap();
+        let pkt = tds_tabular_packet(&tds_done_token(0x0000, 0));
+        let mut hdr = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::data(sid, pkt.len(), 1, 4)
+            .unwrap()
+            .encode(&mut hdr);
+        server.write_all(&hdr).await.unwrap();
+        server.write_all(&pkt).await.unwrap();
+        let _ = TdsPacketReader::read_byte(&mut transport).await.unwrap();
+        assert_eq!(transport.smp_settlement(), SmpSettlement::Discard);
+
+        let before_count = mars.with_env(SharedEnvState::database_change_count);
+        mars.checkin_session(transport);
+        assert_eq!(mars.cached_session_count(), 0, "with_txn={with_txn}");
+        assert!(
+            mars.with_env(SharedEnvState::is_uncertain),
+            "with_txn={with_txn}"
+        );
+        assert_eq!(
+            mars.with_env(SharedEnvState::database_change_count),
+            before_count.wrapping_add(1),
+            "with_txn={with_txn}"
+        );
+        assert!(mars.session_recovery_disabled(), "with_txn={with_txn}");
+        assert!(
+            mars.shared_prepared
+                .lock()
+                .unwrap()
+                .query_metadata_cache
+                .get(&QueryMetadataCache::key("master", "SELECT 1"))
+                .is_none(),
+            "with_txn={with_txn}"
+        );
+        assert_eq!(mars.is_dead(), with_txn, "with_txn={with_txn}");
+    }
+
+    // 4. `SmpSettlement::Close` (dead local session, no active request) also invalidates
+    // shared state without crashing or caching.
+    {
+        let (mars, mut server) = recoverable_mars();
+        let mut transport = mars.checkout_session().unwrap();
+        let sid = transport.smp_session_for_test().sid();
+        let mut syn = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut syn).await.unwrap();
+        let pkt = tds_tabular_packet(&tds_done_token(0x0000, 0));
+        let extra = tds_tabular_packet(&tds_done_token(0x0000, 0));
+        let combined = [pkt, extra].concat();
+        let mut hdr = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::data(sid, combined.len(), 1, 4)
+            .unwrap()
+            .encode(&mut hdr);
+        server.write_all(&hdr).await.unwrap();
+        server.write_all(&combined).await.unwrap();
+        let _ = TdsPacketReader::read_byte(&mut transport).await.unwrap();
+        assert_eq!(transport.smp_settlement(), SmpSettlement::Close);
+
+        mars.checkin_session(transport);
+        assert_eq!(mars.cached_session_count(), 0);
+        assert!(mars.with_env(SharedEnvState::is_uncertain));
+        assert!(mars.session_recovery_disabled());
+        assert!(!mars.is_dead());
+    }
+
+    // 5. `SmpSettlement::Tail` (final DONE already consumed, only empty EOM framing tail left)
+    // closes cleanly without invalidating shared env, disabling recovery, or retiring.
+    {
+        use crate::io::token_stream::ParserContext;
+
+        let (mars, mut server) = recoverable_mars();
+        let mut transport = mars.checkout_session().unwrap();
+        let sid = transport.smp_session_for_test().sid();
+        let mut syn = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut syn).await.unwrap();
+        // Send a request so `response_owed` is true, then answer with non-EOM DONE + empty EOM.
+        let req = tds_tabular_packet(b"q");
+        transport.send(&req).await.unwrap();
+        let _ = next_fin_or_data(&mut server).await;
+
+        let mut done_non_eom = tds_tabular_packet(&tds_done_token(0x0000, 0));
+        done_non_eom[1] = 0x00; // clear EOM
+        let mut hdr = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::data(sid, done_non_eom.len(), 1, 8)
+            .unwrap()
+            .encode(&mut hdr);
+        server.write_all(&hdr).await.unwrap();
+        server.write_all(&done_non_eom).await.unwrap();
+        let token = transport
+            .receive_token(&ParserContext::None(()), None, None)
+            .await
+            .unwrap();
+        assert!(matches!(token, crate::token::tokens::Tokens::Done(_)));
+        assert_eq!(transport.smp_settlement(), SmpSettlement::Tail);
+
+        mars.checkin_session(transport);
+        assert_eq!(mars.cached_session_count(), 0);
+        assert!(!mars.is_dead());
+        assert!(!mars.with_env(SharedEnvState::is_uncertain));
+        assert!(!mars.session_recovery_disabled());
+    }
+}
+
+#[tokio::test]
+async fn checkin_client_guards_every_client_clause_before_clearing_and_propagates_sticky_collation()
+{
+    use tokio::io::AsyncReadExt;
+
+    // 1. Every client-level dirty clause must prevent caching; retiring clauses
+    // (`transaction_response_pending`, `reset_awaiting_ack`) must retire the
+    // connection immediately, response-skipping clauses must invalidate shared
+    // state without retiring (when no txn is active), and unused `reset_armed`
+    // remains cacheable with its reset cleared.
+    let cases = [
+        ("not_child", false, false, false),
+        ("probe_found_dead", false, false, false),
+        ("open_batch", false, false, true),
+        ("active_row", false, false, true),
+        ("parked_token", false, false, true),
+        ("statement_error_completion_pending", false, false, true),
+        ("failed_statement_done_pending", false, false, true),
+        ("transaction_response_pending", false, true, false),
+        ("reset_awaiting_ack", false, true, false),
+        ("reset_armed", true, false, false),
+    ];
+
+    for (clause, expect_cached, expect_dead, expect_invalidated) in cases {
+        let (mars, _server) = recoverable_mars();
+        let mut client = mars.build_session_client(None).unwrap();
+        assert_eq!(
+            client.classify_for_mars_cache(),
+            crate::connection::tds_client::MarsClientCheckin::Clean,
+            "{clause}: fresh clean"
+        );
+        client.set_mars_dirty_clause_for_test(clause);
+        assert_eq!(
+            client.classify_for_mars_cache()
+                == crate::connection::tds_client::MarsClientCheckin::Clean,
+            expect_cached,
+            "{clause}: classify_for_mars_cache"
+        );
+
+        mars.checkin_client(client);
+        assert_eq!(
+            mars.cached_session_count(),
+            usize::from(expect_cached),
+            "{clause}: cached count"
+        );
+        assert_eq!(mars.is_dead(), expect_dead, "{clause}: is_dead");
+        if expect_invalidated {
+            assert!(
+                mars.with_env(SharedEnvState::is_uncertain),
+                "{clause}: env uncertain"
+            );
+            assert!(
+                mars.session_recovery_disabled(),
+                "{clause}: recovery disabled"
+            );
+        } else if !expect_dead {
+            assert!(
+                !mars.with_env(SharedEnvState::is_uncertain),
+                "{clause}: env stays known"
+            );
+            assert!(
+                !mars.session_recovery_disabled(),
+                "{clause}: recovery stays enabled"
+            );
+        }
+    }
+
+    // 2. Dirty transport (`Withdrawal`) on a child client retires without caching and
+    // skips recycling settings into `spare_settings`.
+    {
+        let (mars, mut server) = recoverable_mars();
+        let mut client = mars.build_session_client(None).unwrap();
+        let mut syn = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut syn).await.unwrap();
+        client
+            .transport
+            .as_writer()
+            .send(&[0x01, 0x00, 0x00, 0x08, 0x00, 0x00, 0x01, 0x00])
+            .await
+            .unwrap();
+        assert_eq!(
+            client.classify_for_mars_cache(),
+            crate::connection::tds_client::MarsClientCheckin::Retire
+        );
+
+        mars.checkin_client(client);
+        assert_eq!(mars.cached_session_count(), 0);
+        assert!(mars.is_dead());
+        assert!(mars.spare_settings.lock().unwrap().is_empty());
+    }
+
+    // 3. Clean child checked in while connection is `BrokenIdle` is rejected without caching.
+    {
+        let (mars, _server) = recoverable_mars();
+        let client = mars.build_session_client(None).unwrap();
+        mars.on_physical_transport_failure(&|| false);
+        assert!(mars.awaits_recovery());
+        mars.checkin_client(client);
+        assert_eq!(mars.cached_session_count(), 0);
+    }
+
+    // 4. Sticky `case_sensitive_collation_seen` observed on a child client propagates
+    // into `SharedEnvState` on both `checkin_client` and dropped `recycle_session_settings`,
+    // and flows into subsequent fresh and cached session clients.
+    for via_checkin in [true, false] {
+        let (mars, _server) = recoverable_mars();
+        assert!(!mars.with_env(SharedEnvState::case_sensitive_collation_seen));
+        let mut client = mars.build_session_client(None).unwrap();
+        assert!(!client.negotiated_settings.case_sensitive_collation_seen);
+        let cs = SqlCollation {
+            info: 0,
+            lcid_language_id: 0x0409,
+            col_flags: 0x00,
+            sort_id: 0,
+        };
+        client.negotiated_settings.apply_database_collation(cs);
+        assert!(client.negotiated_settings.case_sensitive_collation_seen);
+
+        if via_checkin {
+            mars.checkin_client(client);
+        } else {
+            drop(client);
+        }
+        assert!(
+            mars.with_env(SharedEnvState::case_sensitive_collation_seen),
+            "via_checkin={via_checkin}"
+        );
+        let next = mars.build_session_client(None).unwrap();
+        assert!(
+            next.negotiated_settings.case_sensitive_collation_seen,
+            "via_checkin={via_checkin}"
+        );
+    }
+}

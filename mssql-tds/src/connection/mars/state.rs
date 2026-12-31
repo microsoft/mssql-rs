@@ -6,12 +6,12 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::task::JoinSet;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::connection::tds_client::{StatementId, TdsClient};
 use crate::connection::transport::network_transport::NetworkTransport;
@@ -22,6 +22,8 @@ use crate::message::messages::ResetConnectionMode;
 use crate::security::describe_parameter_encryption::DescribeParameterEncryptionResult;
 use crate::security::query_metadata_cache::QueryMetadataCache;
 use crate::token::tokens::{EnvChangeTokenSubType, SqlCollation};
+
+use super::MarsConnection;
 
 /// Spawns `task` into `set` after dropping tasks that already finished. Only
 /// graceful shutdown joins the set, so without this a long-lived connection
@@ -102,6 +104,11 @@ impl Lifecycle {
             state: self.state.lock().unwrap_or_else(PoisonError::into_inner),
             generation: &self.generation,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn try_lock_state_is_contended(&self) -> bool {
+        self.state.try_lock().is_err()
     }
 
     /// The generation as of the last released lock; 0 once unrecoverable.
@@ -198,6 +205,159 @@ impl Drop for LifecycleGuard<'_> {
         self.generation
             .store(self.state.generation(), Ordering::Release);
     }
+}
+
+/// RAII token for one active request or dirty-drop cleanup task.
+///
+/// Decrements `active_requests` on drop and wakes `idle_notify` at 0. Callers
+/// must check in or drop any dirty session before dropping this token so
+/// retirement is marked before `active_requests` reaches 0.
+pub(crate) struct ActiveRequestToken {
+    mars: Arc<MarsConnection>,
+    interval: RequestInterval,
+}
+
+impl std::fmt::Debug for ActiveRequestToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActiveRequestToken").finish()
+    }
+}
+
+impl ActiveRequestToken {
+    /// Called with the lifecycle lock held right after incrementing `active_requests`.
+    pub(super) fn admitted(mars: &Arc<MarsConnection>, active_requests: u32) -> Self {
+        Self {
+            mars: Arc::clone(mars),
+            interval: mars.lifecycle.next_interval(active_requests),
+        }
+    }
+
+    pub(crate) fn interval(&self) -> RequestInterval {
+        self.interval
+    }
+}
+
+impl Drop for ActiveRequestToken {
+    fn drop(&mut self) {
+        let became_idle = {
+            let mut lc = self.mars.lifecycle.lock();
+            match &mut *lc {
+                ConnectionLifecycleState::Live {
+                    active_requests, ..
+                } => {
+                    *active_requests = active_requests.saturating_sub(1);
+                    *active_requests == 0
+                }
+                _ => false,
+            }
+        };
+        if became_idle {
+            self.mars.idle_notify.notify_waiters();
+        }
+    }
+}
+
+/// RAII guard for the single carrier of `RESETCONNECTION` /
+/// `RESETCONNECTIONSKIPTRAN` (`MS-TDS 2.2.3.1.2`): re-arms if dropped before
+/// `SmpDriver` commit (`!dispatched`), or fails closed (`BrokenUnrecoverable`)
+/// if dropped after commit without `ResetConnection` `ENVCHANGE` (type 18).
+pub(crate) struct ResetCarrierGuard {
+    pub(super) mars: Arc<MarsConnection>,
+    pub(super) mode: ResetConnectionMode,
+    pub(super) dispatched: Arc<AtomicBool>,
+    pub(super) acknowledged: bool,
+}
+
+impl std::fmt::Debug for ResetCarrierGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResetCarrierGuard")
+            .field("mode", &self.mode)
+            .field("dispatched", &self.dispatched.load(Ordering::Acquire))
+            .field("acknowledged", &self.acknowledged)
+            .finish()
+    }
+}
+
+impl ResetCarrierGuard {
+    pub(crate) fn mode(&self) -> ResetConnectionMode {
+        self.mode
+    }
+
+    pub(crate) fn dispatched_hook(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let flag = Arc::clone(&self.dispatched);
+        Arc::new(move || flag.store(true, Ordering::Release))
+    }
+
+    pub(crate) fn mark_acknowledged(&mut self) {
+        if self.acknowledged {
+            return;
+        }
+        self.acknowledged = true;
+        if let ConnectionLifecycleState::Live {
+            reset: reset @ ResetPhase::InFlight(_),
+            ..
+        } = &mut *self.mars.lifecycle.lock()
+        {
+            *reset = ResetPhase::Idle;
+        }
+        self.mars.reset_notify.notify_waiters();
+    }
+
+    /// Re-arms the reset after the server discarded the carrying message whole
+    /// (`EOM | IGNORE`, `MS-TDS 2.2.3.1.2`).
+    pub(crate) fn release_withdrawn(self) {
+        if !self.acknowledged {
+            self.dispatched.store(false, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for ResetCarrierGuard {
+    fn drop(&mut self) {
+        if self.acknowledged {
+            return;
+        }
+        if !self.dispatched.load(Ordering::Acquire) {
+            if let ConnectionLifecycleState::Live {
+                reset: reset @ ResetPhase::InFlight(_),
+                ..
+            } = &mut *self.mars.lifecycle.lock()
+            {
+                *reset = ResetPhase::Armed(self.mode);
+            }
+            self.mars.reset_notify.notify_waiters();
+        } else {
+            warn!(
+                "MARS RESETCONNECTION carrier dropped after wire dispatch before acknowledgement; retiring physical connection"
+            );
+            self.mars.mark_unrecoverable();
+        }
+    }
+}
+
+/// Applies the reset outcome a session client recorded to its carrier guard.
+#[allow(dead_code)]
+pub(super) fn settle_carrier_guard(client: &mut TdsClient, guard: &mut Option<ResetCarrierGuard>) {
+    if client.take_mars_reset_withdrawn() {
+        if let Some(guard) = guard.take() {
+            guard.release_withdrawn();
+        }
+    } else if client.mars_reset_was_acknowledged()
+        && let Some(guard) = guard.as_mut()
+    {
+        guard.mark_acknowledged();
+    }
+}
+
+/// Admitted operation on [`MarsConnection`].
+///
+/// Field order is load-bearing: `reset_guard` drops before `token` so an
+/// unacknowledged carrier settles while `active_requests` is still nonzero.
+#[allow(dead_code)]
+pub(crate) struct AdmittedMarsOp {
+    pub(crate) reset_guard: Option<ResetCarrierGuard>,
+    pub(crate) token: ActiveRequestToken,
+    pub(crate) generation: u64,
 }
 
 /// The instant a command's `timeout_sec` budget runs out; `None` or `0` is unbounded.
@@ -588,6 +748,16 @@ impl SharedEnvState {
     pub(crate) fn mark_uncertain(&mut self) {
         self.env_state_uncertain = true;
         self.database_change_count = self.database_change_count.wrapping_add(1);
+    }
+
+    /// Records that a session observed a case-sensitive collation, advancing
+    /// `database_change_count` on the `false -> true` transition so cached
+    /// session clients re-sync the sticky flag on next reuse.
+    pub(super) fn record_case_sensitive_collation(&mut self) {
+        if !self.case_sensitive_collation_seen {
+            self.case_sensitive_collation_seen = true;
+            self.database_change_count = self.database_change_count.wrapping_add(1);
+        }
     }
 
     pub(crate) fn restore_login_defaults(&mut self) {

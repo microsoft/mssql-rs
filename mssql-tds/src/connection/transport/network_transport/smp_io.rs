@@ -113,11 +113,12 @@ impl SmpTransportIo {
         response_pre_stamp
     }
 
-    /// Resets framed pre-stamp classification when the reader buffer is reset;
-    /// keeps `message_pre_stamp` until EOM or `ATTENTION` acknowledgement (so a
+    /// Resets unframed pre-stamp flags when the reader buffer is reset; keeps
+    /// `message_pre_stamp` until EOM or `ATTENTION` acknowledgement (so a
     /// re-entry between two packets of a stale reply cannot lose classification)
     /// and preserves `working_pre_stamp` when unframed `pending_bytes` remain
-    /// in `tds_read_buffer`.
+    /// in `tds_read_buffer`. `framed_pre_stamp` is overwritten on the next
+    /// `note_packet_framed` (matching `TdsTransport::reset_reader`).
     pub(super) fn clear_pre_stamp_on_reset(&mut self, has_pending_bytes: bool) {
         let Self {
             session: _,
@@ -127,11 +128,10 @@ impl SmpTransportIo {
             last_read_pre_stamp,
             working_pre_stamp,
             message_pre_stamp: _,
-            framed_pre_stamp,
+            framed_pre_stamp: _,
             on_reset_enqueued: _,
             unended_packets: _,
         } = self;
-        *framed_pre_stamp = false;
         if !has_pending_bytes {
             *working_pre_stamp = false;
             *last_read_pre_stamp = false;
@@ -154,24 +154,6 @@ impl SmpTransportIo {
             unended_packets: _,
         } = self;
         *message_pre_stamp = false;
-        *framed_pre_stamp = false;
-    }
-
-    /// Clears framed-level pre-stamp classification when discarding the unread
-    /// tail of an already-complete response.
-    pub(super) fn clear_pre_stamp_on_discard_unread(&mut self) {
-        let Self {
-            session: _,
-            pending: _,
-            pending_offset: _,
-            pending_pre_stamp: _,
-            last_read_pre_stamp: _,
-            working_pre_stamp: _,
-            message_pre_stamp: _,
-            framed_pre_stamp,
-            on_reset_enqueued: _,
-            unended_packets: _,
-        } = self;
         *framed_pre_stamp = false;
     }
 
@@ -1195,7 +1177,7 @@ impl NetworkTransport {
         }
         if self.smp_request.mid_message {
             // No response can be under way for a message the server does not
-            // have whole.
+            // have whole (`docs/protocols/spec-ambiguities.md`, `MS-TDS 2.2.3.1.2`).
             return if unread || unframed {
                 SmpSettlement::Unsettleable
             } else {
@@ -1353,9 +1335,6 @@ impl NetworkTransport {
         let fatal = self.unread_has_fatal_error();
         self.tds_read_buffer.reset_to_length(0);
         self.attention_settlement = None;
-        if let Some(TransportIo::Smp(smp)) = self.stream.as_mut() {
-            smp.clear_pre_stamp_on_discard_unread();
-        }
         if fatal {
             self.mark_connection_broken();
         }
