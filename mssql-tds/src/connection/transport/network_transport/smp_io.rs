@@ -16,6 +16,7 @@ use crate::connection::bulk_copy_state::ATTENTION_TIMEOUT_SECONDS;
 use crate::connection::transport::network_transport::{
     AttentionSettlement, NetworkTransport, SharedStream, Stream,
 };
+use crate::connection::transport::smp::shared::TrackedSendHandle;
 use crate::connection::transport::smp::{SendOptions, SmpSession, SmpSessionState};
 use crate::core::{EncryptionSetting, NegotiatedEncryptionSetting, TdsResult};
 use crate::error::Error::TimeoutError;
@@ -41,6 +42,20 @@ pub(super) struct SmpTransportIo {
     /// remaining space of `tds_read_buffer.working_buffer`.
     pub(super) pending: bytes::Bytes,
     pub(super) pending_offset: usize,
+    /// Pre-stamp flag of `self.pending`, captured under `entry.core` lock at
+    /// dequeue time (`reserved_sends > 0`).
+    pending_pre_stamp: bool,
+    /// Pre-stamp flag of the most recent `poll_read` copy into `working_buffer`.
+    last_read_pre_stamp: bool,
+    /// True if any byte of the TDS packet currently being assembled in
+    /// `working_buffer` came from a pre-stamp SMP `DATA` chunk.
+    working_pre_stamp: bool,
+    /// True if any packet of the current (not-yet-EOM) TDS message came from a
+    /// pre-stamp SMP `DATA` chunk.
+    message_pre_stamp: bool,
+    /// True if the most recently framed TDS packet whose tokens are being
+    /// parsed belonged to a pre-stamp message.
+    framed_pre_stamp: bool,
     /// Optional hook fired synchronously whenever a TDS packet carrying
     /// `RESETCONNECTION` / `RESETCONNECTIONSKIPTRAN` is committed to `SmpDriver`,
     /// until `set_on_reset_enqueued` clears it. The driver can still refuse a
@@ -63,9 +78,30 @@ impl SmpTransportIo {
     /// (`MS-TDS 2.2.3.1.2`); see [`STREAMED_RESPONSE_PACKETS`]. Any catch-up
     /// triggered when EOM ends the last streaming session draws from the
     /// caller's remaining `budget` (deferring to the driver task when spent).
+    ///
+    /// Returns whether the framed TDS packet belonged to a pre-stamp inbound
+    /// message (bytes dequeued while an outbound `DATA` frame was still queued
+    /// unstamped in `SmpDriver`), preserving that classification for token
+    /// parsing (`framed_pre_stamp`) and across coalesced `pending_bytes`
+    /// (`has_extra_bytes`).
     #[inline(never)]
-    pub(super) fn note_packet_framed(&mut self, end_of_message: bool, budget: &mut usize) {
+    pub(super) fn note_packet_framed(
+        &mut self,
+        end_of_message: bool,
+        has_extra_bytes: bool,
+        budget: &mut usize,
+    ) -> bool {
+        let packet_pre_stamp = self.working_pre_stamp;
+        self.message_pre_stamp |= packet_pre_stamp;
+        let response_pre_stamp = self.message_pre_stamp;
+        self.framed_pre_stamp = response_pre_stamp;
+        self.working_pre_stamp = if has_extra_bytes {
+            self.last_read_pre_stamp
+        } else {
+            false
+        };
         if end_of_message {
+            self.message_pre_stamp = false;
             self.unended_packets = 0;
             self.session.set_streaming_with_budget(false, budget);
         } else {
@@ -74,6 +110,69 @@ impl SmpTransportIo {
                 self.session.set_streaming_with_budget(true, budget);
             }
         }
+        response_pre_stamp
+    }
+
+    /// Resets framed pre-stamp classification when the reader buffer is reset;
+    /// keeps `message_pre_stamp` until EOM or `ATTENTION` acknowledgement (so a
+    /// re-entry between two packets of a stale reply cannot lose classification)
+    /// and preserves `working_pre_stamp` when unframed `pending_bytes` remain
+    /// in `tds_read_buffer`.
+    pub(super) fn clear_pre_stamp_on_reset(&mut self, has_pending_bytes: bool) {
+        let Self {
+            session: _,
+            pending: _,
+            pending_offset: _,
+            pending_pre_stamp: _,
+            last_read_pre_stamp,
+            working_pre_stamp,
+            message_pre_stamp: _,
+            framed_pre_stamp,
+            on_reset_enqueued: _,
+            unended_packets: _,
+        } = self;
+        *framed_pre_stamp = false;
+        if !has_pending_bytes {
+            *working_pre_stamp = false;
+            *last_read_pre_stamp = false;
+        }
+    }
+
+    /// Clears message- and framed-level pre-stamp flags once an `ATTENTION`
+    /// acknowledgement ends the cancelled message.
+    pub(super) fn clear_pre_stamp_on_attention_ack(&mut self) {
+        let Self {
+            session: _,
+            pending: _,
+            pending_offset: _,
+            pending_pre_stamp: _,
+            last_read_pre_stamp: _,
+            working_pre_stamp: _,
+            message_pre_stamp,
+            framed_pre_stamp,
+            on_reset_enqueued: _,
+            unended_packets: _,
+        } = self;
+        *message_pre_stamp = false;
+        *framed_pre_stamp = false;
+    }
+
+    /// Clears framed-level pre-stamp classification when discarding the unread
+    /// tail of an already-complete response.
+    pub(super) fn clear_pre_stamp_on_discard_unread(&mut self) {
+        let Self {
+            session: _,
+            pending: _,
+            pending_offset: _,
+            pending_pre_stamp: _,
+            last_read_pre_stamp: _,
+            working_pre_stamp: _,
+            message_pre_stamp: _,
+            framed_pre_stamp,
+            on_reset_enqueued: _,
+            unended_packets: _,
+        } = self;
+        *framed_pre_stamp = false;
     }
 
     /// Copies received payload bytes into `dst`, which is not empty, keeping
@@ -90,10 +189,11 @@ impl SmpTransportIo {
         budget: &mut usize,
     ) -> Poll<TdsResult<usize>> {
         if self.pending_offset == self.pending.len() {
-            match self.session.poll_recv_data_with_budget(cx, wait, budget) {
-                Poll::Ready(Ok(Some(payload))) => {
-                    self.pending = payload;
+            match self.session.poll_recv_chunk_with_budget(cx, wait, budget) {
+                Poll::Ready(Ok(Some(chunk))) => {
+                    self.pending = chunk.payload;
                     self.pending_offset = 0;
+                    self.pending_pre_stamp = chunk.pre_stamp;
                 }
                 Poll::Ready(Ok(None)) => return Poll::Ready(Ok(0)),
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
@@ -107,10 +207,13 @@ impl SmpTransportIo {
         }
         let take = (self.pending.len() - self.pending_offset).min(dst.len());
         dst[..take].copy_from_slice(&self.pending[self.pending_offset..self.pending_offset + take]);
+        self.last_read_pre_stamp = self.pending_pre_stamp;
+        self.working_pre_stamp |= self.pending_pre_stamp;
         self.pending_offset += take;
         if self.pending_offset == self.pending.len() {
             self.pending = bytes::Bytes::new();
             self.pending_offset = 0;
+            self.pending_pre_stamp = false;
         }
         Poll::Ready(Ok(take))
     }
@@ -118,7 +221,7 @@ impl SmpTransportIo {
 
 /// Ends a session reader's wait when the read that waited is dropped, so a
 /// cancelled read, or a lookahead past its deadline, leaves no read demand
-/// behind (see `SmpSession::poll_recv_data_with_budget`). Armed by the first
+/// behind (see `SmpSession::poll_recv_chunk_with_budget`). Armed by the first
 /// `Pending`.
 #[derive(Default)]
 pub(super) struct SmpReadWait(Option<Arc<SmpSession>>);
@@ -246,6 +349,8 @@ impl SmpRequestFacts {
         &mut self,
         packet: CommittedPacket,
         reset_dispatched: &mut bool,
+        reset_stamp_track: &mut Option<TrackedSendHandle>,
+        stamp_track: Option<TrackedSendHandle>,
         session: &SmpSession,
         reset_hook: Option<&Arc<dyn Fn() + Send + Sync>>,
     ) {
@@ -279,6 +384,7 @@ impl SmpRequestFacts {
         }
         if packet.carries_reset {
             *reset_dispatched = true;
+            *reset_stamp_track = stamp_track;
             if let Some(cb) = reset_hook {
                 cb();
             }
@@ -576,8 +682,13 @@ impl NetworkTransport {
         // would be read as its response (see `frame_previous_response`).
         let message_start =
             !self.smp_request.mid_message && packet.packet_type != PacketType::Attention as u8;
-        let before = (self.smp_request, self.reset_dispatched);
+        let before = (
+            self.smp_request,
+            self.reset_dispatched,
+            self.reset_stamp_track.clone(),
+        );
         let reset_dispatched = &mut self.reset_dispatched;
+        let reset_stamp_track = &mut self.reset_stamp_track;
         let request = &mut self.smp_request;
         let res = session
             .send_data_gated(
@@ -593,11 +704,14 @@ impl NetworkTransport {
                     await_write: message_start || packet.is_eom,
                     inline,
                     require_drained: message_start,
+                    track_stamp_refusal: packet.carries_reset,
                 },
-                || {
+                |stamp_track| {
                     request.record_packet_committed(
                         packet,
                         reset_dispatched,
+                        reset_stamp_track,
+                        stamp_track,
                         session,
                         hook.as_ref(),
                     );
@@ -613,8 +727,12 @@ impl NetworkTransport {
                 // A refused request start is rolled back while the shared
                 // connection is alive (a shared failure reports the same error
                 // kinds but keeps its facts); the reset hook's call is not
-                // undone, and a sender dropped once queued stays recorded as
-                // sent. Any closed or refused send marks this transport dead; a
+                // undone, and a sender dropped once queued keeps its
+                // response/partial-message facts as sent while any stamp-time
+                // or peer-FIN refusal of `RESETCONNECTION` is recorded on the
+                // session and reconciled across `settle_smp_session`, teardown,
+                // and `take_reset_dispatched` (even after stream detach). Any
+                // closed or refused send marks this transport dead; a
                 // pre-commit deadline expiry leaves a healthy session alive.
                 let refused = message_start
                     && !session.is_dead()
@@ -624,7 +742,11 @@ impl NetworkTransport {
                             | crate::error::Error::ConnectionClosed(_)
                     );
                 if refused {
-                    (self.smp_request, self.reset_dispatched) = before;
+                    (
+                        self.smp_request,
+                        self.reset_dispatched,
+                        self.reset_stamp_track,
+                    ) = before;
                     self.smp_request.send_committed = false;
                 }
                 if session.is_dead()
@@ -695,6 +817,11 @@ impl NetworkTransport {
                 session: Arc::new(session),
                 pending: bytes::Bytes::new(),
                 pending_offset: 0,
+                pending_pre_stamp: false,
+                last_read_pre_stamp: false,
+                working_pre_stamp: false,
+                message_pre_stamp: false,
+                framed_pre_stamp: false,
                 on_reset_enqueued: None,
                 unended_packets: 0,
             }))),
@@ -733,6 +860,21 @@ impl NetworkTransport {
     pub(crate) fn clear_reset_arm(&mut self) {
         self.pending_reset = ResetConnectionMode::None;
         self.reset_dispatched = false;
+        self.reset_stamp_track = None;
+    }
+
+    /// Clears `reset_dispatched` when the queued `RESETCONNECTION` frame that
+    /// set it was refused without reaching the wire (at `SmpDriver::stamp_cmd`
+    /// or linearized on peer `FIN`), including after stream detach.
+    pub(super) fn reconcile_refused_reset(&mut self) {
+        if self
+            .reset_stamp_track
+            .as_ref()
+            .is_some_and(TrackedSendHandle::was_refused)
+        {
+            self.reset_dispatched = false;
+            self.reset_stamp_track = None;
+        }
     }
 
     #[cfg(test)]
@@ -791,8 +933,24 @@ impl NetworkTransport {
         if let Some(session) = self.smp_session() {
             session.set_attention_outstanding(false);
         }
+        if let Some(TransportIo::Smp(smp)) = self.stream.as_mut() {
+            smp.clear_pre_stamp_on_attention_ack();
+        }
         self.smp_request.awaiting_bulk_load = false;
         self.smp_request.response_done = true;
+        if self.tds_read_buffer.end_of_message {
+            self.smp_request.response_owed = false;
+            self.smp_request.withdrawal_owed = false;
+        }
+    }
+
+    /// True when the TDS packet most recently framed on this `[MC-SMP]`
+    /// transport belonged to a pre-stamp inbound message (lock-free).
+    pub(super) fn smp_framed_pre_stamp(&self) -> bool {
+        matches!(
+            self.stream.as_ref(),
+            Some(TransportIo::Smp(smp)) if smp.framed_pre_stamp
+        )
     }
 
     /// A request on this `[MC-SMP]` session may still be running on the server,
@@ -1131,6 +1289,7 @@ impl NetworkTransport {
         // Kept for a client that is gone; settling discards them unread.
         let discarded_attention_settlement = self.attention_settlement.take().is_some();
         if unread_fatal {
+            self.reconcile_refused_reset();
             self.mark_connection_broken();
             self.tds_read_buffer.reset_to_length(0);
             return Err(crate::error::Error::ConnectionClosed(
@@ -1155,6 +1314,7 @@ impl NetworkTransport {
                 ))
             }
         };
+        self.reconcile_refused_reset();
         // Reclassify after draining: a peer FIN queued behind the final packet
         // (or unsolicited trailing bytes) can leave the session `Ended` or
         // `Close` instead of `Clean`.
@@ -1193,6 +1353,9 @@ impl NetworkTransport {
         let fatal = self.unread_has_fatal_error();
         self.tds_read_buffer.reset_to_length(0);
         self.attention_settlement = None;
+        if let Some(TransportIo::Smp(smp)) = self.stream.as_mut() {
+            smp.clear_pre_stamp_on_discard_unread();
+        }
         if fatal {
             self.mark_connection_broken();
         }

@@ -89,17 +89,34 @@ const MAX_ATTENTION_SETTLEMENT_TOKENS: usize = 1024;
 pub(crate) struct AttentionSettlement {
     /// Ordered control tokens to replay through `TdsClient` state handling.
     pub(crate) tokens: Vec<Tokens>,
+    /// Parallel per-token origin flag (`true` when read from a pre-stamp
+    /// `[MC-SMP]` response). Kept empty when no retained token is pre-stamp so
+    /// ordinary drains allocate nothing; missing indices default to `false`.
+    pub(crate) pre_stamp: Vec<bool>,
     /// The drain completed, but not all state could be retained safely.
     pub(crate) overflowed: bool,
 }
 
 impl AttentionSettlement {
-    fn push(&mut self, token: Tokens) {
+    fn push(&mut self, token: Tokens, pre_stamp: bool) {
         if self.tokens.len() < MAX_ATTENTION_SETTLEMENT_TOKENS {
+            if pre_stamp && self.pre_stamp.is_empty() {
+                self.pre_stamp.resize(self.tokens.len(), false);
+                self.pre_stamp.push(true);
+            } else if !self.pre_stamp.is_empty() {
+                self.pre_stamp.push(pre_stamp);
+            }
             self.tokens.push(token);
         } else {
             self.overflowed = true;
         }
+    }
+
+    pub(crate) fn into_tokens_with_origin(self) -> impl Iterator<Item = (Tokens, bool)> {
+        let mut pre_stamp = self.pre_stamp.into_iter();
+        self.tokens
+            .into_iter()
+            .map(move |token| (token, pre_stamp.next().unwrap_or(false)))
     }
 
     pub(crate) fn retained_token_count(&self) -> usize {
@@ -1543,6 +1560,11 @@ pub(crate) struct NetworkTransport {
     /// `ResetConnection` ENVCHANGE, which is what makes the acknowledgement
     /// verifiable.
     reset_dispatched: bool,
+    /// Refusal handle for the queued SMP `RESETCONNECTION` packet that set
+    /// `reset_dispatched`. Stored outside `stream` so `take_reset_dispatched`
+    /// can still reconcile a refusal after `close_transport` / `abort_transport`
+    /// detaches the session.
+    reset_stamp_track: Option<crate::connection::transport::smp::shared::TrackedSendHandle>,
     /// Transport-level facts of what the server may still hold or owe on an
     /// `[MC-SMP]` session, which decides how the session is settled (see
     /// [`SmpSettlement`]).
@@ -1675,6 +1697,7 @@ impl NetworkWriter for NetworkTransport {
         // A newly armed reset supersedes any earlier one, so the record of a
         // previous dispatch must not be attributed to it.
         self.reset_dispatched = false;
+        self.reset_stamp_track = None;
     }
 
     fn take_reset_mode(&mut self) -> ResetConnectionMode {
@@ -1682,11 +1705,33 @@ impl NetworkWriter for NetworkTransport {
     }
 
     fn note_reset_dispatched(&mut self) {
+        // Preserve `self.reset_stamp_track`: on SMP, `PacketWriter` calls this
+        // after committing the same packet whose queued refusal handle
+        // `record_packet_committed` already recorded (on normal completion,
+        // drop, local cancel, or local timeout). New arms, enqueues, and takes
+        // replace or clear `reset_stamp_track`.
         self.reset_dispatched = true;
     }
 
     fn take_reset_dispatched(&mut self) -> bool {
+        self.reconcile_refused_reset();
+        self.reset_stamp_track = None;
         std::mem::replace(&mut self.reset_dispatched, false)
+    }
+
+    fn take_settled_reset_dispatched(&mut self) -> Option<bool> {
+        if self
+            .reset_stamp_track
+            .as_ref()
+            .is_some_and(crate::connection::transport::smp::shared::TrackedSendHandle::is_pending)
+        {
+            return None;
+        }
+        Some(self.take_reset_dispatched())
+    }
+
+    fn is_pre_stamp_response(&self) -> bool {
+        self.smp_framed_pre_stamp()
     }
 
     fn atomic_packet_sends(&self) -> bool {
@@ -1748,6 +1793,7 @@ impl NetworkTransport {
             extractable_stream_handle: None,
             pending_reset: ResetConnectionMode::None,
             reset_dispatched: false,
+            reset_stamp_track: None,
             smp_request: SmpRequestFacts::default(),
             known_dead: false,
             last_response_at: None,
@@ -1914,6 +1960,7 @@ impl NetworkTransport {
     /// requests send without checking that flag, so no outcome may leave a
     /// stream to write to.
     pub(crate) async fn close_transport(&mut self) -> TdsResult<()> {
+        self.reconcile_refused_reset();
         self.retire_if_request_may_be_active("was closed without being settled");
         self.known_dead = true;
         let mut guard = AbortTransportUnlessClosed {
@@ -1934,6 +1981,7 @@ impl NetworkTransport {
     }
 
     pub(crate) fn abort_transport(&mut self) {
+        self.reconcile_refused_reset();
         self.retire_if_request_may_be_active("was closed without being settled");
         if let Some(TransportIo::Direct(stream)) = &mut self.stream {
             stream.abort();
@@ -2361,7 +2409,8 @@ impl NetworkTransport {
                 "Received a payload-free TDS packet that is not end-of-message".to_string(),
             ));
         }
-        self.set_end_of_message(is_end_of_message, budget);
+        let extra_bytes = bytes_available - packet_size;
+        self.set_end_of_message(is_end_of_message, extra_bytes > 0, budget);
 
         // [MS-TDS] 2.2.3.1.4: SPID is the big-endian server session ID.
         let spid = BigEndian::read_u16(
@@ -2374,7 +2423,6 @@ impl NetworkTransport {
             }
         }
 
-        let extra_bytes = bytes_available - packet_size;
         if extra_bytes > 0 {
             self.tds_read_buffer.pending_bytes = extra_bytes;
             self.tds_read_buffer.pending_bytes_offset = base_offset + packet_size;
@@ -2404,15 +2452,24 @@ impl NetworkTransport {
     /// and updates `[MC-SMP]` response framing state within the caller's
     /// remaining `budget`. Pass `budget = None` on the direct (non-MARS) path
     /// and `Some(&mut budget)` on `[MC-SMP]` polls.
-    fn set_end_of_message(&mut self, is_end_of_message: bool, budget: Option<&mut usize>) {
+    fn set_end_of_message(
+        &mut self,
+        is_end_of_message: bool,
+        has_extra_bytes: bool,
+        budget: Option<&mut usize>,
+    ) {
         self.tds_read_buffer.end_of_message = is_end_of_message;
         if is_end_of_message && let Some(at) = &mut self.last_response_at {
             *at = std::time::Instant::now();
         }
         if let Some(budget) = budget {
             if let Some(TransportIo::Smp(smp)) = self.stream.as_mut() {
-                smp.note_packet_framed(is_end_of_message, budget);
-                if is_end_of_message {
+                let pre_stamp = smp.note_packet_framed(is_end_of_message, has_extra_bytes, budget);
+                // An EOM packet containing bytes dequeued while an outbound DATA
+                // frame was still queued unstamped in `SmpDriver` cannot be the
+                // response to that queued request; preserve the outstanding
+                // obligation without taking a session lock on the hot path.
+                if is_end_of_message && !pre_stamp {
                     self.smp_request.response_owed = false;
                     self.smp_request.withdrawal_owed = false;
                 }
@@ -2785,6 +2842,7 @@ impl NetworkTransport {
         settlement: &mut AttentionSettlement,
         token: Tokens,
     ) -> bool {
+        let pre_stamp = self.smp_framed_pre_stamp();
         match token {
             Tokens::ColMetadata(metadata) => {
                 context.metadata = Some(metadata);
@@ -2800,7 +2858,7 @@ impl NetworkTransport {
                     self.mark_connection_broken();
                 }
                 context.metadata = None;
-                settlement.push(Tokens::Done(done));
+                settlement.push(Tokens::Done(done), pre_stamp);
                 acknowledged
             }
             Tokens::DoneProc(done) => {
@@ -2809,7 +2867,7 @@ impl NetworkTransport {
                     self.mark_connection_broken();
                 }
                 context.metadata = None;
-                settlement.push(Tokens::DoneProc(done));
+                settlement.push(Tokens::DoneProc(done), pre_stamp);
                 acknowledged
             }
             Tokens::DoneInProc(done) => {
@@ -2818,18 +2876,18 @@ impl NetworkTransport {
                     self.mark_connection_broken();
                 }
                 context.metadata = None;
-                settlement.push(Tokens::DoneInProc(done));
+                settlement.push(Tokens::DoneInProc(done), pre_stamp);
                 acknowledged
             }
             Tokens::Error(err) => {
                 if err.severity >= crate::connection::tds_client::FATAL_ERROR_SEVERITY {
                     self.mark_connection_broken();
                 }
-                settlement.push(Tokens::Error(err));
+                settlement.push(Tokens::Error(err), pre_stamp);
                 false
             }
             token => {
-                settlement.push(token);
+                settlement.push(token, pre_stamp);
                 false
             }
         }
@@ -3083,6 +3141,10 @@ impl TdsPacketReader for NetworkTransport {
         self.tds_read_buffer
             .change_packet_size(NetworkReader::packet_size(self));
         self.tds_read_buffer.reset_to_length(0);
+        let has_pending_bytes = self.tds_read_buffer.pending_bytes > 0;
+        if let Some(TransportIo::Smp(smp)) = self.stream.as_mut() {
+            smp.clear_pre_stamp_on_reset(has_pending_bytes);
+        }
     }
 
     #[inline(always)]
@@ -3107,7 +3169,9 @@ impl TdsPacketReader for NetworkTransport {
 
     #[inline]
     fn note_response_done(&mut self) {
-        self.smp_request.response_done = true;
+        if !self.smp_framed_pre_stamp() {
+            self.smp_request.response_done = true;
+        }
     }
 
     #[inline(always)]
@@ -8997,11 +9061,46 @@ pub(crate) mod tests {
         let mut settlement = AttentionSettlement::default();
 
         for _ in 0..=MAX_ATTENTION_SETTLEMENT_TOKENS {
-            settlement.push(Tokens::TabName);
+            settlement.push(Tokens::TabName, false);
         }
 
         assert_eq!(settlement.tokens.len(), MAX_ATTENTION_SETTLEMENT_TOKENS);
         assert!(settlement.overflowed);
+    }
+
+    #[test]
+    fn attention_settlement_preserves_pre_stamp_origin_at_index_zero_and_later() {
+        let mut all_post = AttentionSettlement::default();
+        all_post.push(Tokens::TabName, false);
+        all_post.push(Tokens::TabName, false);
+        assert!(
+            all_post.pre_stamp.is_empty(),
+            "lazy allocation when all false"
+        );
+        let flags: Vec<bool> = all_post
+            .into_tokens_with_origin()
+            .map(|(_, pre)| pre)
+            .collect();
+        assert_eq!(flags, vec![false, false]);
+
+        let mut leading = AttentionSettlement::default();
+        leading.push(Tokens::TabName, true);
+        leading.push(Tokens::TabName, false);
+        let flags: Vec<bool> = leading
+            .into_tokens_with_origin()
+            .map(|(_, pre)| pre)
+            .collect();
+        assert_eq!(flags, vec![true, false]);
+
+        let mut middle = AttentionSettlement::default();
+        middle.push(Tokens::TabName, false);
+        middle.push(Tokens::TabName, true);
+        middle.push(Tokens::TabName, false);
+        let flags: Vec<bool> = middle
+            .into_tokens_with_origin()
+            .map(|(_, pre)| pre)
+            .collect();
+        assert_eq!(flags, vec![false, true, false]);
     }
 
     /// The drain discards whatever the server was still sending and stops at

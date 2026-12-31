@@ -553,6 +553,7 @@ async fn a_server_error_done_retires_the_connection_on_every_read_path() {
         assert!(client.apply_attention_settlement(AttentionSettlement {
             tokens: vec![done(DoneStatus::ATTN | (flag & DoneStatus::SERVER_ERROR))],
             overflowed: false,
+            ..Default::default()
         }));
         assert_eq!(client.is_connection_dead(), fatal, "attention, {flag:?}");
     }
@@ -1059,7 +1060,7 @@ fn attention_settlement_discards_encrypted_return_value_without_finalizing() {
     );
 
     client
-        .apply_attention_side_effect(Tokens::ReturnValue(token))
+        .apply_attention_side_effect_with_origin(Tokens::ReturnValue(token), false)
         .unwrap();
 
     assert!(client.return_values.is_empty());
@@ -1077,7 +1078,7 @@ fn attention_settlement_captures_plain_prepexec_handle() {
     let token = ae_return_value_token("@handle", ColumnValues::Int(27), None);
 
     client
-        .apply_attention_side_effect(Tokens::ReturnValue(token))
+        .apply_attention_side_effect_with_origin(Tokens::ReturnValue(token), false)
         .unwrap();
     client.normalize_after_attention();
 
@@ -1126,6 +1127,7 @@ fn attention_settlement_replays_connection_level_side_effects() {
     assert!(client.apply_attention_settlement(AttentionSettlement {
         tokens,
         overflowed: false,
+        ..Default::default()
     }));
 
     assert!(client.transport.connection_known_dead());
@@ -1148,6 +1150,7 @@ fn overflowing_attention_settlement_retires_the_connection() {
     assert!(!client.apply_attention_settlement(AttentionSettlement {
         tokens: Vec::new(),
         overflowed: true,
+        ..Default::default()
     }));
     assert!(client.transport.connection_known_dead());
 }

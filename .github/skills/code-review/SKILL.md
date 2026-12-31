@@ -810,9 +810,41 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   behind `#[allow(dead_code)]`), ask whether any fallible transition mutates accounting before
   validation succeeds, whether transition/accounting/queue fields are writable outside the state
   machine, whether asymmetric field clamping can break fixed-value constructors, whether wait/park
-  predicates share the closing and terminal lifecycle guards of their paired actions, and whether
-  every helper, closing-state bookkeeping update, and adaptive derived-limit update has
+  predicates share the closing and terminal lifecycle guards of their paired actions, whether
+  downstream consumers read the exact old-value/new-value side the real token parser emits for
+  every variant (tested through the real parser rather than hand-assembled tuples), whether every
+  `reset*`/`clear*`/`restore*`/`adopt*` method (and every nested cleanup helper it delegates to) on
+  a reused struct enforces compile-time field exhaustiveness via `*self = Self::new()`, full
+  struct-literal replacement, or `let Self { ... } = self;` without `..`, whether every
+  reusable-session cache's admission preparation helper itself releases transient receive arenas
+  (asserting non-zero pre-admission and zero post-admission capacity on every push entry point),
+  and whether every helper, closing-state bookkeeping update, and adaptive derived-limit update has
   mutation-tested coverage per [`mssql-tds.instructions.md`](../../instructions/mssql-tds.instructions.md).
+- **Layered post-commit hooks can wipe refusal tracking, pre-drain peer close or detach can race
+  pending refusal reconciliation, and timer-wheel rounding can let expired waits poll work.**
+  When a transport tracks queued-send refusal outcomes, ask whether an upper-layer framing
+  writer's post-commit hook (on drop, local cancel, or local timeout) clobbers the same send's
+  refusal handle, whether an irreversible peer close arriving behind a blocked sibling write
+  linearizes pending refusal under the session lock (without flipping already-stamped sends),
+  whether transport detach drops the tracking handle before post-detach inspection, and whether
+  request-boundary or response-token verification consumes a still-`Pending` queued send as a
+  destructive boolean (either dropping a reset arm before stamp refusal or re-arming a duplicate
+  reset before stamp commit), and whether consuming a stale inbound EOM/terminal token or
+  `ResetConnection` `ENVCHANGE` (single-frame or split across packets/reads, in every reset phase
+  including `Armed` and `AwaitingAck`, including when the driver stamps between dequeue and framing
+  or between framing and token consumption) clears response-owed/response-done state, clears an
+  armed reset, fails reset-ack verification, or allows session-cache admission before settlement;
+  require tests through the real framing writer, pre-drain/post-detach peer-close legs, graceful
+  teardown drain, end-to-end early client re-entry and stale-token reads while `Pending`, split
+  and multi-packet stale replies, coalesced two-packet frames, `INFO` → pre-stamp `DONE`/`ROW`,
+  stale `ENVCHANGE 18`, parsed `ATTENTION`-drain replay of retained pre-stamp tokens,
+  dequeue→stamp→frame and frame→stamp→token-consumption races, and rejected cache admission before
+  releasing the blocked sibling. Also check any shared environment mirror carved across branches
+  against every current connection-scoped and sticky `NegotiatedSettings` field across commit,
+  aborted/cancelled mutation, resync, recovery, reset, and copy-into. When an async wait
+  combines a deadline timer with a biased `select!`, ask whether sub-millisecond timer-wheel
+  rounding (`+500µs` under paused time) lets a ready or re-polled future execute after expiry;
+  require per-poll exact clock checks and zero-poll sub-millisecond tests on entry and re-poll.
 - **A configuration knob tested alone hides its interactions.** For each new or changed
   knob, list the other knobs acting on the same response or frame path and look for a
   cross-product test asserting both effects, or a documented exclusion that fails

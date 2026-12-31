@@ -22,6 +22,9 @@ pub(crate) mod datasource_parser;
 pub(crate) mod dns_cache;
 pub(crate) mod execution_context;
 pub(crate) mod instance_cache;
+// Dark-launched for upcoming MARS connection slices (#953).
+#[allow(dead_code)]
+pub(crate) mod mars;
 pub(crate) mod metadata_retriever;
 pub mod multi_subnet_failover;
 pub(crate) mod session_recovery;

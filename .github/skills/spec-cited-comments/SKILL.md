@@ -67,3 +67,6 @@ Do not force citations onto mechanical Rust helpers with no protocol rule.
 - A comment that names a specific ledger entry quotes its heading exactly as written in
   `docs/protocols/spec-ambiguities.md`, so a text search for the quoted name finds the entry.
 - Comments stay concise and explain *why* rather than restating Rust syntax.
+- Do not present an unverified defensive wire-behavior test or branch as observed SQL Server
+  behavior; cite the empirical probe or spec section when verified, and otherwise label it
+  explicitly as a defensive case.

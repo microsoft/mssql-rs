@@ -1306,8 +1306,20 @@ impl TdsClient {
     /// intentional: this is the protocol-level transition shared by every token
     /// processing path, including resets not coordinated by the ODBC checkout
     /// flow.
+    ///
+    /// Only clears `reset_state` once the armed request has actually dispatched
+    /// (`AwaitingAck`) and this token is not from a pre-stamp stale SMP reply;
+    /// a stale `ResetConnection` ENVCHANGE arriving while still `Armed` (or
+    /// pre-stamp) leaves the pending reset arm intact for the next request.
     fn on_reset_connection_ack(&mut self) {
-        self.reset_state = ResetAckState::Idle;
+        let pre_stamp = self.transport.as_writer_ref().is_pre_stamp_response();
+        self.on_reset_connection_ack_with_origin(pre_stamp);
+    }
+
+    fn on_reset_connection_ack_with_origin(&mut self, pre_stamp: bool) {
+        if matches!(self.reset_state, ResetAckState::AwaitingAck) && !pre_stamp {
+            self.reset_state = ResetAckState::Idle;
+        }
         self.recovery_context.session_state_table.reset();
         self.clear_session_bound_caches();
         self.negotiated_settings.restore_login_defaults();
@@ -1331,8 +1343,28 @@ impl TdsClient {
     /// server diagnostic reaches the caller instead of being masked by this
     /// one; a reset still unacknowledged after it is caught on the next token.
     fn observe_response_token(&mut self, token: &Tokens) -> TdsResult<()> {
+        let pre_stamp = self.transport.as_writer_ref().is_pre_stamp_response();
+        self.observe_response_token_with_origin(token, pre_stamp)
+    }
+
+    /// As [`Self::observe_response_token`], using a pre-captured `pre_stamp`
+    /// origin (used when replaying retained `AttentionSettlement` tokens after
+    /// `note_attention_acknowledged` has already cleared the live transport flag).
+    fn observe_response_token_with_origin(
+        &mut self,
+        token: &Tokens,
+        pre_stamp: bool,
+    ) -> TdsResult<()> {
+        // Tokens parsed from a pre-stamp SMP response were dequeued while an
+        // outbound frame was still queued unstamped and cannot belong to that
+        // request's reply; skip verification in every reset phase (`Armed` and
+        // `AwaitingAck`).
+        if pre_stamp {
+            return Ok(());
+        }
+
         if matches!(self.reset_state, ResetAckState::Armed(_))
-            && self.transport.as_writer().take_reset_dispatched()
+            && self.transport.as_writer().take_settled_reset_dispatched() == Some(true)
         {
             self.reset_state = ResetAckState::AwaitingAck;
         }
@@ -1449,7 +1481,12 @@ impl TdsClient {
     /// reset with nothing to notice. Re-arming the carried mode restores the
     /// invariant that `Armed` means "the next eligible request carries it".
     fn settle_abandoned_reset_verification(&mut self) {
-        let carried = self.transport.as_writer().take_reset_dispatched();
+        let Some(carried) = self.transport.as_writer().take_settled_reset_dispatched() else {
+            // A queued SMP RESETCONNECTION frame is still pending wire stamping:
+            // preserve both the client's armed state and the transport's refusal
+            // handle until the driver definitively stamps or refuses it.
+            return;
+        };
         let abandoned = match self.reset_state {
             ResetAckState::Idle => false,
             // Still `Armed` with the bit already sent: an earlier request

@@ -755,6 +755,7 @@ fn attention_ack_does_not_disprove_reset_for_an_interrupted_request() {
             row_count: 0,
         })],
         overflowed: false,
+        ..Default::default()
     }));
     assert!(!client.is_connection_dead());
     assert!(client.recovery_context.session_recovery_negotiated);
@@ -763,6 +764,61 @@ fn attention_ack_does_not_disprove_reset_for_an_interrupted_request() {
     client.settle_abandoned_reset_verification();
     assert!(!client.reset_pending());
     assert!(!client.is_connection_dead());
+}
+
+#[tokio::test(start_paused = true)]
+async fn observe_response_token_preserves_pending_queued_reset_without_pre_stamp_short_circuit() {
+    use crate::connection::transport::network_transport::{NetworkTransport, SmpTransportTemplate};
+    use crate::connection::transport::smp::{INITIAL_SMP_WINDOW, SMP_HEADER_SIZE, SmpMultiplexer};
+    use crate::core::EncryptionSetting;
+    use tokio::io::{AsyncReadExt, duplex};
+
+    let (client_side, mut server) = duplex(256);
+    let mux = SmpMultiplexer::start(Box::new(client_side), INITIAL_SMP_WINDOW);
+    let sibling_session = mux.open_session().unwrap();
+    let ours = mux.open_session().unwrap();
+    let mut syns = [0u8; 2 * SMP_HEADER_SIZE];
+    server.read_exact(&mut syns).await.unwrap();
+
+    let busy = vec![0xCC; 1024];
+    sibling_session
+        .send_data_with_hook(&busy, None, None, false, false, || {})
+        .await
+        .unwrap();
+    let mut sib_hdr = [0u8; SMP_HEADER_SIZE];
+    server.read_exact(&mut sib_hdr).await.unwrap();
+
+    let template = SmpTransportTemplate {
+        encryption: None,
+        packet_size: 512,
+        server_spid: 0,
+        encryption_setting: EncryptionSetting::PreferOff,
+        use_tds74_tls_wrapping: false,
+        column_encryption_supported: false,
+        data_classification_version: None,
+    };
+    let transport = NetworkTransport::from_smp_session(ours, &template);
+    let mut client = create_test_client_with_any_transport(AnyTransport::network(transport));
+    client.prepare_reset_connection(false);
+    {
+        let exec = client.execute("SELECT 1".to_string(), ());
+        tokio::pin!(exec);
+        assert!(futures::poll!(&mut exec).is_pending());
+    }
+
+    // Call `observe_response_token_with_origin(..., false)` directly while the
+    // queued RESETCONNECTION start is still `Pending`: `take_settled_reset_dispatched()`
+    // must return `None` without advancing to `AwaitingAck`, failing, or consuming
+    // the tracking handle.
+    client
+        .observe_response_token_with_origin(&done_no_more(), false)
+        .expect("Pending queued reset must not transition to AwaitingAck or fail");
+    assert!(client.reset_pending());
+    assert!(!client.is_connection_dead());
+    assert_eq!(
+        client.transport.as_writer().take_settled_reset_dispatched(),
+        None
+    );
 }
 
 /// Regression: a carrying request whose response is abandoned before a

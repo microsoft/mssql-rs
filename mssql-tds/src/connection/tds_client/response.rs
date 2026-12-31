@@ -468,7 +468,11 @@ impl TdsClient {
     /// fail and retire a stream that already reached DONE_ATTN. The managed
     /// `sp_prepexec` handle is the exception: it is a plain integer needed to
     /// release the server-side prepared statement later.
-    pub(super) fn apply_attention_side_effect(&mut self, token: Tokens) -> TdsResult<()> {
+    pub(super) fn apply_attention_side_effect_with_origin(
+        &mut self,
+        token: Tokens,
+        pre_stamp: bool,
+    ) -> TdsResult<()> {
         match token {
             Tokens::Error(error_token) => {
                 let _ = self.record_error_token(&error_token);
@@ -476,7 +480,7 @@ impl TdsClient {
             Tokens::Info(info_token) => self.capture_info_message(&info_token),
             Tokens::EnvChange(env_change) => {
                 if env_change.sub_type == EnvChangeTokenSubType::ResetConnection {
-                    self.on_reset_connection_ack();
+                    self.on_reset_connection_ack_with_origin(pre_stamp);
                 }
                 self.execution_context
                     .capture_change_property(&env_change, &mut self.negotiated_settings)?;
@@ -518,11 +522,11 @@ impl TdsClient {
             self.transport.mark_known_dead();
             return false;
         }
-        for token in settlement.tokens {
+        for (token, pre_stamp) in settlement.into_tokens_with_origin() {
             self.retire_on_server_error_done(&token);
             if let Err(error) = self
-                .observe_response_token(&token)
-                .and_then(|_| self.apply_attention_side_effect(token))
+                .observe_response_token_with_origin(&token, pre_stamp)
+                .and_then(|_| self.apply_attention_side_effect_with_origin(token, pre_stamp))
             {
                 warn!(?error, "Failed to apply state from the attention drain");
                 self.retire_after_failed_drain(&error);

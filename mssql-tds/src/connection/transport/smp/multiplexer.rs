@@ -22,7 +22,7 @@ use crate::connection::transport::smp::session::{
     SmpRecvGrowthPool, SmpRecvWindow, SmpSessionCore, SmpSessionState,
 };
 use crate::connection::transport::smp::shared::{
-    FatalSmpError, SendCreditGuard, SmpSessionEntry, SmpShared,
+    FatalSmpError, SendCreditGuard, SmpSessionEntry, SmpShared, TrackedSendHandle,
 };
 use crate::core::{CancelHandle, TdsResult};
 use crate::error::{Error, TimeoutErrorType};
@@ -382,6 +382,9 @@ pub(crate) struct SendOptions {
     /// Reject the frame if inbound payload bytes are queued or buffered for
     /// this session (see [`crate::connection::transport::smp::io::holds_payload_for`]).
     pub(crate) require_drained: bool,
+    /// Record a stamp-time refusal on the session so a sender dropped after
+    /// queueing can still reconcile that nothing reached the wire.
+    pub(crate) track_stamp_refusal: bool,
 }
 
 impl SmpSession {
@@ -530,7 +533,7 @@ impl SmpSession {
         cancel: Option<&CancelHandle>,
         await_write: bool,
         inline: bool,
-        on_enqueued: impl FnMut(),
+        mut on_enqueued: impl FnMut(),
     ) -> impl Future<Output = TdsResult<bool>> {
         self.send_data_gated(
             payload,
@@ -540,8 +543,9 @@ impl SmpSession {
                 await_write,
                 inline,
                 require_drained: false,
+                track_stamp_refusal: false,
             },
-            on_enqueued,
+            move |_| on_enqueued(),
         )
     }
 
@@ -551,19 +555,22 @@ impl SmpSession {
     /// `Error::ProtocolError` at reservation and again at stamping (see
     /// [`crate::connection::transport::smp::io::holds_payload_for`]). A sender
     /// that stops waiting once the frame is queued does not hear a refusal at
-    /// the stamp.
+    /// the stamp, unless `options.track_stamp_refusal` is set — in which case
+    /// `on_enqueued` receives a `Some(handle)` whose
+    /// [`TrackedSendHandle::was_refused`] reports stamp or peer-`FIN` refusal.
     pub(crate) async fn send_data_gated(
         &self,
         payload: &[u8],
         deadline: Option<Instant>,
         cancel: Option<&CancelHandle>,
         options: SendOptions,
-        mut on_enqueued: impl FnMut(),
+        mut on_enqueued: impl FnMut(Option<TrackedSendHandle>),
     ) -> TdsResult<bool> {
         let SendOptions {
             await_write,
             inline,
             require_drained,
+            track_stamp_refusal,
         } = options;
         let gate = WriteGate {
             deadline,
@@ -599,7 +606,7 @@ impl SmpSession {
                     InlineWrite::Written => {
                         #[cfg(test)]
                         self.mux.shared.note_data_frame(true);
-                        on_enqueued();
+                        on_enqueued(None);
                         // As for a queued frame found written, cancellation wins.
                         if await_write && cancel.is_some_and(|c| c.cancel_token.is_cancelled()) {
                             return Err(Error::OperationCancelledError(
@@ -611,7 +618,7 @@ impl SmpSession {
                     InlineWrite::HandedOver(done_rx) => {
                         #[cfg(test)]
                         self.mux.shared.note_data_frame(true);
-                        on_enqueued();
+                        on_enqueued(None);
                         if !await_write {
                             return Ok(waited_for_peer);
                         }
@@ -622,16 +629,26 @@ impl SmpSession {
             }
 
             // Credit is usually available, so try before registering for a wakeup.
-            if let Enqueued::Committed(done_rx) =
-                self.try_enqueue_data(payload, gate, await_write, &mut on_enqueued)?
-            {
+            if let Enqueued::Committed(done_rx) = self.try_enqueue_data(
+                payload,
+                gate,
+                await_write,
+                track_stamp_refusal,
+                &mut on_enqueued,
+            )? {
                 break done_rx;
             }
             let notified = self.entry.send_window_notify.notified();
             tokio::pin!(notified);
             // Registered before re-checking, so credit freed in between still wakes it.
             notified.as_mut().enable();
-            let peer = match self.try_enqueue_data(payload, gate, await_write, &mut on_enqueued)? {
+            let peer = match self.try_enqueue_data(
+                payload,
+                gate,
+                await_write,
+                track_stamp_refusal,
+                &mut on_enqueued,
+            )? {
                 Enqueued::Committed(done_rx) => break done_rx,
                 Enqueued::NoCredit { peer } => peer,
             };
@@ -731,7 +748,8 @@ impl SmpSession {
         payload: &[u8],
         gate: WriteGate<'_>,
         await_write: bool,
-        on_enqueued: &mut impl FnMut(),
+        track_stamp_refusal: bool,
+        on_enqueued: &mut impl FnMut(Option<TrackedSendHandle>),
     ) -> TdsResult<Enqueued> {
         let WriteGate {
             deadline,
@@ -787,13 +805,16 @@ impl SmpSession {
         } else {
             (None, None)
         };
+        let require_drained_epoch = require_drained.then(|| core.recv_payload_epoch());
+        let stamp_track = track_stamp_refusal.then(|| self.entry.begin_tracked_send());
         let cmd = SmpDriverCmd::Data {
             entry: Arc::clone(&self.entry),
             frame,
             deadline,
             credit: SendCreditGuard::new(Arc::clone(&self.entry)),
             done_tx,
-            require_drained,
+            require_drained_epoch,
+            stamp_track: stamp_track.as_ref().map(TrackedSendHandle::generation),
         };
         #[cfg(test)]
         self.mux.shared.run_before_data_queued();
@@ -810,7 +831,7 @@ impl SmpSession {
         drop(core);
         #[cfg(test)]
         self.mux.shared.note_data_frame(false);
-        on_enqueued();
+        on_enqueued(stamp_track);
         Ok(Enqueued::Committed(done_rx))
     }
 
@@ -843,12 +864,12 @@ impl SmpSession {
     /// While a response streams on the connection ([`SmpShared::demand_mode`]), a
     /// reader whose queue is empty reads the stream itself (see [`read_inline`]),
     /// as the application thread does on a connection without MARS.
-    pub(crate) fn poll_recv_data_with_budget(
+    pub(crate) fn poll_recv_chunk_with_budget(
         &self,
         cx: &mut Context<'_>,
         wait: bool,
         budget: &mut usize,
-    ) -> Poll<TdsResult<Option<Bytes>>> {
+    ) -> Poll<TdsResult<Option<RecvChunk>>> {
         if *budget == 0 {
             if wait {
                 cx.waker().wake_by_ref();
@@ -935,6 +956,17 @@ impl SmpSession {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn poll_recv_data_with_budget(
+        &self,
+        cx: &mut Context<'_>,
+        wait: bool,
+        budget: &mut usize,
+    ) -> Poll<TdsResult<Option<Bytes>>> {
+        self.poll_recv_chunk_with_budget(cx, wait, budget)
+            .map_ok(|chunk| chunk.map(|chunk| chunk.payload))
+    }
+
     /// Convenience wrapper over [`Self::poll_recv_data_with_budget`] with a fresh
     /// [`MAX_INLINE_FRAMES`] budget for single-frame test polls.
     #[cfg(test)]
@@ -1010,7 +1042,7 @@ impl SmpSession {
     /// frames not yet charged by `read_inline`).
     fn take_recv_data(&self, budget: &mut usize, charge_data: bool) -> Taken {
         loop {
-            let (payload, should_ack) = {
+            let (payload, should_ack, pre_stamp) = {
                 let mut core = self
                     .entry
                     .core
@@ -1022,6 +1054,11 @@ impl SmpSession {
                     }
                     *budget -= 1;
                 }
+                // Captured under `entry.core` lock at dequeue time: if an
+                // outbound DATA frame is still queued unstamped (`reserved_sends > 0`),
+                // these bytes cannot be the response to that queued request even
+                // if `SmpDriver` stamps it before the reader frames or parses them.
+                let pre_stamp = core.reserved_sends() > 0;
                 let consumed = core.consume_recv_packet(Instant::now);
                 if consumed.is_none() && !self.is_read_terminal(&core) {
                     let maybe_dropped_unstamped = core.is_closing() && !core.is_syn_stamped();
@@ -1040,7 +1077,7 @@ impl SmpSession {
                     self.mux.shared.remove_read_waiter();
                 }
                 match consumed {
-                    Some(consumed) => consumed,
+                    Some((payload, should_ack)) => (payload, should_ack, pre_stamp),
                     None if self.mux.is_dead() => {
                         return Taken::Ready(Err(self.mux.dead_error()));
                     }
@@ -1056,7 +1093,7 @@ impl SmpSession {
                 if charge_data {
                     *budget = budget.saturating_sub(1);
                 }
-                return Taken::Ready(Ok(Some(payload)));
+                return Taken::Ready(Ok(Some(RecvChunk { payload, pre_stamp })));
             }
         }
     }
@@ -1107,7 +1144,7 @@ impl SmpSession {
     pub(crate) fn try_recv_data(&self) -> TdsResult<Option<Bytes>> {
         let mut budget = MAX_INLINE_FRAMES;
         match self.take_recv_data(&mut budget, true) {
-            Taken::Ready(result) => result,
+            Taken::Ready(result) => result.map(|chunk| chunk.map(|chunk| chunk.payload)),
             Taken::Nothing | Taken::Budget => Ok(None),
         }
     }
@@ -1175,10 +1212,17 @@ impl SmpSession {
     }
 }
 
+/// One non-empty inbound `[MC-SMP]` `DATA` payload paired with whether it was
+/// dequeued while an outbound `DATA` frame was still queued unstamped.
+pub(crate) struct RecvChunk {
+    pub(crate) payload: Bytes,
+    pub(crate) pre_stamp: bool,
+}
+
 /// What one non-blocking receive attempt found ([`SmpSession::take_recv_data`]).
 enum Taken {
     /// A payload, the session's end, or the transport's failure.
-    Ready(TdsResult<Option<Bytes>>),
+    Ready(TdsResult<Option<RecvChunk>>),
     /// Nothing queued.
     Nothing,
     /// The budget ran out with empty `DATA` payloads still queued.

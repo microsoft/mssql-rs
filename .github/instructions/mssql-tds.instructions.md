@@ -84,6 +84,15 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   into an adaptive range. Preserve the fixed invariant in both the constructor and normalizer, and
   test constructor + normalizer against hand-computed literals at `below_min`, `min`, `max_base`,
   `max_base + 1`, and `u32::MAX` (plus an end-to-end consumer with a non-empty budget/pool).
+- Match every token variant's parsed payload side in downstream state-machine consumers: when a
+  token parser populates old-value vs. new-value (or either-side dual-layout) fields depending on
+  the subtype, every consumer must read the exact side the parser produces for each subtype rather
+  than assuming one side uniformly. *Audit question:* do state-machine tests feed real token-parser
+  outputs for every subtype and dual-side wire layout rather than hand-constructed tuples?
+  *Required test shape:* parse fixed-byte wire tokens through the real token parser for every
+  subtype and layout (matching and stale descriptors, plus wrong-side controls for fixed-side
+  subtypes) and assert the consumer's transition on each, falsified by dropping each subtype's
+  side branch.
 
 ## Errors, Async & Performance
 
@@ -265,6 +274,14 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   destructuring rather than manual `self.field = ...` lists that silently miss newly added fields.
   When carrying or adding any `clear*`/`reset*` helper, sweep every touched `clear*`/`reset*`
   method in the diff for exhaustiveness before pushing.
+- Release transient per-session receive arenas inside the reusable-session cache's own admission
+  preparation helper rather than relying on higher-level check-in wrappers to remember before
+  caching (especially when carving a cache layer ahead of its callers). *Audit question:* after a
+  session consumes arena-allocating payloads and is admitted through every cache push entry point,
+  do its transient receive arenas drop back to zero capacity while intentionally reused reader
+  buffers stay bounded? *Required test shape:* feed a non-boundary number of arena-allocating
+  frames on every cache push entry point, assert non-zero receive-arena capacity before admission
+  and zero capacity after admission, and falsify by removing the release call.
 - Reject and retire on any outbound send or cancellation re-entry while a prior cancellation
   remains unacknowledged. *Audit question:* if a cancellation future drops after committing its
   packet, can re-entering any cancellation or send path emit a second frame instead of rejecting
@@ -307,6 +324,68 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   handle dead? *Required test shape:* test untouched handles after shared EOF and sibling
   retirement plus per-session peer-close sends across idle, credit-wait, queued-start, and
   continuation paths, falsifying each liveness and rollback clause.
+- Keep layered post-commit dispatch hooks idempotent on per-send refusal tracking, linearize
+  irreversible peer-close refusals under the session lock, and retain the tracking handle across
+  stream detach: when a transport records queued-send refusal tracking on enqueue and a higher-layer
+  framing writer invokes a post-commit hook on normal exit, drop, local cancel, or local timeout,
+  that hook must not erase the same send's refusal tracker; once peer close makes an unstamped
+  queued send impossible, transition pending tracking to refused under the session lock (leaving
+  already-stamped sends intact), and keep the tracking handle alive across transport detach so
+  post-detach queries still observe late refusals. Never collapse an indeterminate `Pending`
+  queued-send tracking state into a destructive boolean at request-boundary or response-token
+  verification sites: return `None` without consuming the arm or tracking handle until the driver
+  definitively stamps, refuses, or drains the command unstamped (so early re-entry neither drops
+  the arm for a later-refused start nor double-arms a start that still stamps). *Audit question:*
+  can a framing writer's post-commit hook wipe transport refusal tracking, can teardown or
+  dispatch inspection run after peer close (or detach) before a blocked background driver reaches
+  the queued frame, or can early client re-entry or stale-token reading consume a still-`Pending`
+  reset tracker before the driver stamps or refuses it?
+  *Required test shape:* drive queued frames through the real framing writer across external drop,
+  local cancel, and local timeout, run teardown, settlement, and direct inspection both before a
+  blocked sibling drains and across live post-detach driver drain (paired with stamped-then-close
+  and fatal-plus-close controls), and drive end-to-end client re-entry and stale-token reading
+  while the queued reset is still `Pending` behind a blocked sibling write (covering both refused
+  retry carrying the reset bit and written retry omitting a duplicate reset bit), asserting zero
+  spurious wire bytes and exact dispatch state, falsified per reconciliation, linearization, and
+  `Pending`-preservation site.
+- Capture pre-stamp inbound classification under the session lock at dequeue time and advance a
+  dequeued-payload epoch so queued drained-start requests are refused even after the reader drains
+  the queue, and never clear outbound response-owed/response-done bookkeeping or run reset-ack
+  verification (in any reset phase, including both `Armed` and `AwaitingAck`, or clearing an armed
+  reset on a stale `ResetConnection` `ENVCHANGE`) against a pre-stamp inbound packet (enforcing
+  cleanliness on every session-cache admission path): re-checking live `reserved_sends` only at
+  framing or token-consumption time races a background driver that stamps the queued frame between
+  dequeue and framing, between framing and token consumption, or between halves of a split stale
+  reply — clearing `response_owed`, falsely certifying the session clean for cache admission,
+  clearing an armed reset, or triggering a false unacknowledged-reset failure on the stale token.
+  *Audit question:* can a queued outbound frame stamp after stale inbound bytes are dequeued
+  (single-frame, multi-packet, coalesced two-packet frame, or split across reads, before framing
+  or before token consumption) and then let that stale EOM/DONE/ROW/`ENVCHANGE 18` clear
+  `response_owed`, mark `response_done`, admit the session to cache, clear `Armed`, or fail reset
+  verification in `AwaitingAck`? *Required test shape:* queue a dropped outbound frame (both
+  `require_drained` starts with/without reset and non-`require_drained` continuations) behind a
+  blocked sibling write, cover (1) split stale replies whose second piece arrives after the sibling
+  drains, (2) stamping between dequeue and framing, (3) stamping between framing and token
+  consumption, (4) `INFO` → pre-stamp `DONE`/`ROW` in `AwaitingAck` and stale `ENVCHANGE 18` while
+  `Armed`, and (5) multi-packet `message_pre_stamp` (across `reset_reader`), coalesced two-packet
+  `extra_bytes` carry, `ATTENTION` acknowledgement clearing, and parsed `ATTENTION`-drain replay
+  preserving per-token pre-stamp origin across retained stale `DONE`/`ENVCHANGE 18` tokens (paired
+  with post-stamp `DONE` and `ENVCHANGE 18` replay controls), asserting refused drained starts
+  write zero bytes, `response_owed` and `!is_smp_clean` hold, every cache push entry point rejects
+  before settlement without clearing tracking, and reset verification neither clears an armed reset
+  nor falsely condemns the connection, falsifying the dequeued-payload epoch and each pre-stamp
+  guard independently.
+- Enforce sub-millisecond deadlines on every poll of a deadline-bounded async wait: Tokio's
+  millisecond timer wheel rounds `sleep_until` deadlines up and elapsed ticks down, so a biased
+  `select!` polling `sleep_until` ahead of work can still poll a ready or re-polled future past
+  expiry within the same millisecond tick. Check cancellation first, check
+  `Instant::now() >= deadline` on *every* poll before polling the inner future, and still poll the
+  timer future to register wakeups. *Audit question:* can a ready or re-polled wait execute after
+  its deadline expires at a fractional-millisecond offset? *Required test shape:* under paused
+  time advanced to a fractional millisecond (such as `+500µs`), test both an already-expired ready
+  future and a future returning `Pending` then re-polled after crossing a sub-millisecond deadline,
+  asserting timeout with zero post-expiry polls of the inner future, falsified by removing the
+  per-poll clock check.
 
 ## Testing & Validation
 
@@ -460,6 +539,15 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   packet arrives? *Required test shape:* assert round-trip preservation and immediate observation
   on both live and parked template-built transports before any packet is read, and falsify by
   zero-initializing the field in the shared constructor.
+- Any connection-scoped or sticky field on negotiated settings (such as a sticky case-sensitive
+  collation flag) must likewise flow through every shared connection-environment mirror (initial
+  seeding, batch commit, aborted/cancelled batch mutation, resync, recovery, reset, and copy-into)
+  without dropping sticky state when switching back to the non-triggering value. *Audit question:*
+  when a sticky negotiated-settings field exists (or arrives by merge/carve), does every shared
+  environment transition preserve and OR it into copied settings? *Required test shape:* assert
+  propagation on copy-into after switching to and back from the triggering state (including inside
+  one batch and across aborted/cancelled mutations, reset, resync, and recovery), falsified by
+  omitting each propagation site.
 - A request that fails with response tokens still unread drops the stream
   (`abort_transport`), not just the dead flag: some requests send without checking liveness and
   would read the leftover tokens as their own reply. *Audit question:* does every new early

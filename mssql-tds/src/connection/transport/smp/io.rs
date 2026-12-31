@@ -927,7 +927,15 @@ pub(crate) fn dispatch_frame(
                 FramePayload::Taken(bytes) => core.on_recv_taken_data(&header, bytes)?,
             },
             SmpFlags::Ack => core.on_recv_ack(&header)?,
-            SmpFlags::Fin => core.on_recv_fin(&header)?,
+            SmpFlags::Fin => {
+                let outcome = core.on_recv_fin(&header)?;
+                // Once peer FIN transitions `state` out of `Established`, any
+                // still-pending queued tracked send can never be stamped; mark
+                // it refused now under `entry.core` lock while leaving any
+                // already-stamped send intact.
+                entry.refuse_pending_tracked_send();
+                outcome
+            }
             SmpFlags::Syn => unreachable!("handled above"),
         };
         // Its reader's wait is over once something is queued for it, so the
