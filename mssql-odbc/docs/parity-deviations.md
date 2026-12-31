@@ -2089,6 +2089,6 @@ msodbcsql build is measured.
     `CharConversionLiveTest.OddByteCountStreamedValueIsSentWhole` and
     `CharConversionLiveTest.OddByteCountCollectedWideValueIsFloored` in
     `tests/e2e/tests/param_char_conversions_test.cpp`, which assert each
-    driver's result. Signed off by Theekshna Kotian (product owner) on
-    2026-12-31, for
+    driver's result. Decided by the change author, Nandana Rao Lingampelli, on
+    2026-12-29, in
     [AB#52277](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/52277).
