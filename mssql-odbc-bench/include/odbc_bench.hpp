@@ -93,6 +93,11 @@ enum class TableShape {
     /// longest value. Most values are a few KB and a few span packets, so this
     /// measures bound PLP delivery, not truncation.
     bound_lob,
+    /// Nullable `DECIMAL`, `NUMERIC`, and `MONEY` read as character text, then one
+    /// small trailing `NVARCHAR(MAX)`. The row is deliberately narrower than the
+    /// 15-column pattern: a driver may serve a narrow buffered row differently
+    /// from a wide one.
+    exact_numeric_text,
 };
 
 /// How a workload consumes its result set.
@@ -145,10 +150,10 @@ struct WorkloadSpec {
 };
 
 /// Number of distinct tables the admin executable creates.
-inline constexpr std::size_t kTableCount = 9;
+inline constexpr std::size_t kTableCount = 10;
 
 /// Number of measured workloads in the catalog.
-inline constexpr std::size_t kWorkloadCount = 14;
+inline constexpr std::size_t kWorkloadCount = 15;
 
 /// Return the fixed table catalog used by setup, cleanup, and validation.
 const std::array<TableSpec, kTableCount>& tables();

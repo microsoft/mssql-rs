@@ -14,7 +14,12 @@ use crate::connection::transport::parallel_connect::{
     parallel_connect_resolving_with,
 };
 use crate::connection::transport::read_ahead::ReadAheadStream;
+use crate::connection::transport::smp::SmpSessionState;
+use crate::connection::transport::smp::io::MAX_INLINE_FRAMES;
 use crate::connection::transport::ssl_handler::SslHandler;
+
+mod smp_io;
+
 use crate::connection_provider::tds_connection_provider::{
     Diagnosis, DiagnosticStop, PARSER_REGISTRY,
 };
@@ -40,12 +45,15 @@ use crate::io::token_stream::{
 };
 use crate::message::attention::AttentionRequest;
 use crate::message::login_options::TdsVersion;
-use crate::message::messages::{PacketStatusFlags, PacketType, Request, ResetConnectionMode};
+use crate::message::messages::{PacketStatusFlags, Request, ResetConnectionMode};
 use crate::token::data_classification::{DataClassificationMetadata, DataClassificationVersion};
 use crate::token::parsers::DataClassificationTokenParser;
 use crate::token::tokens::{ColMetadataToken, DoneStatus, TokenType, Tokens};
 use async_trait::async_trait;
 use byteorder::{BigEndian, ByteOrder, LittleEndian};
+use smp_io::{AttentionSender, SmpReadWait, SmpRequestFacts, TransportIo, UnparsedEnd};
+#[allow(unused_imports)]
+pub(crate) use smp_io::{SmpSettlement, SmpTransportTemplate};
 use std::cmp::min;
 use std::future::{Future, poll_fn};
 use std::io::Error;
@@ -1318,25 +1326,55 @@ impl Stream for SharedStream {
     }
 }
 
-/// Writes the header-only TDS ATTENTION message through a cloned stream handle.
+/// The working buffer after its first `filled` bytes. It holds two packets, so
+/// a packet read after the bytes before it were consumed always finds room
+/// (see `NetworkTransport::complete_tds_packet_if_available`); a read into no
+/// room would otherwise look like end of stream, or spin.
+fn read_room(working_buffer: &mut [u8], filled: usize) -> TdsResult<&mut [u8]> {
+    match working_buffer.get_mut(filled..) {
+        Some(room) if !room.is_empty() => Ok(room),
+        _ => Err(crate::error::Error::ImplementationError(format!(
+            "No room left in the TDS read buffer after {filled} bytes"
+        ))),
+    }
+}
+
+/// Writes the header-only TDS ATTENTION message through a cloned stream or SMP session handle.
 ///
 /// Keeping this independent of `NetworkTransport` allows it to run while the
 /// interrupted parser future still borrows the transport. It deliberately
 /// bypasses request reset bookkeeping: ATTENTION terminates a request already
 /// on the wire and must not consume a reset intended for the next request.
-async fn send_attention_packet(mut stream: SharedStream) -> TdsResult<()> {
-    let mut packet = Vec::with_capacity(PacketWriter::PACKET_HEADER_SIZE);
-    PacketWriter::build_header(
-        &mut packet,
-        PacketWriter::PACKET_HEADER_SIZE,
-        PacketType::Attention,
-        1,
-        true,
-        false,
-        ResetConnectionMode::None,
-    )?;
-    stream.write_all(&packet).await?;
-    Ok(())
+async fn send_attention_packet(sender: AttentionSender, deadline: Instant) -> TdsResult<()> {
+    let packet = PacketWriter::attention_header();
+    match sender {
+        AttentionSender::Direct(mut stream) => {
+            stream.write_all(&packet).await?;
+            Ok(())
+        }
+        AttentionSender::Smp(session) => {
+            if session.attention_outstanding() {
+                if session.state() == SmpSessionState::Established {
+                    session.retire_connection();
+                }
+                return Err(crate::error::Error::ConnectionClosed(
+                    "Cannot send ATTENTION: an earlier ATTENTION is still unacknowledged on this \
+                     SMP session"
+                        .to_string(),
+                ));
+            }
+            // Defensive: the one caller, `send_attention_and_complete_read`, ends
+            // this send with `timeout_at` on the same deadline, and an ATTENTION
+            // that times out retires the connection, which aborts a frame wedged
+            // mid-write as the stall watchdog would.
+            session
+                .send_data_with_hook(&packet, Some(deadline), None, true, true, || {
+                    session.set_attention_outstanding(true);
+                })
+                .await
+                .map(|_| ())
+        }
+    }
 }
 
 /// Sends ATTENTION and drives the same parser future to its next typed boundary.
@@ -1344,14 +1382,14 @@ async fn send_attention_packet(mut stream: SharedStream) -> TdsResult<()> {
 /// Both steps share one deadline so neither a blocked write nor an incomplete
 /// token can make cancellation hang indefinitely.
 async fn send_attention_and_complete_read<F, T>(
-    stream: SharedStream,
+    sender: AttentionSender,
     deadline: Instant,
     read: Pin<&mut F>,
 ) -> TdsResult<T>
 where
     F: Future<Output = TdsResult<T>>,
 {
-    timeout_at(deadline, send_attention_packet(stream))
+    timeout_at(deadline, send_attention_packet(sender, deadline))
         .await
         .map_err(|_| {
             TimeoutError(TimeoutErrorType::String(
@@ -1375,7 +1413,7 @@ async fn read_to_attention_boundary<F, T>(
     mut read: Pin<&mut F>,
     remaining_request_timeout: Option<Duration>,
     cancel_handle: Option<&CancelHandle>,
-    attention_stream: Option<SharedStream>,
+    attention_stream: Option<AttentionSender>,
     already_dead: bool,
 ) -> InterruptibleRead<T>
 where
@@ -1487,8 +1525,8 @@ struct AttentionDrainContext {
 pub(crate) struct NetworkTransport {
     encryption: Option<NegotiatedEncryptionSetting>,
     packet_size: u32,
-    stream: Option<SharedStream>,
-    ssl_handler: SslHandler,
+    stream: Option<TransportIo>,
+    ssl_handler: Option<Box<SslHandler>>,
     encryption_setting: EncryptionSetting,
     tds_read_buffer: TdsReadBuffer,
     server_spid: u16,
@@ -1505,6 +1543,10 @@ pub(crate) struct NetworkTransport {
     /// `ResetConnection` ENVCHANGE, which is what makes the acknowledgement
     /// verifiable.
     reset_dispatched: bool,
+    /// Transport-level facts of what the server may still hold or owe on an
+    /// `[MC-SMP]` session, which decides how the session is settled (see
+    /// [`SmpSettlement`]).
+    smp_request: SmpRequestFacts,
     /// Cached liveness status. Set to `true` once the connection is explicitly
     /// closed or an I/O operation observes it broken. Surfaced by
     /// `connection_known_dead()` as a cheap, socket-free liveness check.
@@ -1536,6 +1578,15 @@ impl std::fmt::Debug for NetworkTransport {
     }
 }
 
+impl Drop for NetworkTransport {
+    /// A dropped `[MC-SMP]` session is closed with a `FIN`, which ends a request
+    /// still running there with the server session in the kill state; the
+    /// connection is retired instead (see `retire_if_request_may_be_active`).
+    fn drop(&mut self) {
+        self.retire_if_request_may_be_active("was closed without being settled");
+    }
+}
+
 impl NetworkReaderWriter for NetworkTransport {
     fn notify_encryption_setting_change(&mut self, setting: NegotiatedEncryptionSetting) {
         self.notify_encryption_negotiation(setting);
@@ -1561,21 +1612,53 @@ impl NetworkReader for NetworkTransport {
     }
 }
 
-#[async_trait]
-impl NetworkWriter for NetworkTransport {
-    async fn send(&mut self, data: &[u8]) -> TdsResult<()> {
-        let stream = self.stream.as_mut().ok_or_else(|| {
-            crate::error::Error::ConnectionClosed(
-                "Cannot send: connection has been closed".to_string(),
-            )
-        })?;
+impl NetworkTransport {
+    /// Writes one TDS packet over a direct (non-MARS) physical stream, or
+    /// reports closure when no stream is attached. Kept separate from
+    /// [`Self::send_smp_until`] so `NetworkWriter::send` allocates only this
+    /// small future on every direct packet send.
+    async fn send_direct(&mut self, data: &[u8]) -> TdsResult<()> {
+        let stream = match self.stream.as_mut() {
+            Some(TransportIo::Direct(stream)) => stream,
+            Some(TransportIo::Smp(_)) => {
+                return Err(crate::error::Error::ImplementationError(
+                    "Direct send called on SMP transport".to_string(),
+                ));
+            }
+            None => {
+                return Err(crate::error::Error::ConnectionClosed(
+                    "Cannot send: connection has been closed".to_string(),
+                ));
+            }
+        };
         if let Err(e) = stream.write_all(data).await {
             // A write failure means the socket is broken; record it so the cached
             // liveness check reports the connection as dead.
-            self.known_dead = true;
+            self.set_known_dead();
             return Err(e.into());
         }
         Ok(())
+    }
+}
+
+impl NetworkWriter for NetworkTransport {
+    // Manual `#[async_trait]` expansion so direct sends allocate only the tiny
+    // `send_direct` future instead of carrying SMP send/framing state on every
+    // packet, while SMP sends keep a single heap allocation.
+    fn send<'life0, 'life1, 'async_trait>(
+        &'life0 mut self,
+        data: &'life1 [u8],
+    ) -> Pin<Box<dyn Future<Output = TdsResult<()>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        if matches!(self.stream, Some(TransportIo::Smp(_))) {
+            Box::pin(self.send_smp_until(data, None))
+        } else {
+            Box::pin(self.send_direct(data))
+        }
     }
 
     fn packet_size(&self) -> u32 {
@@ -1606,12 +1689,27 @@ impl NetworkWriter for NetworkTransport {
         std::mem::replace(&mut self.reset_dispatched, false)
     }
 
+    fn atomic_packet_sends(&self) -> bool {
+        matches!(self.stream, Some(TransportIo::Smp(_)))
+    }
+
+    fn begin_packet_send(&mut self) {
+        self.smp_request.send_committed = false;
+    }
+
+    fn take_last_send_committed(&mut self) -> bool {
+        std::mem::replace(&mut self.smp_request.send_committed, false)
+    }
+
     fn channel_binding_token(&self) -> Option<Vec<u8>> {
         // After a successful TLS handshake `self.stream` holds the encrypted
         // stream; the call forwards through `Box<dyn Stream>` to the TLS
         // engine, which returns its `tls-unique` token (Windows Schannel-direct
         // only today). Plaintext / unencrypted connections return `None`.
-        self.stream.as_ref()?.channel_binding_token()
+        match self.stream.as_ref()? {
+            TransportIo::Direct(stream) => stream.channel_binding_token(),
+            TransportIo::Smp(_) => None,
+        }
     }
 }
 
@@ -1631,6 +1729,36 @@ impl Drop for AbortTransportUnlessClosed<'_> {
 }
 
 impl NetworkTransport {
+    fn from_parts(
+        stream: Option<TransportIo>,
+        ssl_handler: Option<Box<SslHandler>>,
+        template: &SmpTransportTemplate,
+        read_buffer_size: usize,
+    ) -> Self {
+        Self {
+            encryption: template.encryption,
+            stream,
+            ssl_handler,
+            packet_size: template.packet_size,
+            encryption_setting: template.encryption_setting,
+            tds_read_buffer: TdsReadBuffer::new(read_buffer_size),
+            server_spid: template.server_spid,
+            shared_server_spid: None,
+            use_tds74_tls_wrapping: template.use_tds74_tls_wrapping,
+            extractable_stream_handle: None,
+            pending_reset: ResetConnectionMode::None,
+            reset_dispatched: false,
+            smp_request: SmpRequestFacts::default(),
+            known_dead: false,
+            last_response_at: None,
+            nbc_bitmap_scratch: None,
+            column_encryption_supported: template.column_encryption_supported,
+            data_classification_version: template.data_classification_version,
+            attention_settlement: None,
+            colmetadata_cache: None,
+        }
+    }
+
     pub fn new(
         stream: Box<dyn Stream>,
         ssl_handler: SslHandler,
@@ -1638,27 +1766,21 @@ impl NetworkTransport {
         encryption_setting: EncryptionSetting,
         use_tds74_tls_wrapping: bool,
     ) -> Self {
-        Self {
+        let template = SmpTransportTemplate {
             encryption: None,
-            stream: Some(SharedStream::new(stream)),
-            ssl_handler,
             packet_size,
-            encryption_setting,
-            tds_read_buffer: TdsReadBuffer::new(packet_size as usize),
             server_spid: 0,
-            shared_server_spid: None,
+            encryption_setting,
             use_tds74_tls_wrapping,
-            extractable_stream_handle: None,
-            pending_reset: ResetConnectionMode::None,
-            reset_dispatched: false,
-            known_dead: false,
-            last_response_at: None,
-            nbc_bitmap_scratch: None,
             column_encryption_supported: false,
             data_classification_version: None,
-            attention_settlement: None,
-            colmetadata_cache: None,
-        }
+        };
+        Self::from_parts(
+            Some(TransportIo::Direct(SharedStream::new(stream))),
+            Some(Box::new(ssl_handler)),
+            &template,
+            packet_size as usize,
+        )
     }
 
     pub(crate) fn notify_encryption_negotiation(
@@ -1677,12 +1799,21 @@ impl NetworkTransport {
     }
 
     async fn enable_ssl_internal(&mut self) -> TdsResult<()> {
-        // Take ownership of the stream temporarily
-        let base_stream = self
+        let ssl_handler = self.ssl_handler.as_ref().ok_or_else(|| {
+            crate::error::Error::ImplementationError(
+                "enable_ssl called on transport without SslHandler".to_string(),
+            )
+        })?;
+        // Take ownership of the direct stream temporarily
+        let Some(TransportIo::Direct(shared)) = self
             .stream
-            .take()
-            .expect("Stream already taken")
-            .into_inner()?;
+            .take_if(|io| matches!(io, TransportIo::Direct(_)))
+        else {
+            return Err(crate::error::Error::ImplementationError(
+                "enable_ssl called without a direct stream".to_string(),
+            ));
+        };
+        let base_stream = shared.into_inner()?;
         let base_stream: Box<dyn Stream> = Box::new(ReadAheadStream::new(base_stream));
 
         // For TDS 7.4, wrap the stream in TlsOverTdsStream before TLS handshake
@@ -1721,27 +1852,26 @@ impl NetworkTransport {
         let negotiated = self
             .encryption
             .unwrap_or(NegotiatedEncryptionSetting::Mandatory);
-        let encrypted_stream = self
-            .ssl_handler
+        let encrypted_stream = ssl_handler
             .enable_ssl_async(Box::new(extractable_stream), negotiated)
             .await?;
 
         // Put back the encrypted stream
-        self.stream = Some(SharedStream::new(encrypted_stream));
+        self.stream = Some(TransportIo::Direct(SharedStream::new(encrypted_stream)));
         Ok(())
     }
 
     async fn disable_ssl_internal(&mut self) -> TdsResult<()> {
         // Take the current encrypted TLS stream
-        let encrypted_stream = self
+        let Some(TransportIo::Direct(shared)) = self
             .stream
-            .take()
-            .ok_or_else(|| {
-                crate::error::Error::ImplementationError(
-                    "disable_ssl called but stream is not available".to_string(),
-                )
-            })?
-            .into_inner()?;
+            .take_if(|io| matches!(io, TransportIo::Direct(_)))
+        else {
+            return Err(crate::error::Error::ImplementationError(
+                "disable_ssl called but direct stream is not available".to_string(),
+            ));
+        };
+        let encrypted_stream = shared.into_inner()?;
 
         // Extract the underlying stream from the ExtractableStream wrapper.
         // We use mem::forget on the TLS stream to avoid sending TLS close_notify,
@@ -1774,7 +1904,7 @@ impl NetworkTransport {
             })?;
 
         info!("Successfully disabled TLS, reverting to unencrypted stream");
-        self.stream = Some(SharedStream::new(base_stream));
+        self.stream = Some(TransportIo::Direct(SharedStream::new(base_stream)));
         Ok(())
     }
 
@@ -1784,12 +1914,17 @@ impl NetworkTransport {
     /// requests send without checking that flag, so no outcome may leave a
     /// stream to write to.
     pub(crate) async fn close_transport(&mut self) -> TdsResult<()> {
+        self.retire_if_request_may_be_active("was closed without being settled");
         self.known_dead = true;
         let mut guard = AbortTransportUnlessClosed {
             transport: self,
             closed: false,
         };
-        if let Some(stream) = guard.transport.stream.as_mut() {
+        // Dropping an `Smp` stream below queues its FIN (MC-SMP 3.1.4.4) behind
+        // its committed DATA, unless the connection was just retired, without
+        // waiting for the wire: a peer that stopped reading another session's
+        // frame must not hold the close open.
+        if let Some(TransportIo::Direct(stream)) = guard.transport.stream.as_mut() {
             stream.shutdown().await?;
         }
         guard.transport.stream = None;
@@ -1799,12 +1934,13 @@ impl NetworkTransport {
     }
 
     pub(crate) fn abort_transport(&mut self) {
-        if let Some(stream) = &mut self.stream {
+        self.retire_if_request_may_be_active("was closed without being settled");
+        if let Some(TransportIo::Direct(stream)) = &mut self.stream {
             stream.abort();
         }
         self.stream = None;
         self.extractable_stream_handle = None;
-        self.known_dead = true;
+        self.set_known_dead();
     }
 
     /// How many consecutive payload-free end-of-message packets a bulk read
@@ -1945,12 +2081,18 @@ impl NetworkTransport {
     /// Non-blocking attempt to append one more complete TDS packet to the working buffer.
     ///
     /// Returns `Ok(true)` when a new packet was read and finalized synchronously (via
-    /// `try_get_new_tds_packet`'s no-op-waker poll). Returns `Ok(false)` when there is
+    /// `poll_new_tds_packet_with_budget`'s no-op-waker poll). Returns `Ok(false)` when there is
     /// nothing more to read right now: either the buffer already reached end-of-message, or
     /// another maximum-sized packet cannot fit beside the unconsumed bytes, or the underlying
     /// poll reported `Poll::Pending`. Callers must treat `Ok(false)` as "not ready", not as an
     /// error or true end-of-data.
+    #[cfg(test)]
     fn try_read_tds_packet(&mut self) -> TdsResult<bool> {
+        let mut budget = MAX_INLINE_FRAMES;
+        self.try_read_tds_packet_with_budget(&mut budget)
+    }
+
+    fn try_read_tds_packet_with_budget(&mut self, budget: &mut usize) -> TdsResult<bool> {
         if self.tds_read_buffer.end_of_message {
             return Ok(false);
         }
@@ -1968,7 +2110,12 @@ impl NetworkTransport {
         } else {
             self.tds_read_buffer.reset_to_length(0);
         }
-        let Some(new_packet_size) = self.try_get_new_tds_packet()? else {
+        let Some(new_packet_size) = self.poll_new_tds_packet_with_budget(
+            &mut Context::from_waker(Waker::noop()),
+            false,
+            budget,
+        )?
+        else {
             return Ok(false);
         };
         self.tds_read_buffer
@@ -1981,7 +2128,8 @@ impl NetworkTransport {
     /// Another type ends the wait at once. Packets are appended as they arrive,
     /// so a token split across them is measured whole; a packet that arrives
     /// only in part is parked, so ending the wait, or a cancellation, loses
-    /// nothing and needs no ATTENTION.
+    /// nothing and needs no ATTENTION. A cancellation wins over a packet ready
+    /// at the same time, as in `await_read_or_interrupt`.
     pub(crate) async fn wanted_token_within(
         &mut self,
         wait: Duration,
@@ -1989,37 +2137,16 @@ impl NetworkTransport {
         wanted: fn(u8) -> bool,
     ) -> TdsResult<bool> {
         let deadline = Instant::now() + wait;
-        loop {
-            match measure_buffered_token(self.tds_read_buffer.get_buffered_slice()) {
-                BufferedToken::Whole(kind) => return Ok(wanted(kind)),
-                BufferedToken::Partial(kind) if wanted(kind) => {}
-                BufferedToken::Absent => {}
-                BufferedToken::Partial(_) | BufferedToken::Unsized(_) => return Ok(false),
-            }
-            let has_room = self.tds_read_buffer.get_remaining_byte_count()
-                + self.tds_read_buffer.max_packet_size
-                <= self.tds_read_buffer.working_buffer.len();
-            if self.tds_read_buffer.end_of_message
-                || !has_room
-                || !self.next_packet_by(deadline, cancel_handle).await?
-            {
-                return Ok(false);
-            }
-        }
-    }
-
-    /// Appends the response's next packet to the unread bytes, if it arrives
-    /// by `deadline` and before any cancellation. A cancellation wins over a
-    /// packet ready at the same time, as in `await_read_or_interrupt`.
-    async fn next_packet_by(
-        &mut self,
-        deadline: Instant,
-        cancel_handle: Option<&CancelHandle>,
-    ) -> TdsResult<bool> {
-        if self.tds_read_buffer.get_remaining_byte_count() > 0 {
-            self.tds_read_buffer.shift_data_to_front();
-        } else {
-            self.tds_read_buffer.reset_to_length(0);
+        let check_buffered = |transport: &Self| match measure_buffered_token(
+            transport.tds_read_buffer.get_buffered_slice(),
+        ) {
+            BufferedToken::Whole(kind) => Some(wanted(kind)),
+            BufferedToken::Partial(kind) if wanted(kind) => None,
+            BufferedToken::Absent => None,
+            BufferedToken::Partial(_) | BufferedToken::Unsized(_) => Some(false),
+        };
+        if let Some(done) = check_buffered(self) {
+            return Ok(done);
         }
         let cancelled = async {
             match cancel_handle {
@@ -2027,13 +2154,37 @@ impl NetworkTransport {
                 None => std::future::pending().await,
             }
         };
-        let arrival = poll_fn(|context| match self.poll_new_tds_packet(context) {
-            Ok(Some(packet_size)) => {
-                self.tds_read_buffer.remove_header_from_packet(packet_size);
-                Poll::Ready(Ok(true))
+        let mut read_wait = SmpReadWait::default();
+        let arrival = poll_fn(|context| {
+            let mut budget = MAX_INLINE_FRAMES;
+            loop {
+                if let Some(done) = check_buffered(self) {
+                    return Poll::Ready(Ok(done));
+                }
+                let has_room = self.tds_read_buffer.get_remaining_byte_count()
+                    + self.tds_read_buffer.max_packet_size
+                    <= self.tds_read_buffer.working_buffer.len();
+                if self.tds_read_buffer.end_of_message || !has_room {
+                    return Poll::Ready(Ok(false));
+                }
+                if self.tds_read_buffer.get_remaining_byte_count() > 0 {
+                    self.tds_read_buffer.shift_data_to_front();
+                } else {
+                    self.tds_read_buffer.reset_to_length(0);
+                }
+                match self.poll_new_tds_packet_with_budget(context, true, &mut budget) {
+                    Ok(Some(packet_size)) => {
+                        self.tds_read_buffer.remove_header_from_packet(packet_size);
+                    }
+                    Ok(None) => {
+                        if let Some(TransportIo::Smp(smp)) = self.stream.as_ref() {
+                            read_wait.arm(&smp.session);
+                        }
+                        return Poll::Pending;
+                    }
+                    Err(error) => return Poll::Ready(Err(error)),
+                }
             }
-            Ok(None) => Poll::Pending,
-            Err(error) => Poll::Ready(Err(error)),
         });
         tokio::select! {
             biased;
@@ -2138,9 +2289,11 @@ impl NetworkTransport {
                     pending_offset, src_end, base_offset, buffer_len
                 )));
             }
-            self.tds_read_buffer
-                .working_buffer
-                .copy_within(pending_offset..src_end, base_offset);
+            if pending_offset != base_offset {
+                self.tds_read_buffer
+                    .working_buffer
+                    .copy_within(pending_offset..src_end, base_offset);
+            }
             self.tds_read_buffer.pending_bytes = 0;
             self.tds_read_buffer.pending_bytes_offset = 0;
         }
@@ -2158,13 +2311,15 @@ impl NetworkTransport {
     /// Returns `Ok(None)` when fewer than a header's worth of bytes are available yet, or the
     /// header is present but `bytes_available` doesn't yet cover the declared `packet_size`
     /// (caller must read more before retrying). Returns `Ok(Some(packet_size))` once the
-    /// packet is complete: sets `end_of_message` from the packet's status flags and records
-    /// any bytes beyond `packet_size` as pending for the next packet. Returns `Err` for a
-    /// malformed, oversized, or out-of-bounds length header.
+    /// packet is complete: sets `end_of_message` from the packet's status flags (forwarding
+    /// `budget` to [`Self::set_end_of_message`]) and records any bytes beyond `packet_size` as
+    /// pending for the next packet. Returns `Err` for a malformed, oversized, or out-of-bounds
+    /// length header.
     fn complete_tds_packet_if_available(
         &mut self,
         base_offset: usize,
         bytes_available: usize,
+        budget: Option<&mut usize>,
     ) -> TdsResult<Option<usize>> {
         if bytes_available < PacketWriter::PACKET_HEADER_SIZE {
             return Ok(None);
@@ -2206,7 +2361,7 @@ impl NetworkTransport {
                 "Received a payload-free TDS packet that is not end-of-message".to_string(),
             ));
         }
-        self.set_end_of_message(is_end_of_message);
+        self.set_end_of_message(is_end_of_message, budget);
 
         // [MS-TDS] 2.2.3.1.4: SPID is the big-endian server session ID.
         let spid = BigEndian::read_u16(
@@ -2245,11 +2400,28 @@ impl NetworkTransport {
 
     /// Records whether the packet just framed ends its message. Ending one is a
     /// complete server response, so it also restarts the response clock when
-    /// that is running (see [`TdsTransport::last_response_at`](crate::connection::transport::tds_transport::TdsTransport::last_response_at)).
-    fn set_end_of_message(&mut self, is_end_of_message: bool) {
+    /// that is running (see [`TdsTransport::last_response_at`](crate::connection::transport::tds_transport::TdsTransport::last_response_at))
+    /// and updates `[MC-SMP]` response framing state within the caller's
+    /// remaining `budget`. Pass `budget = None` on the direct (non-MARS) path
+    /// and `Some(&mut budget)` on `[MC-SMP]` polls.
+    fn set_end_of_message(&mut self, is_end_of_message: bool, budget: Option<&mut usize>) {
         self.tds_read_buffer.end_of_message = is_end_of_message;
         if is_end_of_message && let Some(at) = &mut self.last_response_at {
             *at = std::time::Instant::now();
+        }
+        if let Some(budget) = budget {
+            if let Some(TransportIo::Smp(smp)) = self.stream.as_mut() {
+                smp.note_packet_framed(is_end_of_message, budget);
+                if is_end_of_message {
+                    self.smp_request.response_owed = false;
+                    self.smp_request.withdrawal_owed = false;
+                }
+            }
+        } else {
+            debug_assert!(
+                !matches!(self.stream, Some(TransportIo::Smp(_))),
+                "SMP packet framing must supply a frame budget"
+            );
         }
     }
 
@@ -2271,96 +2443,171 @@ impl NetworkTransport {
     /// must treat `Ok(None)` as "not ready" and ultimately fall back to
     /// `get_new_tds_packet`, which registers a real waker. The `&mut self`
     /// receiver prevents this poll from replacing a parked async reader's waker.
+    #[cfg(test)]
     fn try_get_new_tds_packet(&mut self) -> TdsResult<Option<usize>> {
-        self.poll_new_tds_packet(&mut Context::from_waker(Waker::noop()))
+        self.poll_new_tds_packet(&mut Context::from_waker(Waker::noop()), false)
     }
 
     /// Polls for a complete TDS packet. A packet only partly read is parked on
     /// `Pending`, so the next poll or read resumes it and dropping the poller in
-    /// between loses nothing.
-    fn poll_new_tds_packet(&mut self, context: &mut Context<'_>) -> TdsResult<Option<usize>> {
+    /// between loses nothing. Without `wait` (the synchronous probe) an `[MC-SMP]`
+    /// session registers nothing for `Pending`.
+    fn poll_new_tds_packet(
+        &mut self,
+        context: &mut Context<'_>,
+        wait: bool,
+    ) -> TdsResult<Option<usize>> {
+        let mut budget = MAX_INLINE_FRAMES;
+        self.poll_new_tds_packet_with_budget(context, wait, &mut budget)
+    }
+
+    /// Like [`Self::poll_new_tds_packet`], drawing all `[MC-SMP]` session reads
+    /// in this outer poll from the caller's shared `budget`.
+    fn poll_new_tds_packet_with_budget(
+        &mut self,
+        context: &mut Context<'_>,
+        wait: bool,
+        budget: &mut usize,
+    ) -> TdsResult<Option<usize>> {
         let base_offset = self.tds_read_buffer.buffer_length;
         let mut bytes_available = self.move_pending_packet_bytes(base_offset)?;
+        let mut from_pending = bytes_available > 0;
 
         loop {
-            if let Some(packet_size) =
-                self.complete_tds_packet_if_available(base_offset, bytes_available)?
+            if from_pending
+                && wait
+                && matches!(self.stream, Some(TransportIo::Smp(_)))
+                && bytes_available >= PacketWriter::PACKET_HEADER_SIZE
+            {
+                let coop = match tokio::task::coop::poll_proceed(context) {
+                    Poll::Ready(coop) => coop,
+                    Poll::Pending => {
+                        self.park_partial_packet(base_offset, bytes_available);
+                        return Ok(None);
+                    }
+                };
+                if let Some(packet_size) = self.complete_tds_packet_if_available(
+                    base_offset,
+                    bytes_available,
+                    Some(budget),
+                )? {
+                    coop.made_progress();
+                    return Ok(Some(packet_size));
+                }
+                // Partial packet in `pending_bytes`: `set_end_of_message` did
+                // not run, so dropping `coop` restores budget before `poll_read`.
+                drop(coop);
+            } else if let Some(packet_size) =
+                self.complete_tds_packet_if_available(base_offset, bytes_available, Some(budget))?
             {
                 return Ok(Some(packet_size));
             }
+            from_pending = false;
 
-            let stream = self.stream.as_mut().ok_or_else(|| {
+            let io = self.stream.as_mut().ok_or_else(|| {
                 crate::error::Error::ConnectionClosed(
                     "Cannot read TDS packet: connection has been closed".to_string(),
                 )
             })?;
-            let mut read_buffer = ReadBuf::new(
-                &mut self.tds_read_buffer.working_buffer[base_offset + bytes_available..],
-            );
-            match Pin::new(stream).poll_read(context, &mut read_buffer) {
+            let dst = read_room(
+                &mut self.tds_read_buffer.working_buffer,
+                base_offset + bytes_available,
+            )?;
+            let read = match io {
+                TransportIo::Direct(stream) => {
+                    let mut read_buffer = ReadBuf::new(dst);
+                    match Pin::new(stream).poll_read(context, &mut read_buffer) {
+                        Poll::Pending => Poll::Pending,
+                        Poll::Ready(Err(error)) => {
+                            self.set_known_dead();
+                            return Err(error.into());
+                        }
+                        Poll::Ready(Ok(())) => Poll::Ready(read_buffer.filled().len()),
+                    }
+                }
+                TransportIo::Smp(smp) => match smp.poll_read(context, dst, wait, budget) {
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(Err(error)) => {
+                        if smp.session.is_dead() {
+                            self.set_known_dead();
+                        }
+                        return Err(error);
+                    }
+                    Poll::Ready(Ok(bytes_read)) => Poll::Ready(bytes_read),
+                },
+            };
+            match read {
                 Poll::Pending => {
                     self.park_partial_packet(base_offset, bytes_available);
                     return Ok(None);
                 }
-                Poll::Ready(Err(error)) => {
-                    self.known_dead = true;
-                    return Err(error.into());
-                }
-                Poll::Ready(Ok(())) => {
-                    let bytes_read = read_buffer.filled().len();
-                    if bytes_read == 0 {
-                        self.known_dead = true;
-                        let section = if bytes_available < PacketWriter::PACKET_HEADER_SIZE {
-                            "header"
-                        } else {
-                            "payload"
-                        };
-                        return Err(crate::error::Error::ConnectionClosed(format!(
-                            "Connection closed by server while reading TDS packet {section}"
-                        )));
-                    }
-                    bytes_available += bytes_read;
-                }
+                Poll::Ready(0) => return Err(self.closed_mid_packet(bytes_available)),
+                Poll::Ready(bytes_read) => bytes_available += bytes_read,
             }
         }
     }
 
+    /// The error for a stream that ended `bytes_available` bytes into a TDS
+    /// packet, which leaves the transport dead.
+    #[cold]
+    #[inline(never)]
+    fn closed_mid_packet(&mut self, bytes_available: usize) -> crate::error::Error {
+        self.set_known_dead();
+        let section = if bytes_available < PacketWriter::PACKET_HEADER_SIZE {
+            "header"
+        } else {
+            "payload"
+        };
+        crate::error::Error::ConnectionClosed(format!(
+            "Connection closed by server while reading TDS packet {section}"
+        ))
+    }
+
     async fn get_new_tds_packet(&mut self) -> TdsResult<usize> {
+        if matches!(self.stream, Some(TransportIo::Smp(_))) {
+            return self.get_new_tds_packet_smp().await;
+        }
         let base_offset = self.tds_read_buffer.buffer_length;
         let mut bytes_available = self.move_pending_packet_bytes(base_offset)?;
 
         loop {
             if let Some(packet_size) =
-                self.complete_tds_packet_if_available(base_offset, bytes_available)?
+                self.complete_tds_packet_if_available(base_offset, bytes_available, None)?
             {
                 return Ok(packet_size);
             }
 
-            let stream = self.stream.as_mut().ok_or_else(|| {
+            let io = self.stream.as_mut().ok_or_else(|| {
                 crate::error::Error::ConnectionClosed(
                     "Cannot read TDS packet: connection has been closed".to_string(),
                 )
             })?;
-            let bytes_read = match stream
-                .read(&mut self.tds_read_buffer.working_buffer[base_offset + bytes_available..])
-                .await
-            {
-                Ok(bytes_read) => bytes_read,
-                Err(error) => {
-                    self.known_dead = true;
-                    return Err(error.into());
+            // Parked across the read as the poll path parks on `Pending`: a caller
+            // dropping this future between two reads of one packet leaves its first
+            // part for the next read, which a settlement draining packet by packet
+            // relies on. Framing the packet replaces the park.
+            self.tds_read_buffer.pending_bytes = bytes_available;
+            self.tds_read_buffer.pending_bytes_offset = base_offset;
+            let dst = read_room(
+                &mut self.tds_read_buffer.working_buffer,
+                base_offset + bytes_available,
+            )?;
+            let bytes_read = match io {
+                TransportIo::Direct(stream) => match stream.read(dst).await {
+                    Ok(bytes_read) => bytes_read,
+                    Err(error) => {
+                        self.set_known_dead();
+                        return Err(error.into());
+                    }
+                },
+                TransportIo::Smp(_) => {
+                    return Err(crate::error::Error::ImplementationError(
+                        "Direct packet read called on SMP transport".to_string(),
+                    ));
                 }
             };
             if bytes_read == 0 {
-                self.known_dead = true;
-                let section = if bytes_available < PacketWriter::PACKET_HEADER_SIZE {
-                    "header"
-                } else {
-                    "payload"
-                };
-                return Err(crate::error::Error::ConnectionClosed(format!(
-                    "Connection closed by server while reading TDS packet {section}"
-                )));
+                return Err(self.closed_mid_packet(bytes_available));
             }
             bytes_available += bytes_read;
         }
@@ -2391,21 +2638,28 @@ impl NetworkTransport {
     ) -> TdsResult<bool> {
         self.attention_settlement = None;
         let deadline = Instant::now() + attention_timeout;
-        match timeout_at(deadline, self.cancel_read_stream()).await {
+        let send_result = if matches!(self.stream, Some(TransportIo::Smp(_))) {
+            let attention = PacketWriter::attention_header();
+            timeout_at(deadline, self.send_smp_until(&attention, Some(deadline))).await
+        } else {
+            timeout_at(deadline, self.cancel_read_stream()).await
+        };
+        match send_result {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                self.known_dead = true;
-                return Err(e);
-            }
-            Err(_elapsed) => {
-                // A stalled write leaves a partial packet on the wire, so the
-                // stream can never be resynchronised.
+            Ok(Err(TimeoutError(_))) | Err(_) => {
+                // A stalled write leaves a partial packet on the wire, and an
+                // expired SMP attention leaves any active request running, so
+                // the session cannot be resynchronised.
                 warn!(
                     timeout = ?attention_timeout,
                     "Timed out sending the attention packet; marking the connection dead"
                 );
-                self.known_dead = true;
+                self.set_known_dead();
                 return Ok(false);
+            }
+            Ok(Err(e)) => {
+                self.set_known_dead();
+                return Err(e);
             }
         }
 
@@ -2419,11 +2673,11 @@ impl NetworkTransport {
                     timeout = ?attention_timeout,
                     "Attention went unacknowledged within the bound; marking the connection dead"
                 );
-                self.known_dead = true;
+                self.set_known_dead();
                 Ok(false)
             }
             Err(e) => {
-                self.known_dead = true;
+                self.set_known_dead();
                 Err(e)
             }
         }
@@ -2454,7 +2708,32 @@ impl NetworkTransport {
         .await
         {
             Ok(Ok(settlement)) => {
-                self.attention_settlement = Some(Box::new(settlement));
+                if matches!(self.stream, Some(TransportIo::Smp(_))) {
+                    // The acknowledgement ends the cancelled request, so a
+                    // framing tail that fails ends this session only. Packets
+                    // may still frame it; left unread, their end of message
+                    // would be taken for the next request's.
+                    self.note_attention_acknowledged();
+                    if !self.tds_read_buffer.end_of_message {
+                        self.drain_unparsed(deadline, UnparsedEnd::AckTail).await?;
+                    }
+                    // Reject any trailing bytes in the current packet or any
+                    // of the three SMP unframed inbound layers before
+                    // publishing success so stale bytes cannot survive
+                    // `reset_reader()` and contaminate the next reply.
+                    if self.tds_read_buffer.get_remaining_byte_count() > 0
+                        || self.has_unframed_smp_bytes()
+                    {
+                        self.set_known_dead();
+                        return Err(crate::error::Error::ProtocolError(
+                            "Response data followed an ATTENTION acknowledgement".to_string(),
+                        ));
+                    }
+                    self.attention_settlement = Some(Box::new(settlement));
+                } else {
+                    self.attention_settlement = Some(Box::new(settlement));
+                    self.note_attention_acknowledged();
+                }
                 debug!("Attention ACK received after {:?}", start.elapsed());
                 Ok(true)
             }
@@ -2487,7 +2766,13 @@ impl NetworkTransport {
         }
     }
 
-    /// Advances drain metadata and records client-visible control tokens.
+    /// Advances drain metadata, publishes fatal retirement immediately, and
+    /// records client-visible control tokens.
+    ///
+    /// Retires the connection as soon as a class-20+ `ERROR` or `DONE_SRVERROR`
+    /// is consumed (before the next `.await`), so a stalled read, dropped drain
+    /// future, peer `FIN` without `DONE_ATTN`, or retention overflow never
+    /// leaves the transport or `[MC-SMP]` siblings alive.
     ///
     /// Returns true only for a final DONE-family ATTN. [MS-TDS: DONE] defines
     /// `DONE_MORE` as non-final with subsequent data streams to follow; stopping
@@ -2495,6 +2780,7 @@ impl NetworkTransport {
     ///
     /// [MS-TDS: DONE]: https://learn.microsoft.com/openspecs/windows_protocols/ms-tds/3c06f110-98bd-4d5b-b836-b1ba66452cb7
     fn apply_attention_token(
+        &mut self,
         context: &mut AttentionDrainContext,
         settlement: &mut AttentionSettlement,
         token: Tokens,
@@ -2510,21 +2796,37 @@ impl NetworkTransport {
             Tokens::DataClassification(_) => false,
             Tokens::Done(done) => {
                 let acknowledged = done.status.contains(DoneStatus::ATTN) && !done.has_more();
+                if done.status.contains(DoneStatus::SERVER_ERROR) {
+                    self.mark_connection_broken();
+                }
                 context.metadata = None;
                 settlement.push(Tokens::Done(done));
                 acknowledged
             }
             Tokens::DoneProc(done) => {
                 let acknowledged = done.status.contains(DoneStatus::ATTN) && !done.has_more();
+                if done.status.contains(DoneStatus::SERVER_ERROR) {
+                    self.mark_connection_broken();
+                }
                 context.metadata = None;
                 settlement.push(Tokens::DoneProc(done));
                 acknowledged
             }
             Tokens::DoneInProc(done) => {
                 let acknowledged = done.status.contains(DoneStatus::ATTN) && !done.has_more();
+                if done.status.contains(DoneStatus::SERVER_ERROR) {
+                    self.mark_connection_broken();
+                }
                 context.metadata = None;
                 settlement.push(Tokens::DoneInProc(done));
                 acknowledged
+            }
+            Tokens::Error(err) => {
+                if err.severity >= crate::connection::tds_client::FATAL_ERROR_SEVERITY {
+                    self.mark_connection_broken();
+                }
+                settlement.push(Tokens::Error(err));
+                false
             }
             token => {
                 settlement.push(token);
@@ -2694,7 +2996,7 @@ impl NetworkTransport {
         let mut settlement = AttentionSettlement::default();
 
         if let Some(token) = first_token
-            && Self::apply_attention_token(&mut context, &mut settlement, token)
+            && self.apply_attention_token(&mut context, &mut settlement, token)
         {
             return Ok(settlement);
         }
@@ -2716,7 +3018,7 @@ impl NetworkTransport {
                 self.nbc_bitmap_scratch = nbc_bitmap_scratch;
 
                 if let Some(token) = self.discard_interrupted_row_result(result?).await?
-                    && Self::apply_attention_token(&mut context, &mut settlement, token)
+                    && self.apply_attention_token(&mut context, &mut settlement, token)
                 {
                     return Ok(settlement);
                 }
@@ -2726,7 +3028,7 @@ impl NetworkTransport {
             let parser_context =
                 ParserContext::ColumnEncryption(context.column_encryption_supported);
             let token = receive_token_internal(self, &*PARSER_REGISTRY, &parser_context).await?;
-            if Self::apply_attention_token(&mut context, &mut settlement, token) {
+            if self.apply_attention_token(&mut context, &mut settlement, token) {
                 return Ok(settlement);
             }
         }
@@ -2801,6 +3103,11 @@ impl TdsPacketReader for NetworkTransport {
     #[inline(always)]
     fn try_read_slice(&mut self, length: usize) -> Option<&[u8]> {
         self.tds_read_buffer.try_read_slice(length)
+    }
+
+    #[inline]
+    fn note_response_done(&mut self) {
+        self.smp_request.response_done = true;
     }
 
     #[inline(always)]
@@ -3192,7 +3499,15 @@ impl NetworkTransport {
 
     /// Consumes one token of `length` bytes found by
     /// [`peek_buffered_tail_token`](Self::peek_buffered_tail_token) at offset 0.
-    pub(crate) fn consume_buffered_token(&mut self, length: usize) -> TdsResult<()> {
+    /// Pass `ends_response = true` when the token is a `DONE` or `DONEPROC`
+    /// satisfying [`crate::token::tokens::DoneToken::ends_response`] so `[MC-SMP]`
+    /// tracks that the server has finished the response even before a trailing
+    /// empty EOM arrives.
+    pub(crate) fn consume_buffered_token(
+        &mut self,
+        length: usize,
+        ends_response: bool,
+    ) -> TdsResult<()> {
         self.attention_settlement = None;
         let token_type_byte = *self
             .tds_read_buffer
@@ -3202,7 +3517,11 @@ impl NetworkTransport {
                 crate::error::Error::ImplementationError("No buffered token to consume".to_string())
             })?;
         log_received_token(&TokenType::try_from(token_type_byte)?, token_type_byte);
-        self.tds_read_buffer.consume_bytes(length)
+        self.tds_read_buffer.consume_bytes(length)?;
+        if ends_response {
+            self.note_response_done();
+        }
+        Ok(())
     }
 
     /// Parses a buffered ROW/NBCROW header without refilling the network buffer.
@@ -3409,6 +3728,7 @@ impl NetworkTransport {
         plp_state: &mut PlpPauseState,
         out: &mut ReadBuf<'_>,
     ) -> TdsResult<Option<usize>> {
+        let mut budget = MAX_INLINE_FRAMES;
         loop {
             if let Some((used, written)) = plp_state
                 .plp_stream
@@ -3417,7 +3737,7 @@ impl NetworkTransport {
                 self.tds_read_buffer.consume_bytes(used)?;
                 return Ok(Some(written));
             }
-            if !self.try_read_tds_packet()? {
+            if !self.try_read_tds_packet_with_budget(&mut budget)? {
                 return Ok(None);
             }
         }
@@ -3526,10 +3846,15 @@ impl NetworkTransport {
             let token_type_byte = self.tds_read_buffer.get_buffered_slice()[0];
             log_received_token(&TokenType::try_from(token_type_byte)?, token_type_byte);
             self.tds_read_buffer.consume_bytes(consumed)?;
+            if let Tokens::Done(done) | Tokens::DoneProc(done) = &token
+                && done.ends_response()
+            {
+                self.note_response_done();
+            }
             return Ok(token);
         }
-        let attention_stream = self.stream.as_ref().cloned();
-        let already_dead = self.known_dead;
+        let attention_stream = self.attention_sender();
+        let already_dead = self.is_known_dead_cached();
         let outcome = {
             let mut read = std::pin::pin!(receive_token_with_metadata_cache(self, context));
             read_to_attention_boundary(
@@ -3546,31 +3871,30 @@ impl NetworkTransport {
             InterruptibleRead::Interrupted { error, boundary } => (error, boundary),
         };
         let Some((deadline, completed)) = boundary else {
-            self.known_dead = true;
+            self.set_known_dead();
             return Err(*error);
         };
 
         match completed {
-            Ok(token) => match self
-                .wait_for_attention_ack(context, Some(token), deadline)
-                .await
-            {
-                Ok(true) => {}
-                Ok(false) => self.known_dead = true,
-                Err(attention_error) => {
-                    debug!(
-                        ?attention_error,
-                        "Failed to settle an interrupted token read"
-                    );
-                    self.known_dead = true;
+            Ok(token) => {
+                match Box::pin(self.wait_for_attention_ack(context, Some(token), deadline)).await {
+                    Ok(true) => {}
+                    Ok(false) => self.set_known_dead(),
+                    Err(attention_error) => {
+                        debug!(
+                            ?attention_error,
+                            "Failed to settle an interrupted token read"
+                        );
+                        self.set_known_dead();
+                    }
                 }
-            },
+            }
             Err(attention_error) => {
                 debug!(
                     ?attention_error,
                     "Failed to finish an interrupted token read"
                 );
-                self.known_dead = true;
+                self.set_known_dead();
             }
         }
         Err(*error)
@@ -3604,8 +3928,8 @@ impl NetworkTransport {
         {
             return Ok(None);
         }
-        let attention_stream = self.stream.as_ref().cloned();
-        let already_dead = self.known_dead;
+        let attention_stream = self.attention_sender();
+        let already_dead = self.is_known_dead_cached();
         let outcome = {
             let mut read = std::pin::pin!(receive_data_classification_internal(self, version));
             read_to_attention_boundary(
@@ -3622,7 +3946,7 @@ impl NetworkTransport {
             InterruptibleRead::Interrupted { error, boundary } => (error, boundary),
         };
         let Some((deadline, completed)) = boundary else {
-            self.known_dead = true;
+            self.set_known_dead();
             return Err(*error);
         };
 
@@ -3630,15 +3954,15 @@ impl NetworkTransport {
         // is consumed whole or nothing was consumed. It is discarded with the
         // rest of the cancelled response.
         match completed {
-            Ok(_) => match self.wait_for_attention_ack(context, None, deadline).await {
+            Ok(_) => match Box::pin(self.wait_for_attention_ack(context, None, deadline)).await {
                 Ok(true) => {}
-                Ok(false) => self.known_dead = true,
+                Ok(false) => self.set_known_dead(),
                 Err(attention_error) => {
                     debug!(
                         ?attention_error,
                         "Failed to settle an interrupted classification read"
                     );
-                    self.known_dead = true;
+                    self.set_known_dead();
                 }
             },
             Err(attention_error) => {
@@ -3646,7 +3970,7 @@ impl NetworkTransport {
                     ?attention_error,
                     "Failed to finish an interrupted classification read"
                 );
-                self.known_dead = true;
+                self.set_known_dead();
             }
         }
         Err(*error)
@@ -3669,8 +3993,8 @@ impl NetworkTransport {
         // these two points: an early return would drop the cached bitmap and
         // silently cost an allocation on every subsequent row.
         self.attention_settlement = None;
-        let attention_stream = self.stream.as_ref().cloned();
-        let already_dead = self.known_dead;
+        let attention_stream = self.attention_sender();
+        let already_dead = self.is_known_dead_cached();
         let mut nbc_bitmap_scratch = self.nbc_bitmap_scratch.take();
         let outcome = {
             let mut read = std::pin::pin!(receive_row_into_internal(
@@ -3696,25 +4020,26 @@ impl NetworkTransport {
             InterruptibleRead::Interrupted { error, boundary } => (error, boundary),
         };
         let Some((deadline, completed)) = boundary else {
-            self.known_dead = true;
+            self.set_known_dead();
             return Err(*error);
         };
 
         match completed {
-            Ok(result) => match self
-                .wait_for_attention_after_row_result(context, result, deadline)
-                .await
-            {
-                Ok(true) => {}
-                Ok(false) => self.known_dead = true,
-                Err(attention_error) => {
-                    debug!(?attention_error, "Failed to settle an interrupted row read");
-                    self.known_dead = true;
+            Ok(result) => {
+                match Box::pin(self.wait_for_attention_after_row_result(context, result, deadline))
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => self.set_known_dead(),
+                    Err(attention_error) => {
+                        debug!(?attention_error, "Failed to settle an interrupted row read");
+                        self.set_known_dead();
+                    }
                 }
-            },
+            }
             Err(attention_error) => {
                 debug!(?attention_error, "Failed to finish an interrupted row read");
-                self.known_dead = true;
+                self.set_known_dead();
             }
         }
         Err(*error)
@@ -3729,8 +4054,8 @@ impl NetworkTransport {
         // Same take/restore as `receive_row_into`: unconditional restore, no `?`
         // between the two points.
         self.attention_settlement = None;
-        let attention_stream = self.stream.as_ref().cloned();
-        let already_dead = self.known_dead;
+        let attention_stream = self.attention_sender();
+        let already_dead = self.is_known_dead_cached();
         let mut nbc_bitmap_scratch = self.nbc_bitmap_scratch.take();
         let outcome = {
             let mut read = std::pin::pin!(receive_row_header_internal(
@@ -3754,31 +4079,32 @@ impl NetworkTransport {
             InterruptibleRead::Interrupted { error, boundary } => (error, boundary),
         };
         let Some((deadline, completed)) = boundary else {
-            self.known_dead = true;
+            self.set_known_dead();
             return Err(*error);
         };
 
         match completed {
-            Ok(header) => match self
-                .wait_for_attention_after_row_header(context, header, deadline)
-                .await
-            {
-                Ok(true) => {}
-                Ok(false) => self.known_dead = true,
-                Err(attention_error) => {
-                    debug!(
-                        ?attention_error,
-                        "Failed to settle an interrupted row header"
-                    );
-                    self.known_dead = true;
+            Ok(header) => {
+                match Box::pin(self.wait_for_attention_after_row_header(context, header, deadline))
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => self.set_known_dead(),
+                    Err(attention_error) => {
+                        debug!(
+                            ?attention_error,
+                            "Failed to settle an interrupted row header"
+                        );
+                        self.set_known_dead();
+                    }
                 }
-            },
+            }
             Err(attention_error) => {
                 debug!(
                     ?attention_error,
                     "Failed to finish an interrupted row header"
                 );
-                self.known_dead = true;
+                self.set_known_dead();
             }
         }
         Err(*error)
@@ -3796,8 +4122,8 @@ impl NetworkTransport {
         W: RowWriter + Send + ?Sized,
     {
         self.attention_settlement = None;
-        let attention_stream = self.stream.as_ref().cloned();
-        let already_dead = self.known_dead;
+        let attention_stream = self.attention_sender();
+        let already_dead = self.is_known_dead_cached();
         let drain_context = ParserContext::ColumnMetadata(Arc::clone(&pause_state.metadata), None);
         let outcome = {
             let mut read =
@@ -3816,23 +4142,26 @@ impl NetworkTransport {
             InterruptibleRead::Interrupted { error, boundary } => (error, boundary),
         };
         let Some((deadline, completed)) = boundary else {
-            self.known_dead = true;
+            self.set_known_dead();
             return Err(*error);
         };
 
         match completed {
-            Ok(result) => match self
-                .wait_for_attention_after_row_result(&drain_context, result, deadline)
-                .await
+            Ok(result) => match Box::pin(self.wait_for_attention_after_row_result(
+                &drain_context,
+                result,
+                deadline,
+            ))
+            .await
             {
                 Ok(true) => {}
-                Ok(false) => self.known_dead = true,
+                Ok(false) => self.set_known_dead(),
                 Err(attention_error) => {
                     debug!(
                         ?attention_error,
                         "Failed to settle an interrupted row continuation"
                     );
-                    self.known_dead = true;
+                    self.set_known_dead();
                 }
             },
             Err(attention_error) => {
@@ -3840,7 +4169,7 @@ impl NetworkTransport {
                     ?attention_error,
                     "Failed to finish an interrupted row continuation"
                 );
-                self.known_dead = true;
+                self.set_known_dead();
             }
         }
         Err(*error)
@@ -3854,8 +4183,8 @@ impl NetworkTransport {
         out: &mut ReadBuf<'_>,
     ) -> TdsResult<usize> {
         self.attention_settlement = None;
-        let attention_stream = self.stream.as_ref().cloned();
-        let already_dead = self.known_dead;
+        let attention_stream = self.attention_sender();
+        let already_dead = self.is_known_dead_cached();
         let drain_context =
             ParserContext::ColumnMetadata(Arc::clone(&plp_state.row_pause_state.metadata), None);
         let outcome = {
@@ -3874,25 +4203,28 @@ impl NetworkTransport {
             InterruptibleRead::Interrupted { error, boundary } => (error, boundary),
         };
         let Some((deadline, completed)) = boundary else {
-            self.known_dead = true;
+            self.set_known_dead();
             return Err(*error);
         };
 
         match completed {
-            Ok(_) => match self
-                .wait_for_attention_after_plp(&drain_context, plp_state, deadline)
-                .await
+            Ok(_) => match Box::pin(self.wait_for_attention_after_plp(
+                &drain_context,
+                plp_state,
+                deadline,
+            ))
+            .await
             {
                 Ok(true) => {}
-                Ok(false) => self.known_dead = true,
+                Ok(false) => self.set_known_dead(),
                 Err(attention_error) => {
                     debug!(?attention_error, "Failed to settle an interrupted PLP read");
-                    self.known_dead = true;
+                    self.set_known_dead();
                 }
             },
             Err(attention_error) => {
                 debug!(?attention_error, "Failed to finish an interrupted PLP read");
-                self.known_dead = true;
+                self.set_known_dead();
             }
         }
         Err(*error)
@@ -4074,13 +4406,15 @@ impl crate::connection::transport::tds_transport::TdsTransport for NetworkTransp
 
     fn is_connection_dead(&self) -> bool {
         match &self.stream {
-            Some(stream) => stream.is_connection_dead(),
+            Some(TransportIo::Direct(stream)) => stream.is_connection_dead(),
+            // Driver-published cached liveness only: never peek/read on an SMP socket.
+            Some(TransportIo::Smp(smp)) => self.known_dead || smp.session.is_dead(),
             None => true,
         }
     }
 
     fn connection_known_dead(&self) -> bool {
-        self.known_dead
+        self.is_known_dead_cached()
     }
 
     fn response_fully_received(&self) -> bool {
@@ -4088,7 +4422,12 @@ impl crate::connection::transport::tds_transport::TdsTransport for NetworkTransp
     }
 
     fn mark_known_dead(&mut self) {
-        self.known_dead = true;
+        self.smp_request.ended_cleanly = false;
+        self.set_known_dead();
+    }
+
+    fn mark_connection_broken(&mut self) {
+        NetworkTransport::mark_connection_broken(self);
     }
 
     fn last_response_at(&self) -> Option<std::time::Instant> {
@@ -4099,6 +4438,9 @@ impl crate::connection::transport::tds_transport::TdsTransport for NetworkTransp
         self.last_response_at = Some(at);
     }
 }
+
+#[cfg(test)]
+mod smp_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -4138,15 +4480,17 @@ pub(crate) mod tests {
             let (stream, mut peer) = duplex(16);
             let mut transport = build_duplex_transport(stream);
             let events = Arc::new(Mutex::new([false; 5]));
-            let underlying = transport.stream.take().unwrap().into_inner().unwrap();
-            transport.stream = Some(SharedStream::new(Box::new(HookTrackingStream {
-                inner: underlying,
-                events: Arc::clone(&events),
-            })));
+            let underlying = transport.take_raw_stream().unwrap();
+            transport.stream = Some(TransportIo::Direct(SharedStream::new(Box::new(
+                HookTrackingStream {
+                    inner: underlying,
+                    events: Arc::clone(&events),
+                },
+            ))));
             if with_extraction_handle {
-                let underlying = transport.stream.take().unwrap().into_inner().unwrap();
+                let underlying = transport.take_raw_stream().unwrap();
                 let (handle, wrapper) = ExtractableStreamHandle::new(underlying);
-                transport.stream = Some(SharedStream::new(Box::new(wrapper)));
+                transport.stream = Some(TransportIo::Direct(SharedStream::new(Box::new(wrapper))));
                 transport.extractable_stream_handle = Some(handle);
             }
             assert!(transport.stream.is_some());
@@ -5179,6 +5523,25 @@ pub(crate) mod tests {
         assert_eq!(received.as_ref(), &data_vector[..]);
     }
 
+    #[tokio::test]
+    async fn test_network_transport_send_on_closed_direct_returns_connection_closed() {
+        let context = ClientContext::default();
+        let (mut transport, mut server_side) = create_readable_network_transport(&context);
+        transport.close_transport().await.unwrap();
+
+        let err = transport.send(b"after-close").await.unwrap_err();
+        assert!(
+            matches!(err, crate::error::Error::ConnectionClosed(_)),
+            "expected ConnectionClosed on closed Direct transport, got {err:?}"
+        );
+        let mut received = Vec::new();
+        server_side.read_to_end(&mut received).await.unwrap();
+        assert!(
+            received.is_empty(),
+            "closed Direct send must write nothing: {received:?}"
+        );
+    }
+
     /// Test that TdsTransport::reset_reader() properly resizes the buffer after packet size change.
     ///
     /// This test validates the fix for the buffer overflow bug that occurred when:
@@ -5459,7 +5822,7 @@ pub(crate) mod tests {
         assert_eq!(transport.tds_read_buffer.pending_bytes, 0);
     }
 
-    fn tabular_packet(payload: &[u8], end_of_message: bool) -> Vec<u8> {
+    pub(super) fn tabular_packet(payload: &[u8], end_of_message: bool) -> Vec<u8> {
         let packet_len = PacketWriter::PACKET_HEADER_SIZE + payload.len();
         let mut packet = vec![0; packet_len];
         packet[0] = PacketType::TabularResult as u8;
@@ -8186,7 +8549,7 @@ pub(crate) mod tests {
 
     /// A handle that is already cancelled, so the read it guards is abandoned
     /// before a byte is consumed.
-    fn cancelled_handle() -> CancelHandle {
+    pub(super) fn cancelled_handle() -> CancelHandle {
         let parent = CancelHandle::new();
         let child = parent.child_handle();
         parent.cancel();
@@ -8195,7 +8558,7 @@ pub(crate) mod tests {
 
     /// Reads the flag connection pools consult before handing a connection out
     /// again.
-    fn is_known_dead(transport: &NetworkTransport) -> bool {
+    pub(super) fn is_known_dead(transport: &NetworkTransport) -> bool {
         use crate::connection::transport::tds_transport::TdsTransport;
         TdsTransport::connection_known_dead(transport)
     }
