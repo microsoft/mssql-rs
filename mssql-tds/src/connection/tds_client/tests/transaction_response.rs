@@ -304,7 +304,7 @@ async fn transaction_response_keeps_server_errors_over_settled_cancellation() {
     let attention_ack = TestPacketBuilder::new(PacketType::TabularResult)
         .append_bytes(&done_bytes(DoneStatus::ATTN.bits()))
         .build();
-    tokio::spawn(async move {
+    let server = tokio::spawn(async move {
         // Paused time only advances once the client is blocked on the read
         // after DONE_MORE, so the ERROR has been collected by then.
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -316,7 +316,7 @@ async fn transaction_response_keeps_server_errors_over_settled_cancellation() {
             crate::test_packet_support::ATTENTION_PACKET
         );
         peer.write_all(&attention_ack).await.unwrap();
-        std::future::pending::<()>().await;
+        peer
     });
 
     let logs = tempfile::NamedTempFile::new().unwrap();
@@ -334,6 +334,12 @@ async fn transaction_response_keeps_server_errors_over_settled_cancellation() {
     .await
     .expect("a settled cancellation must not hang")
     .unwrap_err();
+    // Joined so a framing mismatch in the peer fails the test; the peer stays
+    // open for the liveness checks.
+    let _peer = tokio::time::timeout(Duration::from_secs(30), server)
+        .await
+        .expect("the peer never finished")
+        .unwrap_or_else(|error| panic!("the peer failed: {error:?}"));
 
     let diagnostics = expect_sql_error(error);
     assert_eq!(diagnostics.errors.len(), 1);

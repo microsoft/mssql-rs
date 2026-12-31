@@ -400,13 +400,15 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   (peer EOF) and that recovery is disarmed. On `[MC-SMP]`, a session's failure must end it in a
   way that matches whether its request may still run (`retire_if_request_may_be_active`). If
   DONE_ATTN arrived and only its framing tail failed, the request is over: the transport releases
-  the session, a FIN for it reaches the peer while the transport is still alive, and a sibling
-  session can still send. If the ATTENTION was never acknowledged, the request may still run, and
+  the session, the next non-ACK frame the peer reads is that session's FIN (not merely some FIN
+  among other frames) while the transport is still alive, and a sibling session can still send. If the ATTENTION was never acknowledged, the request may still run, and
   a FIN can put the whole connection in the kill state (`docs/protocols/spec-ambiguities.md`,
-  `MC-SMP 3.1.4.4`): retire the shared connection and send no FIN, asserting that the peer sees
-  EOF and no FIN. `SmpSettlement::Close` alone also describes a dead session that is still
+  `MC-SMP 3.1.4.4`): retire the shared connection and send no FIN. Test both the explicit send
+  and the interrupted read with the peer withholding DONE_ATTN, asserting immediate release of the
+  session, peer EOF with no FIN, and a sibling send that fails. `SmpSettlement::Close` alone also describes a dead session that is still
   attached, so assert the release itself. Bound every client call in these tests, the sibling's
-  send included. Falsify by
+  send included, and join every spawned peer under a timeout, so an assertion inside the peer fails
+  the test with its own message rather than as a later symptom. Falsify by
   removing the retire call at each site, by replacing it with an unconditional
   `abort_transport()`, and by flipping the precedence. Every read after a non-final DONE is a new
   `.await` the caller can drop: arm a request-boundary guard before the drain (a flag settled at
