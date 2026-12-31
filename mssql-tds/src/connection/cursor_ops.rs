@@ -285,7 +285,7 @@ impl CursorClient for TdsClient {
         let request_timeout = resolved.duration();
 
         self.remaining_request_timeout = request_timeout;
-        self.cancel_handle = cancel_handle.map(|handle| handle.child_handle());
+        self.cancel_handle = cancel_handle.map(CancelHandle::observer);
         self.clear_return_values();
         self.transport.reset_reader();
 
@@ -364,7 +364,7 @@ impl CursorClient for TdsClient {
         self.ensure_parameter_features_supported(params.iter())?;
 
         self.remaining_request_timeout = request_timeout;
-        self.cancel_handle = cancel_handle.map(|handle| handle.child_handle());
+        self.cancel_handle = cancel_handle.map(CancelHandle::observer);
         self.clear_return_values();
         self.transport.reset_reader();
 
@@ -450,7 +450,7 @@ impl CursorClient for TdsClient {
         let request_timeout = resolved.duration();
 
         self.remaining_request_timeout = request_timeout;
-        self.cancel_handle = cancel_handle.map(|handle| handle.child_handle());
+        self.cancel_handle = cancel_handle.map(CancelHandle::observer);
         self.clear_return_values();
         self.transport.reset_reader();
 
@@ -549,7 +549,7 @@ impl CursorClient for TdsClient {
         let request_timeout = resolved.duration();
 
         self.remaining_request_timeout = request_timeout;
-        self.cancel_handle = cancel_handle.map(|handle| handle.child_handle());
+        self.cancel_handle = cancel_handle.map(CancelHandle::observer);
         self.clear_return_values();
         self.transport.reset_reader();
 
@@ -618,7 +618,7 @@ impl CursorClient for TdsClient {
         self.ensure_parameter_features_supported(values.iter())?;
 
         self.remaining_request_timeout = request_timeout;
-        self.cancel_handle = cancel_handle.map(|handle| handle.child_handle());
+        self.cancel_handle = cancel_handle.map(CancelHandle::observer);
         self.clear_return_values();
         self.transport.reset_reader();
 
@@ -714,7 +714,7 @@ impl CursorClient for TdsClient {
         let request_timeout = resolved.duration();
 
         self.remaining_request_timeout = request_timeout;
-        self.cancel_handle = cancel_handle.map(|handle| handle.child_handle());
+        self.cancel_handle = cancel_handle.map(CancelHandle::observer);
         self.clear_return_values();
         self.transport.reset_reader();
 
@@ -780,7 +780,7 @@ impl CursorClient for TdsClient {
         self.ensure_parameter_features_supported(params.iter())?;
 
         self.remaining_request_timeout = request_timeout;
-        self.cancel_handle = cancel_handle.map(|handle| handle.child_handle());
+        self.cancel_handle = cancel_handle.map(CancelHandle::observer);
         self.clear_return_values();
         self.transport.reset_reader();
 
@@ -894,7 +894,7 @@ impl CursorClient for TdsClient {
         self.ensure_parameter_features_supported(params.iter())?;
 
         self.remaining_request_timeout = request_timeout;
-        self.cancel_handle = cancel_handle.map(|handle| handle.child_handle());
+        self.cancel_handle = cancel_handle.map(CancelHandle::observer);
         self.clear_return_values();
         self.transport.reset_reader();
 
@@ -963,7 +963,7 @@ impl CursorClient for TdsClient {
         let request_timeout = resolved.duration();
 
         self.remaining_request_timeout = request_timeout;
-        self.cancel_handle = cancel_handle.map(|handle| handle.child_handle());
+        self.cancel_handle = cancel_handle.map(CancelHandle::observer);
         self.clear_return_values();
         self.transport.reset_reader();
 
@@ -1059,7 +1059,7 @@ impl CursorClient for TdsClient {
         let request_timeout = resolved.duration();
 
         self.remaining_request_timeout = request_timeout;
-        self.cancel_handle = cancel_handle.map(|handle| handle.child_handle());
+        self.cancel_handle = cancel_handle.map(CancelHandle::observer);
         self.clear_return_values();
         self.transport.reset_reader();
 
