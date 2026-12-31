@@ -1,0 +1,1685 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! `[MC-SMP]` transport state, atomic packet sends, and session settlement for
+//! [`NetworkTransport`].
+
+use std::future::poll_fn;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use tokio::time::{Instant, timeout_at};
+use tracing::{debug, warn};
+
+use crate::connection::bulk_copy_state::ATTENTION_TIMEOUT_SECONDS;
+use crate::connection::transport::network_transport::{
+    AttentionSettlement, NetworkTransport, SharedStream, Stream,
+};
+use crate::connection::transport::smp::{SendOptions, SmpSession, SmpSessionState};
+use crate::core::{EncryptionSetting, NegotiatedEncryptionSetting, TdsResult};
+use crate::error::Error::TimeoutError;
+use crate::error::TimeoutErrorType;
+use crate::io::packet_writer::PacketWriter;
+use crate::message::messages::{PacketStatusFlags, PacketType, ResetConnectionMode};
+use crate::token::data_classification::DataClassificationVersion;
+use crate::token::tokens::{DoneStatus, TokenType, Tokens};
+
+/// Out-of-band handle for transmitting TDS `ATTENTION` while a parser future
+/// holds `&mut NetworkTransport`.
+#[derive(Clone)]
+pub(super) enum AttentionSender {
+    Direct(SharedStream),
+    Smp(Arc<SmpSession>),
+}
+
+/// Heap-boxed SMP per-session transport state, so `TransportIo` stays two words
+/// (one more than a bare `SharedStream`) instead of growing by this struct.
+pub(super) struct SmpTransportIo {
+    pub(super) session: Arc<SmpSession>,
+    /// Unread tail of an SMP `DATA` payload that did not fit in the
+    /// remaining space of `tds_read_buffer.working_buffer`.
+    pub(super) pending: bytes::Bytes,
+    pub(super) pending_offset: usize,
+    /// Optional hook fired synchronously whenever a TDS packet carrying
+    /// `RESETCONNECTION` / `RESETCONNECTIONSKIPTRAN` is committed to `SmpDriver`,
+    /// until `set_on_reset_enqueued` clears it. The driver can still refuse a
+    /// request's first packet when it stamps it; the send then fails and the
+    /// transport is dead, so a call means queued, not written.
+    on_reset_enqueued: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Packets of the current response framed so far without `EOM`.
+    unended_packets: u32,
+}
+
+/// Packets a response runs to before it counts as streamed and the connection
+/// reads it on demand ([`SmpSession::set_streaming_with_budget`]). A shorter
+/// one the driver task reads eagerly, decrypting and dispatching it in parallel
+/// with its reader at the cost of at most this many wakes; a longer one would
+/// wake the task, on SQL Server's CPU over loopback, for nearly every packet.
+pub(super) const STREAMED_RESPONSE_PACKETS: u32 = 16;
+
+impl SmpTransportIo {
+    /// Counts the current response's packets as they are framed
+    /// (`MS-TDS 2.2.3.1.2`); see [`STREAMED_RESPONSE_PACKETS`]. Any catch-up
+    /// triggered when EOM ends the last streaming session draws from the
+    /// caller's remaining `budget` (deferring to the driver task when spent).
+    #[inline(never)]
+    pub(super) fn note_packet_framed(&mut self, end_of_message: bool, budget: &mut usize) {
+        if end_of_message {
+            self.unended_packets = 0;
+            self.session.set_streaming_with_budget(false, budget);
+        } else {
+            self.unended_packets = self.unended_packets.saturating_add(1);
+            if self.unended_packets == STREAMED_RESPONSE_PACKETS {
+                self.session.set_streaming_with_budget(true, budget);
+            }
+        }
+    }
+
+    /// Copies received payload bytes into `dst`, which is not empty, keeping
+    /// the part of a `DATA` payload that does not fit for the next read;
+    /// `Ready(Ok(0))` once the peer's `FIN` ended the session. Without `wait`
+    /// (a synchronous probe) nothing is registered for `Pending`. `budget` is
+    /// shared across session reads within one outer poll.
+    #[inline(never)]
+    pub(super) fn poll_read(
+        &mut self,
+        cx: &mut Context<'_>,
+        dst: &mut [u8],
+        wait: bool,
+        budget: &mut usize,
+    ) -> Poll<TdsResult<usize>> {
+        if self.pending_offset == self.pending.len() {
+            match self.session.poll_recv_data_with_budget(cx, wait, budget) {
+                Poll::Ready(Ok(Some(payload))) => {
+                    self.pending = payload;
+                    self.pending_offset = 0;
+                }
+                Poll::Ready(Ok(None)) => return Poll::Ready(Ok(0)),
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => return Poll::Pending,
+            }
+        } else if wait {
+            match tokio::task::coop::poll_proceed(cx) {
+                Poll::Ready(coop) => coop.made_progress(),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        let take = (self.pending.len() - self.pending_offset).min(dst.len());
+        dst[..take].copy_from_slice(&self.pending[self.pending_offset..self.pending_offset + take]);
+        self.pending_offset += take;
+        if self.pending_offset == self.pending.len() {
+            self.pending = bytes::Bytes::new();
+            self.pending_offset = 0;
+        }
+        Poll::Ready(Ok(take))
+    }
+}
+
+/// Ends a session reader's wait when the read that waited is dropped, so a
+/// cancelled read, or a lookahead past its deadline, leaves no read demand
+/// behind (see `SmpSession::poll_recv_data_with_budget`). Armed by the first
+/// `Pending`.
+#[derive(Default)]
+pub(super) struct SmpReadWait(Option<Arc<SmpSession>>);
+
+impl SmpReadWait {
+    pub(super) fn arm(&mut self, session: &Arc<SmpSession>) {
+        if self.0.is_none() {
+            self.0 = Some(Arc::clone(session));
+        }
+    }
+}
+
+impl Drop for SmpReadWait {
+    fn drop(&mut self) {
+        #[cold]
+        #[inline(never)]
+        fn release(session: Arc<SmpSession>) {
+            session.end_read_wait();
+        }
+        if let Some(session) = self.0.take() {
+            release(session);
+        }
+    }
+}
+
+/// Backing I/O for [`NetworkTransport`]: either a direct physical stream or a
+/// multiplexed `[MC-SMP]` session.
+pub(super) enum TransportIo {
+    Direct(SharedStream),
+    Smp(Box<SmpTransportIo>),
+}
+
+/// Immutable per-connection transport metadata needed to build a fresh
+/// [`NetworkTransport`] around a new or cached [`SmpSession`].
+// Dark-launched for upcoming W1-3+ MARS connection slices (#953).
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub(crate) struct SmpTransportTemplate {
+    pub(crate) encryption: Option<NegotiatedEncryptionSetting>,
+    pub(crate) packet_size: u32,
+    pub(crate) server_spid: u16,
+    pub(crate) encryption_setting: EncryptionSetting,
+    pub(crate) use_tds74_tls_wrapping: bool,
+    pub(crate) column_encryption_supported: bool,
+    pub(crate) data_classification_version: Option<DataClassificationVersion>,
+}
+
+/// Parsed fields of an outbound TDS packet header needed when recording an
+/// `[MC-SMP]` send commit.
+#[derive(Clone, Copy)]
+struct CommittedPacket {
+    packet_type: u8,
+    packet_id: u8,
+    is_eom: bool,
+    is_ignored: bool,
+    carries_reset: bool,
+}
+
+impl CommittedPacket {
+    fn from_bytes(data: &[u8]) -> Self {
+        let status = data.get(1).copied().unwrap_or(0);
+        Self {
+            packet_type: data.first().copied().unwrap_or_default(),
+            packet_id: data.get(6).copied().unwrap_or_default(),
+            is_eom: status & PacketStatusFlags::Eom as u8 != 0,
+            is_ignored: status & PacketStatusFlags::Ignore as u8 != 0,
+            carries_reset: (status
+                & (PacketStatusFlags::ResetConnection as u8
+                    | PacketStatusFlags::ResetConnectionSkipTran as u8))
+                != 0,
+        }
+    }
+}
+
+/// Transport-level facts of what the server may still hold or owe on an
+/// `[MC-SMP]` session, which decides how the session is settled (see
+/// [`SmpSettlement`]).
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct SmpRequestFacts {
+    /// Set when the packet of the last `[MC-SMP]` send was committed to the
+    /// multiplexer, which writes it whole even if that send is then dropped.
+    pub(super) send_committed: bool,
+    /// The last committed `[MC-SMP]` packet did not end its message, so the
+    /// server holds part of one (`MS-TDS 2.2.1.7`).
+    pub(super) mid_message: bool,
+    /// A message ended on this `[MC-SMP]` session (EOM, withdrawn with IGNORE or
+    /// not) and its response's final packet has not been read: the server still
+    /// owes it, whatever the client's statement state says.
+    pub(super) response_owed: bool,
+    /// A DONE or DONEPROC that ends the response
+    /// ([`crate::token::tokens::DoneToken::ends_response`]), or an ATTENTION's
+    /// acknowledgement, was read since the last message started: the server has
+    /// finished the response, whatever packets still frame it.
+    pub(super) response_done: bool,
+    /// The last message was withdrawn with `EOM | IGNORE` and its answer (see
+    /// [`answers_withdrawal`]) has not been read.
+    pub(super) withdrawal_owed: bool,
+    /// The next non-ignored EOM packet committed to `SmpDriver` is an
+    /// `INSERT BULK` preamble, so committing it promotes `awaiting_bulk_load`
+    /// atomically (before any response token is read).
+    pub(super) pending_bulk_load_preamble: bool,
+    /// An `INSERT BULK` preamble's EOM packet committed to the wire and neither
+    /// a `BulkLoad` packet nor a confirmed rejection / `ATTENTION` has ended
+    /// the obligation: the server may be waiting for bulk data (MS-TDS 2.2.6.1).
+    pub(super) awaiting_bulk_load: bool,
+    /// `settle_smp_session` observed a clean peer `FIN` (`SmpSettlement::Ended`)
+    /// without skipping response data, so `smp_settlement()` preserves `Ended`
+    /// (`skips_response() == false`) across `set_known_dead()`.
+    pub(super) ended_cleanly: bool,
+    /// Packet type of the message `mid_message` says is partly sent.
+    partial_type: u8,
+    /// PacketID for that message's next packet (MS-TDS 2.2.3.1.5).
+    partial_next_id: u8,
+    /// Packets of that message sent so far.
+    pub(super) sent_packets: u32,
+    /// The message's last packet waited for the peer's send credit, so its next
+    /// one is written inline too ([`SMP_INLINE_PACKETS`]).
+    pub(super) window_bound: bool,
+}
+
+impl SmpRequestFacts {
+    /// Atomically updates request facts when an `[MC-SMP]` `DATA` packet is
+    /// committed to the multiplexer.
+    fn record_packet_committed(
+        &mut self,
+        packet: CommittedPacket,
+        reset_dispatched: &mut bool,
+        session: &SmpSession,
+        reset_hook: Option<&Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        self.send_committed = true;
+        if !self.mid_message {
+            self.response_done = false;
+        }
+        self.mid_message = !packet.is_eom;
+        if packet.is_eom {
+            // A message withdrawn with EOM | IGNORE is answered too, with a
+            // DONE_ERROR (MS-TDS 2.2.1.7).
+            self.response_owed = true;
+            self.withdrawal_owed = packet.is_ignored;
+            self.sent_packets = 0;
+            self.window_bound = false;
+            if self.pending_bulk_load_preamble {
+                self.pending_bulk_load_preamble = false;
+                if !packet.is_ignored && packet.packet_type != PacketType::Attention as u8 {
+                    self.awaiting_bulk_load = true;
+                }
+            }
+        } else {
+            self.partial_type = packet.packet_type;
+            self.partial_next_id = packet.packet_id.wrapping_add(1);
+            self.sent_packets = self.sent_packets.saturating_add(1);
+        }
+        if packet.packet_type == PacketType::BulkLoad as u8 {
+            self.awaiting_bulk_load = false;
+        } else if packet.packet_type == PacketType::Attention as u8 {
+            session.set_attention_outstanding(true);
+        }
+        if packet.carries_reset {
+            *reset_dispatched = true;
+            if let Some(cb) = reset_hook {
+                cb();
+            }
+        }
+    }
+}
+
+/// The packets at the start of a message that are written on the sender's thread
+/// when the multiplexer's writer is idle, as without MARS; its EOM packet is too
+/// ([`SmpSession::send_data_with_hook`]). They fit the session's initial send
+/// credit (`MC-SMP 3.1.3.1`), so handing them to the driver task only adds thread
+/// handoffs: on Windows, a completion-port post per packet and a second wake of
+/// the sender, which cost a 16 KiB statement 3.4% (lab P13). Later packets of a
+/// long message go to the task, so its sender prepares the next one meanwhile:
+/// all written inline, a streamed 1 MiB `nvarchar` insert lost its 4-7% gain over
+/// MARS off. Even the first four cost a sender whose own thread is busy encoding
+/// about 1% (P13: that insert +1.4%, a 2,000-row parameter array +0.8%). A packet
+/// that suspended for the peer's credit is written inline anyway, and so is the
+/// one after it: SQL Server grants credit two packets per `ACK`
+/// (`docs/protocols/spec-ambiguities.md`, `MC-SMP 3.1.3.1`), and a sender that
+/// waits for it has nothing to overlap with the task's write.
+const SMP_INLINE_PACKETS: u32 = crate::connection::transport::smp::INITIAL_SMP_WINDOW;
+
+/// How an `[MC-SMP]` session that a request used is settled before it is cached
+/// again, decided from transport facts alone, so it also works once the parser
+/// state that read the response is gone. Closing a session with `FIN` while its
+/// request may still run on the server puts the server session in the kill state
+/// (`docs/protocols/spec-ambiguities.md`, `MC-SMP 3.1.4.4`), so no kind but
+/// `Close` ends one.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SmpSettlement {
+    /// Nothing outstanding: the session can be cached as it is.
+    Clean,
+    /// The response was fully received but not all of it read: discarded locally.
+    Discard,
+    /// Not reusable, but no request of it can still be running: closing is safe.
+    Close,
+    /// The server closed the session (`MC-SMP 3.1.5.1.3`) after its response
+    /// was read whole: nothing is outstanding or skipped, and the session is
+    /// closed rather than cached.
+    Ended,
+    /// The response's final DONE, or an ATTENTION's acknowledgement, was read;
+    /// only packets framing it remain.
+    Tail,
+    /// A message is partly sent, or was withdrawn and its DONE_ERROR is owed.
+    Withdrawal,
+    /// A request may still be running: cancelled with ATTENTION.
+    Attention,
+    /// A request may still be running and the session cannot be settled (an
+    /// ATTENTION is already outstanding, or the transport already failed), or
+    /// the peer closed the session with `FIN` before a withdrawal's plain
+    /// `DONE_ERROR` was validated so shared connection state is unknown.
+    Unsettleable,
+}
+
+impl SmpSettlement {
+    /// Response data, which may change the environment or session state, is
+    /// skipped unread.
+    #[allow(dead_code)]
+    pub(crate) fn skips_response(self) -> bool {
+        matches!(self, Self::Discard | Self::Close | Self::Attention)
+    }
+}
+
+/// The message that ends an unparsed drain (see `NetworkTransport::drain_unparsed`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UnparsedEnd {
+    /// The end of a response whose final DONE was already read.
+    FramingTail,
+    /// As [`Self::FramingTail`], after an ATTENTION's acknowledgement, which only
+    /// the waiting future holds until it is read: dropping this drain loses what
+    /// the acknowledgement settled, such as a rollback, so it ends the session
+    /// even before a packet is consumed.
+    AckTail,
+    /// The answer to a withdrawn message (see [`answers_withdrawal`]).
+    Withdrawal,
+    /// The acknowledgement of an ATTENTION.
+    AttentionAck,
+}
+
+/// A DONE-family token's length (`MS-TDS 2.2.7.6`).
+pub(super) const DONE_TOKEN_LEN: usize = 13;
+
+/// Maintains a rolling window of the last `DONE_TOKEN_LEN` payload bytes.
+fn push_trailing_bytes(last: &mut [u8; DONE_TOKEN_LEN], last_len: &mut usize, bytes: &[u8]) {
+    if bytes.len() >= DONE_TOKEN_LEN {
+        last.copy_from_slice(&bytes[bytes.len() - DONE_TOKEN_LEN..]);
+        *last_len = DONE_TOKEN_LEN;
+    } else if !bytes.is_empty() {
+        let keep = (DONE_TOKEN_LEN - bytes.len()).min(*last_len);
+        last.copy_within(*last_len - keep..*last_len, 0);
+        last[keep..keep + bytes.len()].copy_from_slice(bytes);
+        *last_len = keep + bytes.len();
+    }
+}
+
+/// Decodes the status flags of a 13-byte DONE-family token (`MS-TDS 2.2.7.6`)
+/// sitting at the end of `bytes`, if `bytes` ends with one.
+fn trailing_done_status(bytes: &[u8]) -> Option<DoneStatus> {
+    let tail = bytes
+        .len()
+        .checked_sub(DONE_TOKEN_LEN)
+        .map(|i| &bytes[i..])?;
+    if [
+        TokenType::Done as u8,
+        TokenType::DoneProc as u8,
+        TokenType::DoneInProc as u8,
+    ]
+    .contains(&tail[0])
+    {
+        Some(DoneStatus::from(u16::from_le_bytes([tail[1], tail[2]])))
+    } else {
+        None
+    }
+}
+
+/// Walks unframed TDS tabular packets across discontiguous inbound chunks
+/// (without allocating) and checks whether any complete `EOM` message ends in
+/// a 13-byte `DONE`-family token carrying `DONE_SRVERROR` (`MS-TDS 2.2.7.6`).
+struct UnframedTdsServerErrorScanner {
+    header: [u8; PacketWriter::PACKET_HEADER_SIZE],
+    header_len: usize,
+    payload_remaining: usize,
+    packet_eom: bool,
+    last: [u8; DONE_TOKEN_LEN],
+    last_len: usize,
+    found: bool,
+    malformed: bool,
+}
+
+impl UnframedTdsServerErrorScanner {
+    fn new(prior_non_eom_payload: &[u8]) -> Self {
+        let mut scanner = Self {
+            header: [0u8; PacketWriter::PACKET_HEADER_SIZE],
+            header_len: 0,
+            payload_remaining: 0,
+            packet_eom: false,
+            last: [0u8; DONE_TOKEN_LEN],
+            last_len: 0,
+            found: false,
+            malformed: false,
+        };
+        push_trailing_bytes(
+            &mut scanner.last,
+            &mut scanner.last_len,
+            prior_non_eom_payload,
+        );
+        scanner
+    }
+
+    fn check_eom(&mut self) {
+        if trailing_done_status(&self.last[..self.last_len])
+            .is_some_and(|status| status.contains(DoneStatus::SERVER_ERROR))
+        {
+            self.found = true;
+        }
+        self.last_len = 0;
+    }
+
+    fn feed(&mut self, mut chunk: &[u8]) {
+        if self.found || self.malformed {
+            return;
+        }
+        while !chunk.is_empty() {
+            if self.payload_remaining == 0 {
+                let need = PacketWriter::PACKET_HEADER_SIZE - self.header_len;
+                let take = chunk.len().min(need);
+                self.header[self.header_len..self.header_len + take]
+                    .copy_from_slice(&chunk[..take]);
+                self.header_len += take;
+                chunk = &chunk[take..];
+                if self.header_len < PacketWriter::PACKET_HEADER_SIZE {
+                    break;
+                }
+                let pkt_type = self.header[0];
+                let is_eom = self.header[1] & PacketStatusFlags::Eom as u8 != 0;
+                let pkt_len = usize::from(u16::from_be_bytes([self.header[2], self.header[3]]));
+                if pkt_type != PacketType::TabularResult as u8
+                    || pkt_len < PacketWriter::PACKET_HEADER_SIZE
+                    || (pkt_len == PacketWriter::PACKET_HEADER_SIZE && !is_eom)
+                {
+                    self.malformed = true;
+                    return;
+                }
+                self.header_len = 0;
+                self.packet_eom = is_eom;
+                self.payload_remaining = pkt_len - PacketWriter::PACKET_HEADER_SIZE;
+                if self.payload_remaining == 0 {
+                    self.check_eom();
+                    if self.found {
+                        return;
+                    }
+                }
+                continue;
+            }
+            let take = chunk.len().min(self.payload_remaining);
+            push_trailing_bytes(&mut self.last, &mut self.last_len, &chunk[..take]);
+            chunk = &chunk[take..];
+            self.payload_remaining -= take;
+            if self.payload_remaining == 0 && self.packet_eom {
+                self.check_eom();
+                if self.found {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Whether `settlement` retains a fatal server error (`severity >= 20`) or a
+/// `DONE_SRVERROR` token (`docs/protocols/spec-ambiguities.md`, `MS-TDS 2.2.7.6`).
+fn settlement_has_fatal_error(settlement: &AttentionSettlement) -> bool {
+    settlement.tokens.iter().any(|token| match token {
+        Tokens::Done(done) | Tokens::DoneProc(done) | Tokens::DoneInProc(done) => {
+            done.status.contains(DoneStatus::SERVER_ERROR)
+        }
+        Tokens::Error(err) => err.severity >= crate::connection::tds_client::FATAL_ERROR_SEVERITY,
+        _ => false,
+    })
+}
+
+/// Whether `message`, a whole response, answers a message withdrawn with
+/// `EOM | IGNORE`: a DONE with DONE_ERROR and without MORE, ATTN or SRVERROR,
+/// which shows the server discarded the message and any reset it carried
+/// (`MS-TDS 2.2.1.7`), preceded by nothing but INFO tokens (`MS-TDS 2.2.7.13`).
+/// The spec promises the DONE alone; SQL Server first reports a withdrawn bulk
+/// load's statement as terminated (`docs/protocols/spec-ambiguities.md`,
+/// `MS-TDS 2.2.1.7`).
+fn answers_withdrawal(message: &[u8]) -> bool {
+    let mut rest = message;
+    while rest.first() == Some(&(TokenType::Info as u8)) {
+        let Some(&[low, high]) = rest.get(1..3) else {
+            return false;
+        };
+        let Some(next) = rest.get(3 + usize::from(u16::from_le_bytes([low, high]))..) else {
+            return false;
+        };
+        rest = next;
+    }
+    rest.len() == DONE_TOKEN_LEN && rest[0] == TokenType::Done as u8 && {
+        let status = DoneStatus::from(u16::from_le_bytes([rest[1], rest[2]]));
+        status.contains(DoneStatus::ERROR)
+            && !status.intersects(DoneStatus::MORE | DoneStatus::ATTN | DoneStatus::SERVER_ERROR)
+    }
+}
+
+impl NetworkTransport {
+    /// Writes one TDS packet over an `[MC-SMP]` session, checking `deadline`
+    /// again as the frame commits: credit granted after it sends nothing, which
+    /// `timeout_at` alone, polling its future first, would not prevent.
+    pub(super) async fn send_smp_until(
+        &mut self,
+        data: &[u8],
+        deadline: Option<Instant>,
+    ) -> TdsResult<()> {
+        if self.known_dead {
+            return Err(crate::error::Error::ConnectionClosed(
+                "Cannot send: connection or session is closed or broken".to_string(),
+            ));
+        }
+        if self.attention_outstanding() {
+            self.set_known_dead();
+            return Err(crate::error::Error::ConnectionClosed(
+                "Cannot send: an earlier ATTENTION is still unacknowledged on this SMP session"
+                    .to_string(),
+            ));
+        }
+        // A FIN the server sent while another session's response streamed may
+        // still be unread. A request then reaches a session the server closed,
+        // which ignores it (MC-SMP 3.1.5.1.1, FIN SENT), and its response read
+        // finds the FIN: the outcome a FIN in flight has with eager reads.
+        self.frame_previous_response(data).await?;
+        let Some(TransportIo::Smp(smp)) = self.stream.as_mut() else {
+            return Err(crate::error::Error::ConnectionClosed(
+                "Cannot send: connection has been closed".to_string(),
+            ));
+        };
+        let SmpTransportIo {
+            session,
+            on_reset_enqueued,
+            ..
+        } = smp.as_mut();
+        let packet = CommittedPacket::from_bytes(data);
+        let inline = packet.is_eom
+            || self.smp_request.sent_packets < SMP_INLINE_PACKETS
+            || self.smp_request.window_bound;
+        let hook = if packet.carries_reset {
+            on_reset_enqueued.clone()
+        } else {
+            None
+        };
+        let session: &SmpSession = session;
+        // A new request's first packet: response data queued meanwhile
+        // would be read as its response (see `frame_previous_response`).
+        let message_start =
+            !self.smp_request.mid_message && packet.packet_type != PacketType::Attention as u8;
+        let before = (self.smp_request, self.reset_dispatched);
+        let reset_dispatched = &mut self.reset_dispatched;
+        let request = &mut self.smp_request;
+        let res = session
+            .send_data_gated(
+                data,
+                deadline,
+                None,
+                SendOptions {
+                    // The response cannot start before the EOM packet, so only it
+                    // waits for the wire; a failed earlier write kills the
+                    // transport, which this EOM send or the next read reports. A
+                    // request's first packet waits too, as the driver may still
+                    // refuse it when it stamps it.
+                    await_write: message_start || packet.is_eom,
+                    inline,
+                    require_drained: message_start,
+                },
+                || {
+                    request.record_packet_committed(
+                        packet,
+                        reset_dispatched,
+                        session,
+                        hook.as_ref(),
+                    );
+                },
+            )
+            .await;
+        match res {
+            Ok(waited_for_peer) => {
+                self.smp_request.window_bound = waited_for_peer && !packet.is_eom;
+                Ok(())
+            }
+            Err(err) => {
+                // A refused request start is rolled back while the shared
+                // connection is alive (a shared failure reports the same error
+                // kinds but keeps its facts); the reset hook's call is not
+                // undone, and a sender dropped once queued stays recorded as
+                // sent. Any closed or refused send marks this transport dead; a
+                // pre-commit deadline expiry leaves a healthy session alive.
+                let refused = message_start
+                    && !session.is_dead()
+                    && matches!(
+                        err,
+                        crate::error::Error::ProtocolError(_)
+                            | crate::error::Error::ConnectionClosed(_)
+                    );
+                if refused {
+                    (self.smp_request, self.reset_dispatched) = before;
+                    self.smp_request.send_committed = false;
+                }
+                if session.is_dead()
+                    || refused
+                    || matches!(err, crate::error::Error::ConnectionClosed(_))
+                {
+                    self.set_known_dead();
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Captures the negotiated transport metadata needed to create sibling
+    /// [`NetworkTransport`] instances over `[MC-SMP]` sessions.
+    #[allow(dead_code)]
+    pub(crate) fn smp_transport_template(&self) -> SmpTransportTemplate {
+        SmpTransportTemplate {
+            encryption: self.encryption,
+            packet_size: self.packet_size,
+            server_spid: self.server_spid,
+            encryption_setting: self.encryption_setting,
+            use_tds74_tls_wrapping: self.use_tds74_tls_wrapping,
+            column_encryption_supported: self.column_encryption_supported,
+            data_classification_version: self.data_classification_version,
+        }
+    }
+
+    /// Extracts the raw post-login [`Stream`] so
+    /// [`SmpMultiplexer`](crate::connection::transport::smp::SmpMultiplexer)
+    /// can take exclusive ownership of it when activating MARS.
+    ///
+    /// The multiplexer reads frames from the stream's next byte, so bytes the
+    /// transport already read past the login response would be lost to it.
+    #[allow(dead_code)]
+    pub(crate) fn take_raw_stream(&mut self) -> TdsResult<Box<dyn Stream>> {
+        if self.tds_read_buffer.pending_bytes > 0
+            || self.tds_read_buffer.get_remaining_byte_count() > 0
+        {
+            return Err(crate::error::Error::ProtocolError(
+                "The server sent data after the login response; MARS cannot start".to_string(),
+            ));
+        }
+        match self.stream.take() {
+            Some(TransportIo::Direct(shared)) => shared.into_inner(),
+            Some(TransportIo::Smp(smp)) => {
+                self.stream = Some(TransportIo::Smp(smp));
+                Err(crate::error::Error::ImplementationError(
+                    "Cannot extract raw stream: transport is already in SMP mode".to_string(),
+                ))
+            }
+            None => Err(crate::error::Error::ConnectionClosed(
+                "Cannot activate SMP: transport stream is closed".to_string(),
+            )),
+        }
+    }
+
+    /// Wraps a logical [`SmpSession`] into a [`NetworkTransport`] sharing the
+    /// connection's negotiated settings.
+    #[allow(dead_code)]
+    pub(crate) fn from_smp_session(session: SmpSession, template: &SmpTransportTemplate) -> Self {
+        debug!(
+            sid = session.sid(),
+            "Created NetworkTransport over SMP session"
+        );
+        Self::from_parts(
+            Some(TransportIo::Smp(Box::new(SmpTransportIo {
+                session: Arc::new(session),
+                pending: bytes::Bytes::new(),
+                pending_offset: 0,
+                on_reset_enqueued: None,
+                unended_packets: 0,
+            }))),
+            None,
+            template,
+            template.packet_size as usize,
+        )
+    }
+
+    /// Builds a parked [`NetworkTransport`] carrying negotiated metadata without
+    /// an active stream, used by the primary MARS `TdsClient` while idle so
+    /// cached `[MC-SMP]` sessions remain in the session cache.
+    ///
+    /// Nothing is read through a parked transport, so its read buffer starts
+    /// empty; `reset_reader` sizes it on first use. A parked placeholder is built
+    /// on every MARS session release.
+    #[allow(dead_code)]
+    pub(crate) fn from_smp_template_parked(template: &SmpTransportTemplate) -> Self {
+        Self::from_parts(None, None, template, 0)
+    }
+
+    /// Installs a hook called immediately when an SMP packet carrying
+    /// `RESETCONNECTION`/`RESETCONNECTIONSKIPTRAN` is committed to `SmpDriver`:
+    /// queued, not necessarily written (see `SmpTransportIo::on_reset_enqueued`).
+    #[allow(dead_code)]
+    pub(crate) fn set_on_reset_enqueued(&mut self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        if let Some(TransportIo::Smp(smp)) = self.stream.as_mut() {
+            smp.on_reset_enqueued = hook;
+        }
+    }
+
+    /// Drops a reset armed on this transport and the record of one dispatched.
+    /// A MARS reset is armed per request by its carrier guard, so a cached
+    /// session must not keep one for whichever request checks it out next.
+    #[allow(dead_code)]
+    pub(crate) fn clear_reset_arm(&mut self) {
+        self.pending_reset = ResetConnectionMode::None;
+        self.reset_dispatched = false;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn smp_response_owed(&self) -> bool {
+        self.smp_request.response_owed
+    }
+
+    /// Arms (or disarms) promotion of `awaiting_bulk_load` when the next
+    /// non-ignored EOM packet commits to `SmpDriver`.
+    #[allow(dead_code)]
+    pub(crate) fn set_pending_bulk_load_preamble(&mut self, pending: bool) {
+        self.smp_request.pending_bulk_load_preamble = pending;
+    }
+
+    /// Clears `awaiting_bulk_load` once the server has confirmed rejection of
+    /// the `INSERT BULK` preamble (a complete `SqlServerError` through final
+    /// `DONE`).
+    #[allow(dead_code)]
+    pub(crate) fn clear_awaiting_bulk_load(&mut self) {
+        self.smp_request.awaiting_bulk_load = false;
+    }
+
+    /// True when an `INSERT BULK` preamble committed to the wire and the
+    /// bulk-load obligation has not yet been cleared by a `BulkLoad` packet,
+    /// confirmed rejection, or `ATTENTION` acknowledgement.
+    #[allow(dead_code)]
+    pub(crate) fn awaiting_bulk_load(&self) -> bool {
+        self.smp_request.awaiting_bulk_load
+    }
+
+    /// The server waits for the bulk data an INSERT BULK preamble announced; any
+    /// other request on the session would fail, so it is cancelled first.
+    #[cfg(test)]
+    pub(crate) fn note_awaiting_bulk_load(&mut self) {
+        self.smp_request.awaiting_bulk_load = true;
+    }
+
+    pub(super) fn smp_session(&self) -> Option<&SmpSession> {
+        match self.stream.as_ref() {
+            Some(TransportIo::Smp(smp)) => Some(smp.session.as_ref()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn attention_outstanding(&self) -> bool {
+        self.smp_session()
+            .is_some_and(SmpSession::attention_outstanding)
+    }
+
+    /// An ATTENTION's acknowledgement was read: the request it cancelled is over,
+    /// a bulk load it cancelled included, and so is its response, whichever
+    /// DONE-family token acknowledged it: `MS-TDS 2.2.7.6` defines ATTN on DONE,
+    /// but DONEPROC and DONEINPROC are accepted too. The parser records the end
+    /// only for a DONE or DONEPROC that would end an ordinary response.
+    pub(super) fn note_attention_acknowledged(&mut self) {
+        if let Some(session) = self.smp_session() {
+            session.set_attention_outstanding(false);
+        }
+        self.smp_request.awaiting_bulk_load = false;
+        self.smp_request.response_done = true;
+    }
+
+    /// A request on this `[MC-SMP]` session may still be running on the server,
+    /// which a `FIN` would put in the kill state (`docs/protocols/spec-ambiguities.md`,
+    /// `MC-SMP 3.1.4.4`): part of a message is sent, a response is owed whose
+    /// final DONE, or an ATTENTION's acknowledgement, was not read, bulk data is
+    /// awaited, or an ATTENTION is unacknowledged.
+    fn smp_request_may_be_active(&self) -> bool {
+        self.smp_request.mid_message
+            || (self.smp_request.response_owed && !self.smp_request.response_done)
+            || self.smp_request.awaiting_bulk_load
+            || self.attention_outstanding()
+    }
+
+    /// Whether `tds_read_buffer` holds unread bytes of an already-complete
+    /// (`EOM`) response whose trailing 13-byte `DONE`-family token carries
+    /// `DONE_SRVERROR`.
+    fn unread_complete_message_has_server_error(&self) -> bool {
+        self.tds_read_buffer.end_of_message
+            && self.tds_read_buffer.get_remaining_byte_count() > 0
+            && trailing_done_status(
+                &self.tds_read_buffer.working_buffer[..self.tds_read_buffer.buffer_length],
+            )
+            .is_some_and(|status| status.contains(DoneStatus::SERVER_ERROR))
+    }
+
+    /// When the peer already closed this `[MC-SMP]` session (`FinReceived`),
+    /// checks whether any unframed complete `EOM` response still sitting in
+    /// `tds_read_buffer.pending_bytes`, `smp.pending`, or the session's
+    /// receive queue ends in `DONE_SRVERROR`. SQL Server sends `SMUX_FIN`
+    /// immediately after a fatal reply, so teardown and settlement often run
+    /// before those queued frames are copied into `tds_read_buffer`.
+    fn unframed_fin_message_has_server_error(&self) -> bool {
+        let Some(TransportIo::Smp(smp)) = self.stream.as_ref() else {
+            return false;
+        };
+        smp.session
+            .inspect_fin_recv_queue(|recv_queue| {
+                let seed = if !self.tds_read_buffer.end_of_message
+                    && self.tds_read_buffer.buffer_length > 0
+                {
+                    &self.tds_read_buffer.working_buffer[..self.tds_read_buffer.buffer_length]
+                } else {
+                    &[]
+                };
+                let mut scanner = UnframedTdsServerErrorScanner::new(seed);
+                if self.tds_read_buffer.pending_bytes > 0 {
+                    let start = self.tds_read_buffer.pending_bytes_offset;
+                    let end = start + self.tds_read_buffer.pending_bytes;
+                    scanner.feed(&self.tds_read_buffer.working_buffer[start..end]);
+                }
+                if smp.pending_offset < smp.pending.len() {
+                    scanner.feed(&smp.pending[smp.pending_offset..]);
+                }
+                for frame in recv_queue {
+                    scanner.feed(frame);
+                    if scanner.found || scanner.malformed {
+                        break;
+                    }
+                }
+                scanner.found
+            })
+            .unwrap_or(false)
+    }
+
+    /// Whether unread buffered or queued state on this transport carries a
+    /// fatal server error (`DONE_SRVERROR` at the end of a complete response
+    /// in `tds_read_buffer` or queued before `SMUX_FIN`, or a fatal
+    /// `ERROR`/`DONE_SRVERROR` retained in an unapplied `attention_settlement`).
+    fn unread_has_fatal_error(&self) -> bool {
+        self.unread_complete_message_has_server_error()
+            || self
+                .attention_settlement
+                .as_deref()
+                .is_some_and(settlement_has_fatal_error)
+            || self.unframed_fin_message_has_server_error()
+    }
+
+    fn retire_for_fatal_error(session: &SmpSession) {
+        if session.is_dead() {
+            debug!(
+                sid = session.sid(),
+                "Marking a failed MARS connection retired: server reported a fatal session error"
+            );
+        } else {
+            warn!(
+                sid = session.sid(),
+                "Retiring the MARS connection: server reported a fatal session error"
+            );
+        }
+        session.retire_connection();
+    }
+
+    /// Ends the connection instead of leaving a live `[MC-SMP]` session whose
+    /// request may still be running to a `FIN` or to a later release, logging
+    /// `cause`. This is the backstop for every path that drops, closes or fails
+    /// such a session without settling it; the connection would fail on its next
+    /// request otherwise. It also retires the connection, whatever the session's
+    /// state, while a withdrawal's answer is owed (its plain `DONE_ERROR` was
+    /// never validated, so connection-wide state is unknown), or when unread
+    /// state holds a fatal server error / `DONE_SRVERROR`.
+    ///
+    /// A connection that already failed is marked retired too: its failure hook
+    /// may not have decided yet whether it recovers, and the request releases its
+    /// admission once the session is gone.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn retire_if_request_may_be_active(&self, cause: &str) {
+        let Some(session) = self.smp_session() else {
+            return;
+        };
+        if self.unread_has_fatal_error() {
+            Self::retire_for_fatal_error(session);
+            return;
+        }
+        let unvalidated_withdrawal = self.smp_request.withdrawal_owed;
+        if !unvalidated_withdrawal
+            && (session.state() != SmpSessionState::Established
+                || !self.smp_request_may_be_active())
+        {
+            return;
+        }
+        if session.is_dead() {
+            debug!(
+                sid = session.sid(),
+                "Marking a failed MARS connection retired: a session whose request may still \
+                 run or whose withdrawal was not validated {cause}"
+            );
+        } else {
+            warn!(
+                sid = session.sid(),
+                "Retiring the MARS connection: a session whose request may still run or whose \
+                 withdrawal was not validated {cause}"
+            );
+        }
+        session.retire_connection();
+    }
+
+    /// Marks this transport dead and, on `[MC-SMP]`, retires the shared
+    /// physical connection immediately (as after a class-20+ `ERROR` or
+    /// `DONE_SRVERROR`: SQL Server kills the whole MARS connection, taking up
+    /// to ~2 s when a sibling is blocked mid-result).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn mark_connection_broken(&mut self) {
+        self.smp_request.ended_cleanly = false;
+        if let Some(session) = self.smp_session() {
+            Self::retire_for_fatal_error(session);
+        }
+        self.known_dead = true;
+    }
+
+    /// Marks this transport dead. A `[MC-SMP]` session whose request may still
+    /// run can then never be settled, and releasing it would retire the
+    /// connection (`SmpSettlement::Unsettleable`), so it is retired now: the
+    /// request's caller may hold that release off while the other sessions wait
+    /// on a connection that may be stalled. SqlClient likewise breaks the
+    /// connection when an attention goes unacknowledged.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn set_known_dead(&mut self) {
+        if !std::mem::replace(&mut self.known_dead, true) {
+            self.retire_if_request_may_be_active("failed before it was settled");
+        }
+    }
+
+    /// Cached, socket-free liveness: true once this transport was marked dead
+    /// locally or its shared `[MC-SMP]` multiplexer observed failure/retirement.
+    pub(super) fn is_known_dead_cached(&self) -> bool {
+        self.known_dead
+            || match &self.stream {
+                Some(TransportIo::Smp(smp)) => smp.session.is_dead(),
+                _ => false,
+            }
+    }
+
+    /// How this `[MC-SMP]` session is settled before it is cached again; see
+    /// [`SmpSettlement`].
+    #[allow(dead_code)]
+    pub(crate) fn smp_settlement(&self) -> SmpSettlement {
+        let Some(session) = self.smp_session() else {
+            return SmpSettlement::Close;
+        };
+        if session.is_dead() {
+            return SmpSettlement::Close;
+        }
+        match session.state() {
+            SmpSessionState::Established => self.open_session_settlement(session),
+            // Closed by the server (MC-SMP 3.1.5.1.3), so nothing of it can still
+            // run. A response read whole skips nothing; the packets framing its
+            // final DONE were queued before the FIN, and the tail read checks them.
+            SmpSessionState::FinReceived => match self.open_session_settlement(session) {
+                SmpSettlement::Clean if session.ended_by_peer() => SmpSettlement::Ended,
+                SmpSettlement::Tail => SmpSettlement::Tail,
+                _ if self.smp_request.withdrawal_owed => SmpSettlement::Unsettleable,
+                SmpSettlement::Close if self.smp_request.ended_cleanly => SmpSettlement::Ended,
+                _ => SmpSettlement::Close,
+            },
+            SmpSessionState::FinSent | SmpSessionState::Closed => SmpSettlement::Close,
+        }
+    }
+
+    /// True when any of the three `[MC-SMP]` inbound byte layers still holds
+    /// unframed payload bytes: `tds_read_buffer.pending_bytes`, the unconsumed
+    /// tail of the current SMP `DATA` payload (`smp.pending`), or a separate
+    /// non-empty `DATA` frame queued in `SmpSessionCore.recv_queue`. Frames the
+    /// multiplexer has read but not yet dispatched to the session are not seen
+    /// here; the next request start is refused over them as it is stamped.
+    pub(super) fn has_unframed_smp_bytes(&self) -> bool {
+        self.tds_read_buffer.pending_bytes > 0
+            || matches!(
+                self.stream.as_ref(),
+                Some(TransportIo::Smp(smp))
+                    if smp.pending_offset < smp.pending.len()
+                        || smp.session.has_queued_recv_bytes()
+            )
+    }
+
+    /// [`Self::smp_settlement`] of a session both sides keep open.
+    fn open_session_settlement(&self, session: &SmpSession) -> SmpSettlement {
+        let unread = self.tds_read_buffer.get_remaining_byte_count() > 0
+            || self.attention_settlement.is_some();
+        let unframed = self.has_unframed_smp_bytes();
+        if !self.smp_request_may_be_active() {
+            // Owed with nothing active means the response's final DONE, or an
+            // ATTENTION's acknowledgement, was read: whatever is unframed is its
+            // framing, which the tail read checks.
+            return if self.known_dead {
+                SmpSettlement::Close
+            } else if self.smp_request.response_owed {
+                SmpSettlement::Tail
+            } else if unframed {
+                SmpSettlement::Close
+            } else if unread {
+                SmpSettlement::Discard
+            } else {
+                SmpSettlement::Clean
+            };
+        }
+        if self.known_dead || session.attention_outstanding() {
+            return SmpSettlement::Unsettleable;
+        }
+        if self.smp_request.mid_message {
+            // No response can be under way for a message the server does not
+            // have whole.
+            return if unread || unframed {
+                SmpSettlement::Unsettleable
+            } else {
+                SmpSettlement::Withdrawal
+            };
+        }
+        if self.smp_request.withdrawal_owed {
+            return SmpSettlement::Withdrawal;
+        }
+        SmpSettlement::Attention
+    }
+
+    /// Returns `true` when this SMP-backed transport is healthy and has no
+    /// unread/pending bytes, response still owed, unsettled attention state, or
+    /// partly sent message, so it can safely be returned to the MARS session
+    /// cache.
+    #[allow(dead_code)]
+    pub(crate) fn is_smp_clean(&self) -> bool {
+        self.smp_settlement() == SmpSettlement::Clean
+    }
+
+    /// Receive-window growth this transport's `[MC-SMP]` session holds, in
+    /// packets; `0` without one.
+    #[allow(dead_code)]
+    pub(crate) fn smp_granted_growth(&self) -> u32 {
+        match self.stream.as_ref() {
+            Some(TransportIo::Smp(smp)) => smp.session.granted_growth(),
+            _ => 0,
+        }
+    }
+
+    /// Frees this transport's `[MC-SMP]` receive arena before the session idles
+    /// in the MARS session cache.
+    #[allow(dead_code)]
+    pub(crate) fn release_smp_recv_arena(&self) {
+        if let Some(TransportIo::Smp(smp)) = self.stream.as_ref() {
+            smp.session.release_recv_arena();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tds_read_buffer_remaining_for_test(&self) -> usize {
+        self.tds_read_buffer.get_remaining_byte_count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn smp_recv_arena_capacity(&self) -> Option<usize> {
+        self.smp_session().map(SmpSession::recv_arena_capacity)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn smp_session_for_test(&self) -> &SmpSession {
+        self.smp_session().expect("an [MC-SMP] transport")
+    }
+
+    /// The server closed this transport's `[MC-SMP]` session. While a response
+    /// streams on the connection nobody may be reading its stream, so this first
+    /// dispatches what arrived.
+    #[cfg(any(test, feature = "test-util"))]
+    #[allow(dead_code)]
+    pub(crate) fn smp_closed_by_server(&self) -> bool {
+        self.smp_session().is_some_and(|session| {
+            session.dispatch_received();
+            session.state() == SmpSessionState::FinReceived
+        })
+    }
+
+    /// Clones the out-of-band attention sender handle (Direct stream or SMP session).
+    pub(super) fn attention_sender(&self) -> Option<AttentionSender> {
+        match self.stream.as_ref()? {
+            TransportIo::Direct(shared) => Some(AttentionSender::Direct(shared.clone())),
+            TransportIo::Smp(smp) => Some(AttentionSender::Smp(Arc::clone(&smp.session))),
+        }
+    }
+
+    /// Settles this `[MC-SMP]` session by its [`SmpSettlement`] using transport
+    /// facts alone, all within `deadline`, so it is clean afterwards. Fails, and
+    /// marks the transport known-dead, when it cannot be settled (including when
+    /// a peer `FIN` or trailing unframed bytes observed during the drain leave
+    /// the session non-reusable). After a failed or dropped settlement
+    /// (including peer `FIN` while a withdrawal packet still waits for send
+    /// credit), callers must re-read [`Self::smp_settlement`]: `Ended` means
+    /// the peer closed cleanly with no response data skipped, `Close` reports
+    /// [`SmpSettlement::skips_response`] so shared state is invalidated, and
+    /// `Unsettleable` retires the shared connection (on the next settle, close,
+    /// abort, or drop).
+    #[allow(dead_code)]
+    pub(crate) async fn settle_smp_session(&mut self, deadline: Instant) -> TdsResult<()> {
+        let initial = self.smp_settlement();
+        let unread_fatal = self.unread_has_fatal_error();
+        // Kept for a client that is gone; settling discards them unread.
+        let discarded_attention_settlement = self.attention_settlement.take().is_some();
+        if unread_fatal {
+            self.mark_connection_broken();
+            self.tds_read_buffer.reset_to_length(0);
+            return Err(crate::error::Error::ConnectionClosed(
+                "The MARS session cannot be settled".to_string(),
+            ));
+        }
+        let result = match initial {
+            SmpSettlement::Clean => Ok(()),
+            SmpSettlement::Discard => {
+                self.discard_unread();
+                Ok(())
+            }
+            SmpSettlement::Tail => {
+                self.drain_unparsed(deadline, UnparsedEnd::FramingTail)
+                    .await
+            }
+            SmpSettlement::Withdrawal => self.withdraw_unparsed(deadline).await,
+            SmpSettlement::Attention => self.cancel_unparsed(deadline).await,
+            SmpSettlement::Close | SmpSettlement::Ended | SmpSettlement::Unsettleable => {
+                Err(crate::error::Error::ConnectionClosed(
+                    "The MARS session cannot be settled".to_string(),
+                ))
+            }
+        };
+        // Reclassify after draining: a peer FIN queued behind the final packet
+        // (or unsolicited trailing bytes) can leave the session `Ended` or
+        // `Close` instead of `Clean`.
+        let post = result.as_ref().ok().map(|()| self.smp_settlement());
+        let result = match post {
+            Some(SmpSettlement::Clean) => Ok(()),
+            Some(_) => Err(crate::error::Error::ConnectionClosed(
+                "The MARS session cannot be settled".to_string(),
+            )),
+            None => result,
+        };
+        if result.is_err() {
+            // Preserve `Ended` (`skips_response() == false`) across
+            // `set_known_dead()` when the peer closed cleanly and settlement
+            // skipped no response tokens (pre-drain `Ended`, or `Clean` /
+            // `Tail` / `Withdrawal` draining cleanly to `Ended`).
+            if !discarded_attention_settlement
+                && !initial.skips_response()
+                && (initial == SmpSettlement::Ended || post == Some(SmpSettlement::Ended))
+            {
+                self.smp_request.ended_cleanly = true;
+            }
+            self.set_known_dead();
+        }
+        result
+    }
+
+    /// Discards the unread rest of a response whose final packet was read
+    /// ([`SmpSettlement::Discard`]).
+    ///
+    /// Inspects any complete-response trailing `DONE` or unapplied
+    /// `attention_settlement` before clearing, retiring the shared `[MC-SMP]`
+    /// connection if a fatal server error or `DONE_SRVERROR` was unread.
+    #[allow(dead_code)]
+    pub(crate) fn discard_unread(&mut self) {
+        let fatal = self.unread_has_fatal_error();
+        self.tds_read_buffer.reset_to_length(0);
+        self.attention_settlement = None;
+        if fatal {
+            self.mark_connection_broken();
+        }
+    }
+
+    /// Tokens an ATTENTION drain kept for its client that no client applied:
+    /// settling the session discards them unread.
+    #[allow(dead_code)]
+    pub(crate) fn has_unapplied_attention_settlement(&self) -> bool {
+        self.attention_settlement.is_some()
+    }
+
+    /// Before a message starts on an `[MC-SMP]` session, reads the packets
+    /// still framing the previous response whose final DONE was read (otherwise
+    /// their EOM would be taken for the new response). Rejects stale unframed
+    /// bytes behind the previous EOM (marking the transport dead) and unread
+    /// framed bytes or unapplied attention settlement tokens still buffered
+    /// locally (without killing it). The send re-checks inbound queues at
+    /// credit reservation and at stamping (see
+    /// [`crate::connection::transport::smp::io::holds_payload_for`] for what
+    /// passes unseen); a send dropped once queued does not hear a refusal at
+    /// the stamp and is settled as a request that went out. An `ATTENTION`,
+    /// which may cut into a response, is exempt.
+    async fn frame_previous_response(&mut self, data: &[u8]) -> TdsResult<()> {
+        if self.smp_request.mid_message || data.first() == Some(&(PacketType::Attention as u8)) {
+            return Ok(());
+        }
+        if self.smp_request.response_owed {
+            if !self.smp_request.response_done {
+                return Err(crate::error::Error::ImplementationError(
+                    "A request was sent on a MARS session still owed the previous response"
+                        .to_string(),
+                ));
+            }
+            // Cold path (previous response ended in a non-EOM packet); boxing
+            // keeps `drain_unparsed` state out of every normal SMP send future.
+            Box::pin(self.read_framing_tail()).await?;
+        }
+        if self.has_unframed_smp_bytes() {
+            self.set_known_dead();
+            return Err(crate::error::Error::ProtocolError(
+                "Response data followed the previous response's end of message".to_string(),
+            ));
+        }
+        if self.tds_read_buffer.get_remaining_byte_count() > 0
+            || self.attention_settlement.is_some()
+        {
+            return Err(crate::error::Error::ImplementationError(
+                "A request was sent on a MARS session with unread response data".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Reads the packets still framing a response whose final DONE was read
+    /// (`SmpSettlement::Tail`); a no-op for any other session state. Until they
+    /// arrive the server counts the request as pending. Unlike
+    /// [`Self::settle_smp_session`], a peer `FIN` queued behind the framing
+    /// leaves the session `SmpSettlement::Ended` without failing the tail read.
+    #[allow(dead_code)]
+    pub(crate) async fn read_response_tail(&mut self) -> TdsResult<()> {
+        if self.smp_settlement() != SmpSettlement::Tail {
+            return Ok(());
+        }
+        self.read_framing_tail().await
+    }
+
+    /// Reads a response's framing tail within the attention timeout: the
+    /// request's outcome is already known, so its own deadline does not apply.
+    async fn read_framing_tail(&mut self) -> TdsResult<()> {
+        let deadline = Instant::now() + Duration::from_secs(ATTENTION_TIMEOUT_SECONDS);
+        let framed = self
+            .drain_unparsed(deadline, UnparsedEnd::FramingTail)
+            .await
+            .and_then(|()| {
+                if self.has_unframed_smp_bytes() {
+                    Err(crate::error::Error::ProtocolError(
+                        "Response data followed a response's final DONE".to_string(),
+                    ))
+                } else {
+                    Ok(())
+                }
+            });
+        if framed.is_err() {
+            self.set_known_dead();
+        }
+        framed
+    }
+
+    /// Ends a partly sent message, or reads the answer to one already ended, with
+    /// `EOM | IGNORE` (`MS-TDS 2.2.1.7`).
+    async fn withdraw_unparsed(&mut self, deadline: Instant) -> TdsResult<()> {
+        if self.smp_request.mid_message {
+            // A last packet may be shorter than the packet size, so one with no
+            // payload is well formed (MS-TDS 2.2.3.1.3); its PacketID is ignored
+            // (2.2.3.1.5). The reset bit belongs to a first packet only.
+            let terminator = PacketWriter::header_bytes(
+                self.smp_request.partial_type,
+                PacketWriter::PACKET_HEADER_SIZE,
+                self.smp_request.partial_next_id,
+                true,
+                true,
+                ResetConnectionMode::None,
+            );
+            self.send_settling(&terminator, deadline, "sending the withdrawal packet")
+                .await?;
+        }
+        self.drain_unparsed(deadline, UnparsedEnd::Withdrawal).await
+    }
+
+    /// Cancels a request that may still be running with ATTENTION (`MS-TDS
+    /// 2.2.1.7`), whose acknowledgement ends the drain.
+    async fn cancel_unparsed(&mut self, deadline: Instant) -> TdsResult<()> {
+        let attention = PacketWriter::attention_header();
+        self.send_settling(&attention, deadline, "sending the attention packet")
+            .await?;
+        self.drain_unparsed(deadline, UnparsedEnd::AttentionAck)
+            .await
+    }
+
+    /// Sends a settlement's packet by `deadline`, naming `what` timed out. The
+    /// deadline also bounds the frame's write: settlement sends only while a
+    /// request may still be active, whose failed settlement retires the
+    /// connection anyway, as the stall watchdog would.
+    async fn send_settling(&mut self, data: &[u8], deadline: Instant, what: &str) -> TdsResult<()> {
+        match timeout_at(deadline, self.send_smp_until(data, Some(deadline))).await {
+            Ok(Err(TimeoutError(_))) | Err(_) => Err(Self::unparsed_timeout(what)),
+            Ok(sent) => sent,
+        }
+    }
+
+    #[cold]
+    fn unparsed_timeout(what: &str) -> crate::error::Error {
+        crate::error::Error::TimeoutError(TimeoutErrorType::String(format!(
+            "Timed out {what} to settle a MARS session"
+        )))
+    }
+
+    /// Reads whole packets until a message ends the way `end` expects, without
+    /// parsing tokens: every message the server sends ends with a 13-byte
+    /// DONE-family token (`MS-TDS 2.2.7.6`), so its final bytes are enough. A
+    /// withdrawal's answer, which is small, is kept whole and checked by
+    /// [`answers_withdrawal`].
+    ///
+    /// For an ATTENTION, the unread bytes of the current packet are skipped. Its
+    /// acknowledgement is a DONE-family token with ATTN and without MORE, the last
+    /// token of its message (`MS-TDS 2.2.7.6`); all of its bytes arrive after the
+    /// ATTENTION was sent, which no earlier ATTENTION preceded, so it is never
+    /// partly read.
+    pub(super) async fn drain_unparsed(
+        &mut self,
+        deadline: Instant,
+        end: UnparsedEnd,
+    ) -> TdsResult<()> {
+        /// Invalidates the transport if this drain future exits or is dropped
+        /// after consuming a complete packet into local validation state
+        /// (`answer`, `message_len`, or `last`), so a retry cannot accept a
+        /// later EOM packet without the discarded prefix. Starts armed for
+        /// [`UnparsedEnd::AckTail`]. For [`UnparsedEnd::Withdrawal`], also
+        /// retires the shared connection regardless of peer-`FIN` state:
+        /// SQL Server can emit connection-wide state changes (e.g., `ENVCHANGE
+        /// 10` rollback and `SESSIONSTATE`, with or without `ERROR 4002`; see
+        /// `docs/protocols/spec-ambiguities.md`, `MS-TDS 2.2.1.7`), and
+        /// discarding unvalidated withdrawal bytes without retiring would let
+        /// sibling sessions reuse invalidated state (e.g., Msg 3971).
+        struct DrainUnparsedGuard<'a> {
+            transport: &'a mut NetworkTransport,
+            consumed_packet: bool,
+            retire_on_incomplete: bool,
+            completed: bool,
+        }
+        impl Drop for DrainUnparsedGuard<'_> {
+            fn drop(&mut self) {
+                if self.completed {
+                    return;
+                }
+                let peer_closed = self
+                    .transport
+                    .smp_session()
+                    .is_some_and(|session| session.state() != SmpSessionState::Established);
+                if self.retire_on_incomplete
+                    && (self.consumed_packet || peer_closed)
+                    && let Some(session) = self.transport.smp_session()
+                {
+                    warn!(
+                        sid = session.sid(),
+                        "Retiring the MARS connection: an unparsed withdrawal ended \
+                         before a plain DONE_ERROR was validated"
+                    );
+                    session.retire_connection();
+                    self.transport.set_known_dead();
+                } else if self.consumed_packet {
+                    self.transport.set_known_dead();
+                }
+            }
+        }
+
+        // A withdrawal's answer is checked whole; INFO tokens and a DONE stay far
+        // below this.
+        const MAX_WITHDRAWAL_ANSWER: usize = 8 * 1024;
+        if end != UnparsedEnd::AttentionAck && self.tds_read_buffer.get_remaining_byte_count() > 0 {
+            return Err(crate::error::Error::ProtocolError(
+                "A MARS session holds response data where none can be".to_string(),
+            ));
+        }
+        let mut last = [0u8; DONE_TOKEN_LEN];
+        let mut last_len = 0usize;
+        if end == UnparsedEnd::AttentionAck
+            && self.tds_read_buffer.buffer_length > 0
+            && !self.tds_read_buffer.end_of_message
+        {
+            // Keep the trailing bytes of the buffered non-EOM packet so a
+            // `DONE_SRVERROR` split across it and the EOM packet (or followed
+            // by an empty EOM) is still recognized at EOM.
+            let buffered =
+                &self.tds_read_buffer.working_buffer[..self.tds_read_buffer.buffer_length];
+            push_trailing_bytes(&mut last, &mut last_len, buffered);
+        }
+        let mut guard = DrainUnparsedGuard {
+            transport: self,
+            consumed_packet: end == UnparsedEnd::AckTail,
+            retire_on_incomplete: end == UnparsedEnd::Withdrawal,
+            completed: false,
+        };
+        let mut message_len = 0usize;
+        let mut answer = Vec::new();
+        let mut packets = 0u32;
+        loop {
+            // A server that keeps packets ready never parks the read, so neither
+            // the timeout nor other tasks would get a turn otherwise.
+            if Instant::now() >= deadline {
+                return Err(Self::unparsed_timeout("reading the response"));
+            }
+            packets += 1;
+            if packets.is_multiple_of(16) {
+                tokio::task::yield_now().await;
+            }
+            guard.transport.tds_read_buffer.reset_to_length(0);
+            let size = timeout_at(deadline, guard.transport.get_new_tds_packet())
+                .await
+                .map_err(|_| Self::unparsed_timeout("reading the response"))??;
+            guard.consumed_packet = true;
+            let payload = &guard.transport.tds_read_buffer.working_buffer
+                [PacketWriter::PACKET_HEADER_SIZE..size];
+            message_len += payload.len();
+            if end == UnparsedEnd::Withdrawal {
+                if message_len > MAX_WITHDRAWAL_ANSWER {
+                    return Err(crate::error::Error::ProtocolError(
+                        "A withdrawn MARS request was answered with more than a DONE_ERROR"
+                            .to_string(),
+                    ));
+                }
+                answer.extend_from_slice(payload);
+            }
+            push_trailing_bytes(&mut last, &mut last_len, payload);
+            if !guard.transport.tds_read_buffer.end_of_message {
+                continue;
+            }
+            let done = trailing_done_status(&last[..last_len]);
+            let settled = match end {
+                // Nothing may follow the final DONE.
+                UnparsedEnd::FramingTail | UnparsedEnd::AckTail => {
+                    if message_len != 0 {
+                        return Err(crate::error::Error::ProtocolError(
+                            "Response data followed a response's final DONE".to_string(),
+                        ));
+                    }
+                    true
+                }
+                UnparsedEnd::Withdrawal => {
+                    if !answers_withdrawal(&answer) {
+                        return Err(crate::error::Error::ProtocolError(
+                            "A withdrawn MARS request was not answered with a DONE_ERROR"
+                                .to_string(),
+                        ));
+                    }
+                    true
+                }
+                UnparsedEnd::AttentionAck => {
+                    // Require all 13 bytes of DONE(ATTN) to arrive after the
+                    // ATTENTION was sent so bytes seeded from the skipped
+                    // pre-ATTENTION packet cannot spoof an acknowledgement.
+                    let acked = message_len >= DONE_TOKEN_LEN
+                        && done.is_some_and(|status| {
+                            status.contains(DoneStatus::ATTN) && !status.contains(DoneStatus::MORE)
+                        });
+                    if done.is_some_and(|status| status.contains(DoneStatus::SERVER_ERROR)) {
+                        if acked {
+                            guard.transport.note_attention_acknowledged();
+                        }
+                        // SQL Server breaks the whole MARS connection on
+                        // `DONE_SRVERROR` (`docs/protocols/spec-ambiguities.md`,
+                        // `MS-TDS 2.2.7.6`), so retire it immediately instead of
+                        // waiting for an ack or pipe close.
+                        guard.transport.mark_connection_broken();
+                        guard.transport.tds_read_buffer.reset_to_length(0);
+                        guard.completed = true;
+                        return Err(crate::error::Error::ConnectionClosed(
+                            "Server reported DONE_SRVERROR while settling MARS session".to_string(),
+                        ));
+                    }
+                    acked
+                }
+            };
+            if settled {
+                if end == UnparsedEnd::AttentionAck {
+                    guard.transport.note_attention_acknowledged();
+                }
+                guard.transport.tds_read_buffer.reset_to_length(0);
+                guard.completed = true;
+                return Ok(());
+            }
+            last_len = 0;
+            message_len = 0;
+        }
+    }
+
+    #[inline(never)]
+    pub(super) async fn get_new_tds_packet_smp(&mut self) -> TdsResult<usize> {
+        // One outer `poll_fn` gives each poll of this future a single shared
+        // `MAX_INLINE_FRAMES` budget via `poll_new_tds_packet`, and parks any
+        // partial packet on `Pending` so dropping mid-packet loses nothing.
+        let mut read_wait = SmpReadWait::default();
+        poll_fn(|cx| match self.poll_new_tds_packet(cx, true) {
+            Ok(Some(packet_size)) => Poll::Ready(Ok(packet_size)),
+            Ok(None) => {
+                if let Some(TransportIo::Smp(smp)) = self.stream.as_ref() {
+                    read_wait.arm(&smp.session);
+                }
+                Poll::Pending
+            }
+            Err(error) => Poll::Ready(Err(error)),
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tabular_packet(payload: &[u8], end_of_message: bool) -> Vec<u8> {
+        let len = u16::try_from(PacketWriter::PACKET_HEADER_SIZE + payload.len())
+            .expect("test packet length fits u16")
+            .to_be_bytes();
+        let mut pkt = vec![
+            PacketType::TabularResult as u8,
+            u8::from(end_of_message),
+            len[0],
+            len[1],
+            0,
+            0,
+            1,
+            0,
+        ];
+        pkt.extend_from_slice(payload);
+        pkt
+    }
+
+    fn done_bytes(status: u16) -> [u8; DONE_TOKEN_LEN] {
+        let [lo, hi] = status.to_le_bytes();
+        [TokenType::Done as u8, lo, hi, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    }
+
+    #[test]
+    fn unframed_scanner_reassembles_split_header_and_multi_chunk_packets() {
+        let srverr_pkt = tabular_packet(&[b"x".as_slice(), &done_bytes(0x0102)].concat(), true);
+        let err_pkt = tabular_packet(&[b"x".as_slice(), &done_bytes(0x0002)].concat(), true);
+
+        for split in 1..PacketWriter::PACKET_HEADER_SIZE {
+            let mut scanner = UnframedTdsServerErrorScanner::new(&[]);
+            scanner.feed(&srverr_pkt[..split]);
+            assert!(!scanner.found && !scanner.malformed, "pre-split={split}");
+            scanner.feed(&srverr_pkt[split..]);
+            assert!(scanner.found && !scanner.malformed, "srverr split={split}");
+
+            let mut control = UnframedTdsServerErrorScanner::new(&[]);
+            control.feed(&err_pkt[..split]);
+            control.feed(&err_pkt[split..]);
+            assert!(
+                !control.found && !control.malformed,
+                "control split={split}"
+            );
+        }
+
+        // 1-byte-at-a-time streaming across a two-packet (non-EOM + EOM) message.
+        let srverr = done_bytes(0x0102);
+        let multi_pkt = [
+            tabular_packet(&[b"row".as_slice(), &srverr[..5]].concat(), false),
+            tabular_packet(&srverr[5..], true),
+        ]
+        .concat();
+        let mut scanner = UnframedTdsServerErrorScanner::new(&[]);
+        for byte in multi_pkt.chunks(1) {
+            scanner.feed(byte);
+        }
+        assert!(scanner.found && !scanner.malformed);
+    }
+
+    #[test]
+    fn unframed_scanner_ignores_flag_like_tail_on_non_final_packet() {
+        let srverr = done_bytes(0x0102);
+        let err = done_bytes(0x0002);
+        let non_final_with_flag = tabular_packet(&[b"row".as_slice(), &srverr].concat(), false);
+        let clean_eom = tabular_packet(&[b"more".as_slice(), &err].concat(), true);
+
+        // Non-final packet alone ending in DONE(SRVERROR)-shaped row bytes.
+        let mut scanner = UnframedTdsServerErrorScanner::new(&[]);
+        scanner.feed(&non_final_with_flag);
+        assert!(!scanner.found && !scanner.malformed);
+
+        // Followed by a clean EOM packet: still must not fire.
+        scanner.feed(&clean_eom);
+        assert!(!scanner.found && !scanner.malformed);
+
+        // Control: followed by an empty EOM packet, those same bytes ARE the
+        // message's final DONE and must set `found`.
+        let mut empty_eom_scanner = UnframedTdsServerErrorScanner::new(&[]);
+        empty_eom_scanner.feed(&non_final_with_flag);
+        empty_eom_scanner.feed(&tabular_packet(&[], true));
+        assert!(empty_eom_scanner.found && !empty_eom_scanner.malformed);
+    }
+
+    #[test]
+    fn unframed_scanner_finds_flag_in_second_message_and_resets_tail_at_eom() {
+        let srverr = done_bytes(0x0102);
+        let healthy = tabular_packet(&[b"ok".as_slice(), &done_bytes(0x0000)].concat(), true);
+        let fatal = tabular_packet(&[b"err".as_slice(), &srverr].concat(), true);
+
+        // Healthy first EOM message followed by fatal second EOM message (one
+        // chunk, and also split inside the second message's header).
+        let combined = [&healthy[..], &fatal[..]].concat();
+        let mut scanner = UnframedTdsServerErrorScanner::new(&[]);
+        scanner.feed(&combined);
+        assert!(scanner.found && !scanner.malformed);
+
+        let split_in_second_header = healthy.len() + 3;
+        let mut split_scanner = UnframedTdsServerErrorScanner::new(&[]);
+        split_scanner.feed(&combined[..split_in_second_header]);
+        assert!(!split_scanner.found && !split_scanner.malformed);
+        split_scanner.feed(&combined[split_in_second_header..]);
+        assert!(split_scanner.found && !split_scanner.malformed);
+
+        // Cross-EOM tail reset: first EOM message ends with the opening 5 bytes
+        // of DONE(SRVERROR) and the second EOM message holds only the trailing
+        // 8 zero bytes. `check_eom` must clear `last_len` so bytes cannot merge
+        // across message boundaries into a fake DONE(SRVERROR).
+        let msg1 = tabular_packet(&srverr[..5], true);
+        let msg2 = tabular_packet(&srverr[5..], true);
+        let mut reset_scanner = UnframedTdsServerErrorScanner::new(&[]);
+        reset_scanner.feed(&msg1);
+        reset_scanner.feed(&msg2);
+        assert!(!reset_scanner.found && !reset_scanner.malformed);
+    }
+
+    #[test]
+    fn unframed_scanner_rejects_short_and_empty_non_eom_headers() {
+        let trailing_fatal = tabular_packet(&done_bytes(0x0102), true);
+        let cases: [(&str, [u8; PacketWriter::PACKET_HEADER_SIZE]); 5] = [
+            ("len 0 EOM", [0x04, 0x01, 0x00, 0x00, 0, 0, 1, 0]),
+            ("len 1 EOM", [0x04, 0x01, 0x00, 0x01, 0, 0, 1, 0]),
+            ("len 7 EOM", [0x04, 0x01, 0x00, 0x07, 0, 0, 1, 0]),
+            ("len 8 non-EOM", [0x04, 0x00, 0x00, 0x08, 0, 0, 1, 0]),
+            ("non-tabular type", [0x01, 0x01, 0x00, 0x08, 0, 0, 1, 0]),
+        ];
+
+        for (label, bad_header) in cases {
+            let wire = [&bad_header[..], &trailing_fatal[..]].concat();
+
+            let mut scanner = UnframedTdsServerErrorScanner::new(&[]);
+            scanner.feed(&wire);
+            assert!(
+                scanner.malformed && !scanner.found,
+                "{label} (single chunk): malformed={} found={}",
+                scanner.malformed,
+                scanner.found
+            );
+
+            let mut split_scanner = UnframedTdsServerErrorScanner::new(&[]);
+            split_scanner.feed(&wire[..4]);
+            split_scanner.feed(&wire[4..]);
+            assert!(
+                split_scanner.malformed && !split_scanner.found,
+                "{label} (split header): malformed={} found={}",
+                split_scanner.malformed,
+                split_scanner.found
+            );
+        }
+    }
+}
