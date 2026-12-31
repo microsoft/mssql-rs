@@ -366,10 +366,71 @@ coverage is the Rust integration suite.
 | `.pipeline/templates/test-matrix-template-alpine_arm64.yml`   | Same refactor for the musl/alpine flow.                        |
 | `.pipeline/templates/validation-stages.yml`                   | Converts ARM stage matrices into `targets` lists; threads `sqlInstanceMode` / `sqlImageTag`; adds PR-only `Sql_Host_build_arm` to the Build stage. |
 | `.pipeline/templates/build-template-container.yml`           | ARM64 branch: poll the cross-pool endpoint and credential, run the integration suite against it, publish the `build_arm` teardown sentinel. x64 retains job-local generation. |
-| `.pipeline/validation-pipeline.yml`, `.pipeline/validation-pipeline-ci.yml` | Add `sqlInstanceMode` and `sqlImageTag` parameters and pass them to `validation-stages.yml`. |
+| `.pipeline/validation-pipeline.yml`, `.pipeline/validation-pipeline-ci.yml` | Add `sqlInstanceMode`, `sqlImageTag` and `armSql` parameters and pass them to `validation-stages.yml`. |
+| `.pipeline/scripts/probe-sql-capabilities.sh`                 | Probe the local ARM SQL container and publish `DB_CAPABILITIES`. |
+| `.pipeline/scripts/check-capability-skips.py`, `.pipeline/arm-capability-skips.txt` | Fail on a skip outside the allow-list; publish skip counts.    |
 
 The amd64 templates and `sql-setup-template.yml` are intentionally left
 unchanged.
+
+## Linux ARM local SQL (`armSql: local-sqldb`)
+
+`Build_Linux_ARM` can run its PR test pass against a container on its own agent
+instead of the cross-pool `build_arm` host. The `armSql` parameter (entry
+pipelines, `validation-stages.yml`, `build-template-container.yml`) selects it:
+
+| `armSql`            | Linux ARM SQL                                  | `build_arm` consumers                   |
+|---------------------|------------------------------------------------|-----------------------------------------|
+| `remote` (default)  | cross-pool x64 host, key exchange, sentinel    | `Build_Linux_ARM`, `Build_Windows_Arm`  |
+| `local-sqldb`       | local container on the ARM agent               | `Build_Windows_Arm` only                |
+
+Windows ARM always uses the remote host: it cannot run Linux containers. Non-PR
+`Test_*_arm64` stages are unchanged.
+
+In `local-sqldb` mode the job reuses the x64 container path: background image
+pull, `start-sql-server-linux.sh start` (`SQL_IMAGE` set to the digest-pinned
+`mcr.microsoft.com/mssql/azure-sql-db-server`, a multi-arch image with a native
+arm64 variant), the `testnet` network and `DB_HOST=sql1`. The poll-for-endpoint,
+key-exchange and teardown-sentinel steps are skipped. `ODBC_TEST_DATABASE=master`
+is set because the default `tempdb` login fails on this server;
+`TRUST_SERVER_CERTIFICATE=true` is kept. The Python step drops
+`--skip-integration`, and the msodbcsql parity leg stays x64-only.
+
+### Capability gating
+
+The reduced server lacks features full SQL Server has. After the container is
+ready, `probe-sql-capabilities.sh` runs real statements against it and sets
+`DB_CAPABILITIES` to the **missing** capabilities. A job that never sets it (all
+x64, Windows and macOS jobs) runs every test as before.
+
+| Capability                 | Missing means                                              |
+|----------------------------|------------------------------------------------------------|
+| `use_database`             | `USE <other db>` fails (40508)                             |
+| `cross_database_reference` | `otherdb.sys.objects` fails (40515)                        |
+| `alter_database`           | `ALTER DATABASE ... SET SINGLE_USER` fails (5008)          |
+| `create_schema`            | `CREATE SCHEMA` fails (15247)                              |
+| `login_system_db`          | login with `tempdb`/`msdb` as initial database fails (18456) |
+| `system_dbs_listed`        | `sys.databases` omits tempdb/model/msdb                    |
+| `alias_type_names`         | alias-typed columns are described with the base type name  |
+| `utf8_binary_fetch`        | a JSON value's length is declared, not streamed (PLP unknown length) |
+
+The last two are server behaviour, not a failing statement; the probe keys them
+on `EngineEdition` 5. A test skips only when its capability is listed. An unknown
+name fails the test or the run, a connection or query error is never a skip, and
+a skip on a job whose list is empty is an error.
+
+- Rust: `capability_missing()` in `mssql-tds/tests/common` and `mssql-rs/tests/common`.
+- C++ ODBC e2e: `REQUIRE_CAPABILITY()` in `odbc_test_fixture.h`.
+- Python: `@pytest.mark.requires_capability(...)` and `require_capability()` in `conftest.py`.
+
+Every skip appends `<capability> <suite>::<test>` to `DB_CAPABILITY_SKIP_LOG`.
+`check-capability-skips.py` fails the job on a skip missing from
+`.pipeline/arm-capability-skips.txt` (or on any skip when nothing is declared
+missing), and the per-capability counts are published as the
+`capability-skips-*` artifact. Add an entry to the allow-list only together with
+the gate that needs it. Setup-only failures are fixed instead of gated (for
+example `test_data_classification_live` connects with its database rather than
+issuing `USE tempdb`).
 
 ## Reliability properties
 

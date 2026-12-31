@@ -51,6 +51,14 @@ parameters:
   type: string
   default: '2025-latest'
 
+- name: armSql
+  displayName: SQL Server for Linux ARM PR tests (remote = cross-pool x64 host; local-sqldb = azure-sql-db-server container on the ARM agent). Windows ARM always uses the remote host.
+  type: string
+  values:
+  - remote
+  - local-sqldb
+  default: remote
+
 # Pool names are supplied by the entry pipeline, which picks them from
 # System.TeamProject. Defaults are the TRUSTED pools so a missed argument fails
 # closed: the public project cannot see those pools, so a misrouted run gets a
@@ -175,8 +183,9 @@ stages:
       poolImageOverride: imageOverride -equals ${{ parameters.linuxImage }}
       instanceId: build_arm
       expectedConsumers:
-        - job: Build_Linux_ARM.__default
-          sentinel: build_arm
+        - ${{ if ne(parameters.armSql, 'local-sqldb') }}:
+          - job: Build_Linux_ARM.__default
+            sentinel: build_arm
         - job: Build_Windows_Arm.__default
           sentinel: build_win_arm
       sqlImageTag: ${{ parameters.sqlImageTag }}
@@ -553,7 +562,9 @@ stages:
           architecture: ARM64
           buildType: ${{ parameters.buildType }}
           testFilter: -E 'not (test(connectivity))'
-          additionalPythonTestArgs: '--skip-integration'
+          armSql: ${{ parameters.armSql }}
+          # The local container runs the live (integration) Python tests too.
+          additionalPythonTestArgs: ${{ iif(eq(parameters.armSql, 'local-sqldb'), '', '--skip-integration') }}
       - template: build-template-alpine.yml
         parameters:
           osType: Linux

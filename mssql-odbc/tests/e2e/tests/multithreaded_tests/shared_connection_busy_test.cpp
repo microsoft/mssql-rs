@@ -142,6 +142,7 @@ TEST_F(SharedConnectionBusyLiveTest, ConcurrentStatementsOnSharedConnectionOnlyR
 // the lookup by construction, and assert the execute's batch never reaches the
 // wire while the lookup holds it.
 TEST_F(SharedConnectionBusyLiveTest, ExecutesRacingTheUserNameLookupOnlyReportBusy) {
+    REQUIRE_CAPABILITY("use_database");
     constexpr int kThreads = 4;
     constexpr int kIterations = 50;
     std::atomic<int> busy_total{0};

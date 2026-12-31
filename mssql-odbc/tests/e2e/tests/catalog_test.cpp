@@ -322,6 +322,7 @@ TEST_F(CatalogLiveTest, TablesEnumeratesCatalogsWithBarePercent) {
 // one — the `sa` login this suite connects with has full rights, and the
 // database is scoped to this one test via `UniqueSuffix()`.
 TEST_F(CatalogLiveTest, TablesFindsCreatedTableInEscapedCatalogName) {
+    REQUIRE_CAPABILITY("cross_database_reference");
     const std::string dbName = "odbc_e2e_catalog_escape_" + UniqueSuffix();
     ExecDirectIgnoreError("DROP DATABASE IF EXISTS " + dbName);
     ExecDirect("CREATE DATABASE " + dbName);

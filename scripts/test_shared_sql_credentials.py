@@ -565,14 +565,16 @@ def test_shared_sql_hosts_map_every_matrix_leg_to_its_sentinel():
     build_jobs = {node["job"] for node in build["jobs"] if isinstance(node, dict) and "job" in node}
     assert {
         (consumer["job"], consumer["sentinel"])
-        for consumer in build_host["parameters"]["expectedConsumers"]
+        for consumer in nodes(build_host["parameters"]["expectedConsumers"])
+        if "job" in consumer
     } == {
         ("Build_Linux_ARM.__default", "build_arm"),
         ("Build_Windows_Arm.__default", "build_win_arm"),
     }
     assert {
         consumer["job"].removesuffix(".__default")
-        for consumer in build_host["parameters"]["expectedConsumers"]
+        for consumer in nodes(build_host["parameters"]["expectedConsumers"])
+        if "job" in consumer
     } <= build_jobs
 
     for stage_name, matrix_job in (

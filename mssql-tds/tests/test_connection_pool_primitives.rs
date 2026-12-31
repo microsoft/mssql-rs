@@ -54,6 +54,9 @@ mod connection_pool_primitives {
 
     #[tokio::test]
     async fn test_database_getter_reflects_use() -> Result<(), Box<dyn std::error::Error>> {
+        if crate::common::capability_missing("use_database") {
+            return Ok(());
+        }
         let mut client = create_client(&build_tcp_datasource()).await?;
         assert_eq!(client.database(), "master");
 

@@ -28,7 +28,7 @@ mod client_based_iterators {
         let mut client = provider
             .create_client(context, &build_tcp_datasource(), None)
             .await?;
-        let query = "SELECT TOP(2) * FROM sys.databases; SELECT 1";
+        let query = "SELECT TOP(2) * FROM sys.all_objects; SELECT 1";
 
         client.execute(query.to_string(), ()).await?;
         let mut row_count = 0;
@@ -91,7 +91,7 @@ mod client_based_iterators {
         let mut client = provider
             .create_client(context, &build_tcp_datasource(), None)
             .await?;
-        let query = "SELECT TOP(2) * FROM sys.databases; SELECT 1";
+        let query = "SELECT TOP(2) * FROM sys.all_objects; SELECT 1";
 
         client.execute(query.to_string(), ()).await?;
         let mut row_count = 0;
@@ -139,7 +139,7 @@ mod client_based_iterators {
         let err = client.execute(query.to_string(), ()).await;
         assert!(err.is_err(), "Expected error for bad query");
 
-        let query = "SELECT TOP(2) * FROM sys.databases; SELECT 1";
+        let query = "SELECT TOP(2) * FROM sys.all_objects; SELECT 1";
         client.execute(query.to_string(), ()).await?;
         let mut row_count = 0;
         loop {
@@ -160,6 +160,9 @@ mod client_based_iterators {
     // This test will fail in Azure since DB creation from TSQL as well as USE statements are not allowed.
     #[tokio::test]
     async fn test_use_database_statement() -> Result<(), Box<dyn std::error::Error>> {
+        if crate::common::capability_missing("use_database") {
+            return Ok(());
+        }
         let context = create_context();
 
         let provider = TdsConnectionProvider {};

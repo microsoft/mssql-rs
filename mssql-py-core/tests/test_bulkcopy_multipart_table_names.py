@@ -445,6 +445,7 @@ def test_cursor_bulkcopy_invalid_multipart_names(client_context):
 
 
 @pytest.mark.integration
+@pytest.mark.requires_capability("create_schema")
 def test_cursor_bulkcopy_multipart_with_different_schemas(client_context):
     """Test cursor bulkcopy with different schema names."""
     conn = mssql_py_core.PyCoreConnection(client_context)

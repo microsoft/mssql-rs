@@ -199,6 +199,7 @@ def test_description_type_size_precision_scale_and_nullability(client_context):
 
 
 @pytest.mark.integration
+@pytest.mark.requires_capability("use_database")
 def test_description_vector_type_and_scale_match_fetched_value(client_context):
     async def run():
         conn = await connect(client_context)

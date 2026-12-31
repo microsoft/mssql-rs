@@ -941,6 +941,7 @@ TEST_F(TvpTest, FocusMustBeZeroAtExecute) {
 // Benefits-from-mock-tds: pins default-schema resolution; a mock could also
 // assert that the prepared declaration leaves the type name unqualified.
 TEST_F(TvpTest, UnqualifiedTypeUsesTheCallersDefaultSchemaWithoutDescribe) {
+    REQUIRE_CAPABILITY("create_schema");
     const std::string schema = "pytvp_default_" + suffix_;
     const std::string user = "pytvp_user_" + suffix_;
     const std::string type = "DefaultOrders";
@@ -987,6 +988,7 @@ TEST_F(TvpTest, UnqualifiedTypeUsesTheCallersDefaultSchemaWithoutDescribe) {
 // Benefits-from-mock-tds: Assert the rebound RPC's TVP identity is unqualified
 // after the prior explicitly qualified binding.
 TEST_F(TvpTest, RebindingUnqualifiedTypeClearsPreviousSchema) {
+    REQUIRE_CAPABILITY("create_schema");
     const std::string schema_a = "pytvp_rebind_a_" + suffix_;
     const std::string schema_b = "pytvp_rebind_b_" + suffix_;
     const std::string user = "pytvp_rebind_user_" + suffix_;
@@ -1076,6 +1078,7 @@ TEST_F(TvpTest, RebindingUnqualifiedTypeClearsPreviousSchema) {
 // A table type in a non-dbo schema round-trips when the schema is set through
 // SQL_CA_SS_SCHEMA_NAME.
 TEST_F(TvpTest, SchemaQualifiedType) {
+    REQUIRE_CAPABILITY("create_schema");
     const std::string schema = "pytvp_s_" + suffix_;
     const std::string type = "qtype_" + suffix_;
     const std::string proc = "qproc_" + suffix_;

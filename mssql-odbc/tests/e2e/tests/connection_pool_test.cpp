@@ -164,6 +164,7 @@ protected:
 // and the original database. This is the pooling analogue of
 // transaction_test.cpp's cross-connection checks.
 TEST_F(ConnectionPoolLiveTest, ResetRestoresCleanStateForNextBorrower) {
+    REQUIRE_CAPABILITY("use_database");
     const SQLINTEGER spid_before = Spid();
     const SQLINTEGER login_db = DatabaseId();
 

@@ -270,7 +270,7 @@ class PipelineTimeoutAndWiringTests(unittest.TestCase):
             )
             return matches[0]
 
-        x64 = "${{ if ne(parameters.architecture, 'ARM64') }}"
+        x64 = "${{ if or(ne(parameters.architecture, 'ARM64'), eq(parameters.armSql, 'local-sqldb')) }}"
         idx_relocate, _ = find_step("Relocate Docker storage to work folder disk")
         idx_pull_build, _ = find_step("Pull build image")
         idx_certs, certs = find_step("Prepare certs and docker network")
@@ -364,7 +364,7 @@ class PipelineTimeoutAndWiringTests(unittest.TestCase):
 
     def test_arm64_overlaps_sql_host_poll_behind_build_clippy_format(self) -> None:
         steps = _parse_container_steps(CONTAINER_TEMPLATE.read_text(encoding="utf-8"))
-        arm64 = "${{ if eq(parameters.architecture, 'ARM64') }}"
+        arm64 = "${{ if and(eq(parameters.architecture, 'ARM64'), ne(parameters.armSql, 'local-sqldb')) }}"
 
         def idx_of(display_name: str, branch: str | None = None) -> int:
             matches = [

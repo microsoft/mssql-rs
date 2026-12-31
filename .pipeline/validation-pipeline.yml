@@ -49,6 +49,14 @@ parameters:
   type: string
   default: '2025-latest'
 
+- name: armSql
+  displayName: SQL Server for Linux ARM PR tests (remote | local-sqldb)
+  type: string
+  values:
+  - remote
+  - local-sqldb
+  default: local-sqldb  # TEMPORARY: exercise local-sqldb in this PR's validation; revert to remote before merge
+
 variables:
   # msodbcsql18 reference-driver version for the ODBC C++ e2e parity comparison.
   # Pinned so an upstream release can't silently change what the parity table
@@ -66,6 +74,7 @@ stages:
     RunLongHaul: ${{ parameters.RunLongHaul }}
     sqlInstanceMode: ${{ parameters.sqlInstanceMode }}
     sqlImageTag: ${{ parameters.sqlImageTag }}
+    armSql: ${{ parameters.armSql }}
     # This file is shared by TWO pipeline definitions: 2267 in the `public`
     # project (GitHub PRs, i.e. unreviewed code) and 2204 in `mssql-rs` (the ADO
     # mirror). Pool names must resolve at compile time, so this is a template

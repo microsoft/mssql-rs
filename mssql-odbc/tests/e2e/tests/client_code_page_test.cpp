@@ -767,6 +767,7 @@ ODBC_TEST_F(ClientCodePageTest, CollationSweepMatchesServerDecoding) {
 // collation without CREATE DATABASE permission.
 ODBC_TEST_F_MODES(ClientCodePageTest, DatabaseDefaultCollationDiffersFromServer,
                   odbc_concurrency::kSingle | odbc_concurrency::kCrossThread) {
+    REQUIRE_CAPABILITY("use_database");
     if (!ODBCTestUtils::HasCodePageConverter(client_code_page_)) {
         GTEST_SKIP() << MissingConverterMessage(client_code_page_);
     }
