@@ -71,7 +71,9 @@ debugging loop.
 - The entry cites an authoritative empirical or reference-driver source — no speculation; every
   cited file, symbol, and line number was directly inspected, and any claim without a live SQL
   Server capture says so explicitly.
-- At least one test pins the resolution and fails under the wrong (spec-literal) reading.
+- Each case the resolution lists is pinned by at least one test that fails under the wrong
+  (spec-literal) reading, and every `Pinned by` test name is paired with the exact file path that
+  defines it (never attributed to a sibling implementation file or an unscoped group parenthetical).
 - The section number matches the `[MS-TDS]` / `[MC-SMP]` specification (verified via
   `docs/protocols/.local/section-index.md` when present) and the index row matches the entry.
 - Every sibling subtype cited in an equivalence claim matches both the normative spec table and

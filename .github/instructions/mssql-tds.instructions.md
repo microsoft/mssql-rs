@@ -139,7 +139,14 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   remaining budget on *both* paths starting from `budget >= 2` (so saturating subtraction cannot
   hide an overcharge) and continuing through `budget = 1 -> 0` exhaustion to verify `Pending` +
   self-wake, falsifying missing-charge, overcharge (`saturating_sub(2)`), and double-charge mutants
-  independently. Test with a delay injected at each wait before the response, waits inside
+  independently. Mode-transition catch-up hooks inside a budgeted poll must charge the caller's
+  remaining `&mut budget` and wake the driver at zero rather than minting a fresh budget; test
+  both `remaining == 0` and partial remaining caps with ready sibling frames. Async queue pops,
+  coalesced-buffer reads, and non-blocking enqueues bypass Tokio I/O's cooperative budget: call
+  `tokio::task::coop::poll_proceed` (never nesting `RestoreOnPending` across inner Tokio I/O) and
+  re-park unread bytes on `Pending`; test above Tokio's per-poll coop cap against a ready sibling,
+  an expired deadline, and sibling cancellation, falsifying each coop guard and re-park step. Test
+  with a delay injected at each wait before the response, waits inside
   helpers included: the total stays within the budget plus a small margin and fails with the
   timeout error, while rows that fit the budget still succeed. For retries, distinguish hitting
   the attempt limit from running out of time before the first attempt, between attempts or during
@@ -155,7 +162,16 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   deadline or cancelled handle and under deterministic pre-lock contention that crosses the
   deadline or triggers cancel/abort/retire/death before the lock is acquired, assert zero bytes
   written and unchanged accounting (verified by a subsequent valid call emitting the unskipped
-  sequence), and falsify each under-lock guard independently.
+  sequence), and falsify each under-lock guard independently. Wrapping an untimed write in
+  `timeout_at` does not prevent a late commit (`timeout_at` polls its future first), and
+  `run_until_cancelled` favors a send ready on the same poll. For atomic sends, select
+  cancellation first (`biased`), pass the absolute deadline to the commit point on every caller
+  (pre-existing standalone cancellation wrappers included), and attach a shared-writer frame
+  deadline only where expiry retires the connection anyway. *Audit question:* does any
+  `timeout_at` wrapper still call an untimed send, or poll a cancellable atomic send ahead of
+  cancellation? *Required test shape:* test expired-at-entry, credit-after-expiry, and
+  cancel-with-credit across every settlement and standalone entry point (active and idle handles),
+  asserting zero wire bytes and sibling survival when idle, and falsify each guard.
 - Bound poll-driver teardown, partial I/O (including inline stream-borrowing helpers), half-close
   reads, and command-channel observation. Inside a full-duplex poll driver — and in every inline
   fast-path helper that borrows the stream lock on a caller thread — keep per-poll frame/operation
@@ -234,6 +250,8 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   `is_connection_dead`), falsifying each guard independently.
 - Keep async futures compact: box large non-primitive fields in long-lived client-context structs
   and respect workspace `large_futures` / `await_holding_lock` lints.
+- On the connect and session-recovery reconnect paths, await large callee futures through `boxed`
+  in `tds_connection_provider.rs` (its doc comment says why), not `Box::pin(f)`.
 - Keep `test-util` helpers gated behind `#[cfg(any(test, feature = "test-util"))]` — never leak
   test scaffolding into the default public API.
 - Access thread-locals on tracing and driver-callable paths with `LocalKey::try_with`, degrading
@@ -247,6 +265,48 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   destructuring rather than manual `self.field = ...` lists that silently miss newly added fields.
   When carrying or adding any `clear*`/`reset*` helper, sweep every touched `clear*`/`reset*`
   method in the diff for exhaustiveness before pushing.
+- Reject and retire on any outbound send or cancellation re-entry while a prior cancellation
+  remains unacknowledged. *Audit question:* if a cancellation future drops after committing its
+  packet, can re-entering any cancellation or send path emit a second frame instead of rejecting
+  and retiring? *Required test shape:* poll-commit-drop each cancellation entry point, queue the
+  first acknowledgement, re-enter every cancellation and send path, assert rejection, zero
+  duplicate bytes, and retirement, and falsify each guard.
+- Re-verify cleanliness across every inbound buffer tier (current packet, pending read buffer,
+  partial-frame slice, and session receive queue) before returning `Ok` from any settlement,
+  framing-tail, pre-send admission, or cancellation-acknowledgement drain, and arm an RAII drop
+  guard once a multi-packet drain consumes a complete packet. Preserve a clean peer-close no-skip
+  classification separately from response-skipping closes, never conflate a clean close with a
+  protocol error, and persist unvalidated-withdrawal retirement obligations so a rejected reply,
+  mid-drain drop, or peer close at any stage retires the shared connection. *Audit question:* can
+  trailing bytes across any inbound tier, a dropped multi-packet drain, or a peer close around an
+  unvalidated withdrawal leave stale bytes or unretired shared state behind? *Required test
+  shape:* drive every settlement, send/tail, and cancellation exit with same-frame and
+  separate-queued trailing bytes, clean peer-close/zero-byte controls, unread-vs-unframed
+  precedence, disallowed-prefix consume-drop-retry, and peer-close orderings around unvalidated
+  withdrawals (asserting retirement and sibling failure), falsifying each guard and buffer tier.
+- Record terminal request completion before awaiting its framing tail, across every token kind and
+  status the acceptance check admits, while invalidating the session if the tail wait drops
+  unsettled state. *Audit question:* can an await or failure separate seeing a terminal token from
+  recording completion, or does a narrower parser skip accepted token kinds/statuses? *Required
+  test shape:* deliver each accepted terminal token kind/status without end-of-message, test
+  missing-tail, invalid-tail, and dropped-wait cases through every entry point asserting local
+  death and shared-connection survival, and falsify recording-after-drain and the drop guard.
+- Repeat pre-send receive-queue checks at wire-stamp time on every inline and queued commit path,
+  including bytes already read into the stream buffer (once a partial header names its frame).
+  Roll back every recorded start fact only on a live-connection refusal (never on shared-connection
+  failure), and settle a dropped queued sender as sent. *Audit question:* can inbound payload
+  arrive between admission and stamping, or a stamp refusal leave stale start facts or misclassify
+  shared failure? *Required test shape:* queue stale data behind an in-flight write and in the read
+  buffer (header split before, at, and after the identifying byte) on each stamping path, plus
+  dropped-queued-sender and shared-failure controls, asserting exact state restoration and
+  exemptions.
+- Propagate driver-published shared-transport death through every socket-free cached liveness
+  check, and mark a logical handle dead on every closed or refused send — including per-session
+  peer close while siblings stay alive. *Audit question:* does an untouched handle report dead
+  before I/O on shared EOF/retirement, and does a per-session peer-close send mark only that
+  handle dead? *Required test shape:* test untouched handles after shared EOF and sibling
+  retirement plus per-session peer-close sends across idle, credit-wait, queued-start, and
+  continuation paths, falsifying each liveness and rollback clause.
 
 ## Testing & Validation
 
@@ -273,9 +333,17 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   the trait, and falsify it by dropping each bit from the classifier mask. Do not let a no-op
   default trait body leave the dispatch path unexercised until a later PR.
 - When a refactor introduces a new transport or mode branch alongside an existing live path (such
-  as atomic packet sends alongside byte-stream sends), pin every live-path mutation in unit tests
-  too — including buffer/cursor restoration on pre-send early returns and committed-state
-  advancement before post-send error returns — and verify each with a targeted mutant.
+  as atomic packet sends alongside byte-stream sends, or a dark-launched multiplexed backend
+  alongside direct I/O), pin every live-path mutation in unit tests too — including buffer/cursor
+  restoration on pre-send early returns and committed-state advancement before post-send error
+  returns — and gate every new-mode-only guard or post-step cleanup to the new mode rather than
+  letting it silently alter the live path. *Audit question:* does any guard, early return, or
+  post-read drain added for a dark-launched mode also execute on the existing live mode without a
+  live-mode test and description note, and does any caller doc comment still cite the old failure
+  contract of a shared teardown helper whose ordering changed? *Required test shape:* pair each
+  mode-gated guard with twin tests covering both the new mode (guard fires) and the existing live
+  mode (prior behavior preserved), falsify both directions of the mode gate independently, and
+  grep callers for doc comments referencing any changed teardown helper.
 - Prefer `mssql-mock-tds` for protocol-interaction tests; place live SQL Server integration tests
   under `mssql-tds/tests/` (see `mssql-tds/tests/TRANSPORT_TESTS_README.md`).
 - `cargo fmt` formats only files it reaches through `mod` declarations, so a file pulled in with
@@ -366,10 +434,32 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   consumes standalone (DONEINPROC as well as DONEPROC/DONE).
 - A DONE-family token carrying `DONE_SRVERROR` retires the connection on every token-reading path,
   even after a non-fatal ERROR token explained it (MS-TDS 2.2.7.6; see
-  `docs/protocols/spec-ambiguities.md`). *Audit question:* can a token reader (async, row-read,
-  row-set drain, attention settlement) consume a severe-error DONE and leave the connection
-  pool-eligible? *Required test shape:* per reader, a severity-16 ERROR then a DONE with
-  `DONE_SRVERROR` asserts the connection dead, with a `DONE_ERROR` control asserting it alive.
+  `docs/protocols/spec-ambiguities.md`). On a multiplexed transport, both a fatal ERROR
+  (`severity >= 20`) and `DONE_SRVERROR` break the shared physical connection (retiring sibling
+  sessions immediately, even after end-of-message or peer session close), including across parsed
+  cancellation drains (published as each fatal token is consumed, before the next `.await`, and
+  surviving token-retention overflow), unparsed settlement/discard of an unread complete response
+  (framed in the read buffer or still queued behind peer `FIN`), skipped unread packet tails before
+  EOM, and teardown. *Audit question:* can any parsed reader, cancellation drain (including when
+  stalled, dropped, or closed by peer FIN before `DONE_ATTN`), unparsed settlement/discard path
+  (including unframed packets queued behind peer `FIN`), or teardown consume, defer, overflow, or
+  drop a fatal ERROR / severe-error DONE and leave the session or shared sibling handles alive?
+  *Required test shape:* per reader, cancellation drain (including overflow, `DONE`/`DONEPROC`/
+  `DONEINPROC`, fatal-prefix → `Pending`/drop, and fatal-prefix → peer `FIN` without `DONE_ATTN`),
+  and settlement/teardown path, drive a fatal ERROR and a severity-16 ERROR + `DONE_SRVERROR`
+  (including split across a skipped unread packet tail, queued unframed behind peer `FIN`, and
+  inside unread EOM / retained cancellation buffers) asserting local death and sibling failure,
+  paired with `DONE_ERROR` controls asserting liveness and sibling survival; for an incremental
+  packet scanner, also pin every header-split offset (`1..8`), non-final sentinel-shaped tails,
+  multi-message tail resets, and short/empty-continuation headers.
+- Any connection-scoped metadata field added to a transport (negotiated settings, server SPID,
+  protocol capabilities) must flow through its multiplexed session template into both live and
+  parked sibling transports rather than zero-initializing per session. *Audit question:* when a
+  new connection-scoped field is added to the transport struct (or arrives by merge), does the
+  session template capture it and do live and parked transports publish it before their first
+  packet arrives? *Required test shape:* assert round-trip preservation and immediate observation
+  on both live and parked template-built transports before any packet is read, and falsify by
+  zero-initializing the field in the shared constructor.
 - A request that fails with response tokens still unread drops the stream
   (`abort_transport`), not just the dead flag: some requests send without checking liveness and
   would read the leftover tokens as their own reply. *Audit question:* does every new early
@@ -420,6 +510,11 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   budget or ACK threshold alongside a grown window), exercise it at maximum frame size across the
   full new limit — not only small payloads that stay under the base limit — and falsify by
   dropping each derived-field update.
+- Can teardown detach a session before deciding whether to retire its shared connection?
+  Exercise close, abort, owner drop and failure independently with active and idle sessions.
+  Check shared retirement before fallback cleanup, not just cached liveness: a failed connection
+  can still be eligible for recovery. Check what the peer receives on a live connection and
+  remove each pre-detach guard separately to prove its test fails.
 - Enforce identical lifecycle guards on every wait, park, or eligibility predicate paired with a
   lifecycle-gated action: if an action predicate rejects closing or terminal states, a paired
   wait/park predicate that omits those guards lets a caller wake once on close or peer
