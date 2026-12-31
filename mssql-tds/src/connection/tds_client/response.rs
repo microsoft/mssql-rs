@@ -1915,8 +1915,9 @@ impl TdsClient {
             other => {
                 return Err(crate::error::Error::ColumnEncryptionError(format!(
                     "Encrypted output parameter {} was expected to arrive as varbinary cipher \
-                     bytes, but decoded as {other:?}",
-                    token.param_name
+                     bytes, but decoded as {}",
+                    token.param_name,
+                    other.variant_name()
                 )));
             }
         };

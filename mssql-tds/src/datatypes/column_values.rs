@@ -99,6 +99,40 @@ pub enum ColumnValues {
     Vector(SqlVector),
 }
 
+impl ColumnValues {
+    /// The variant name, for diagnostics. A decoded value is application data
+    /// (a row cell, an output parameter, or Always Encrypted plaintext), so
+    /// errors and logs name its type rather than formatting it with `Debug`.
+    pub(crate) fn variant_name(&self) -> &'static str {
+        match self {
+            ColumnValues::TinyInt(_) => "TinyInt",
+            ColumnValues::SmallInt(_) => "SmallInt",
+            ColumnValues::Int(_) => "Int",
+            ColumnValues::BigInt(_) => "BigInt",
+            ColumnValues::Real(_) => "Real",
+            ColumnValues::Float(_) => "Float",
+            ColumnValues::Decimal(_) => "Decimal",
+            ColumnValues::Numeric(_) => "Numeric",
+            ColumnValues::Bit(_) => "Bit",
+            ColumnValues::String(_) => "String",
+            ColumnValues::DateTime(_) => "DateTime",
+            ColumnValues::Date(_) => "Date",
+            ColumnValues::Time(_) => "Time",
+            ColumnValues::DateTime2(_) => "DateTime2",
+            ColumnValues::DateTimeOffset(_) => "DateTimeOffset",
+            ColumnValues::SmallDateTime(_) => "SmallDateTime",
+            ColumnValues::SmallMoney(_) => "SmallMoney",
+            ColumnValues::Money(_) => "Money",
+            ColumnValues::Bytes(_) => "Bytes",
+            ColumnValues::Xml(_) => "Xml",
+            ColumnValues::Null => "Null",
+            ColumnValues::Uuid(_) => "Uuid",
+            ColumnValues::Json(_) => "Json",
+            ColumnValues::Vector(_) => "Vector",
+        }
+    }
+}
+
 /// Default fractional-seconds scale (100 ns) for `time`, `datetime2`, and `datetimeoffset`.
 pub const DEFAULT_VARTIME_SCALE: u8 = 7;
 
@@ -302,6 +336,57 @@ impl SqlDate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn variant_name_matches_the_debug_variant_for_every_value() {
+        let time = SqlTime {
+            time_nanoseconds: 1,
+            scale: 7,
+        };
+        let datetime2 = SqlDateTime2 {
+            days: 1,
+            time: time.clone(),
+        };
+        let values = [
+            ColumnValues::TinyInt(1),
+            ColumnValues::SmallInt(1),
+            ColumnValues::Int(1),
+            ColumnValues::BigInt(1),
+            ColumnValues::Real(1.0),
+            ColumnValues::Float(1.0),
+            ColumnValues::Decimal(DecimalParts::new(true, 18, 5, 1)),
+            ColumnValues::Numeric(DecimalParts::new(true, 18, 5, 1)),
+            ColumnValues::Bit(true),
+            ColumnValues::String(SqlString::from_utf8_string("s".to_string())),
+            ColumnValues::DateTime(SqlDateTime { days: 1, time: 1 }),
+            ColumnValues::Date(SqlDate::unchecked_create(1)),
+            ColumnValues::Time(time),
+            ColumnValues::DateTime2(datetime2.clone()),
+            ColumnValues::DateTimeOffset(SqlDateTimeOffset {
+                datetime2,
+                offset: 1,
+            }),
+            ColumnValues::SmallDateTime(SqlSmallDateTime { days: 1, time: 1 }),
+            ColumnValues::SmallMoney(SqlSmallMoney::from(1)),
+            ColumnValues::Money(SqlMoney {
+                lsb_part: 1,
+                msb_part: 0,
+            }),
+            ColumnValues::Bytes(vec![1]),
+            ColumnValues::Xml(SqlXml::from("x".to_string())),
+            ColumnValues::Null,
+            ColumnValues::Uuid(Uuid::nil()),
+            ColumnValues::Json(SqlJson {
+                bytes: b"1".to_vec(),
+            }),
+            ColumnValues::Vector(SqlVector::try_from_f32(vec![1.0]).unwrap()),
+        ];
+        for value in values {
+            let debug = format!("{value:?}");
+            let variant = debug.split('(').next().unwrap();
+            assert_eq!(value.variant_name(), variant, "{debug}");
+        }
+    }
 
     #[test]
     fn test_sql_xml_from_string() {

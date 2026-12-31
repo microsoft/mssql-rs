@@ -604,7 +604,8 @@ pub(crate) fn normalize(value: &SqlType) -> TdsResult<Option<Vec<u8>>> {
 
         other => {
             return Err(Error::ColumnEncryptionError(format!(
-                "Always Encrypted normalization is not implemented for parameter type {other:?}"
+                "Always Encrypted normalization is not implemented for parameter type {}",
+                other.variant_name()
             )));
         }
     };
@@ -703,7 +704,8 @@ pub(crate) fn normalize_column_value(value: &ColumnValues) -> TdsResult<Option<V
 
         other => {
             return Err(Error::ColumnEncryptionError(format!(
-                "Always Encrypted normalization is not implemented for bulk-copy value {other:?}"
+                "Always Encrypted normalization is not implemented for bulk-copy value {}",
+                other.variant_name()
             )));
         }
     };
@@ -1496,6 +1498,25 @@ mod tests {
         assert_eq!(
             normalize_column_value(&ColumnValues::Bit(true)).unwrap(),
             Some(1i64.to_le_bytes().to_vec())
+        );
+    }
+
+    #[test]
+    fn unsupported_normalization_names_the_variant_not_the_plaintext() {
+        let error = normalize(&SqlType::Image(Some(b"plaintext-secret".to_vec()))).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Column encryption error: Always Encrypted normalization is not implemented for \
+             parameter type Image"
+        );
+        let xml = ColumnValues::Xml(crate::datatypes::column_values::SqlXml::from(
+            "<secret/>".to_string(),
+        ));
+        let error = normalize_column_value(&xml).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Column encryption error: Always Encrypted normalization is not implemented for \
+             bulk-copy value Xml"
         );
     }
 

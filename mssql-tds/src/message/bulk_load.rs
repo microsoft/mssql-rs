@@ -278,8 +278,9 @@ impl<'a> StreamingBulkLoadWriter<'a> {
             if !matches!(value, ColumnValues::Bytes(_) | ColumnValues::Null) {
                 return Err(Error::UsageError(format!(
                     "allow_encrypted_value_modifications requires already-encrypted varbinary \
-                     ciphertext for encrypted column '{}', but got {value:?}",
-                    self.column_metadata[column_index].column_name
+                     ciphertext for encrypted column '{}', but got {}",
+                    self.column_metadata[column_index].column_name,
+                    value.variant_name()
                 )));
             }
             let ctx = self.column_contexts.get(column_index).cloned().ok_or_else(|| {
@@ -1759,12 +1760,13 @@ mod ae_colmetadata_tests {
         writer.begin().await.unwrap();
 
         let err = writer
-            .write_column_value(0, &ColumnValues::Int(42))
+            .write_column_value(0, &ColumnValues::Int(0x1234_5678))
             .await
             .unwrap_err();
-        assert!(
-            format!("{err}").to_lowercase().contains("ciphertext"),
-            "expected a ciphertext usage error, got: {err}"
+        assert_eq!(
+            err.to_string(),
+            "Usage Error: allow_encrypted_value_modifications requires already-encrypted \
+             varbinary ciphertext for encrypted column 'secret', but got Int"
         );
     }
 

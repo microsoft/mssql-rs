@@ -1051,9 +1051,18 @@ fn finalize_return_value_errors_on_non_varbinary_ciphertext() {
     let mut client = create_test_client();
     client.current_command_ce_setting = ExecutionColumnEncryptionSetting::Enabled;
     insert_test_cek(&mut client, "@out", vec![0u8; 32]);
-    let token = ae_return_value_token("@out", ColumnValues::Int(5), Some(ae_crypto_metadata()));
+    let token = ae_return_value_token(
+        "@out",
+        ColumnValues::Int(0x1234_5678),
+        Some(ae_crypto_metadata()),
+    );
     let err = client.finalize_return_value(token).unwrap_err();
-    assert!(matches!(err, crate::error::Error::ColumnEncryptionError(_)));
+    // The diagnostic names the type only: the value is the parameter's data.
+    assert_eq!(
+        err.to_string(),
+        "Column encryption error: Encrypted output parameter @out was expected to arrive as \
+         varbinary cipher bytes, but decoded as Int"
+    );
 }
 
 #[test]

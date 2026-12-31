@@ -107,10 +107,15 @@ fn read_i32(row: &[ColumnValues], index: usize) -> TdsResult<i32> {
         Some(ColumnValues::TinyInt(v)) => Ok(*v as i32),
         Some(ColumnValues::SmallInt(v)) => Ok(*v as i32),
         Some(ColumnValues::BigInt(v)) => Ok(*v as i32),
-        other => Err(Error::ColumnEncryptionError(format!(
-            "sp_describe_parameter_encryption: expected integer at column {index}, got {other:?}"
-        ))),
+        other => Err(unexpected_cell("integer", index, other)),
     }
+}
+
+fn unexpected_cell(expected: &str, index: usize, cell: Option<&ColumnValues>) -> Error {
+    Error::ColumnEncryptionError(format!(
+        "sp_describe_parameter_encryption: expected {expected} at column {index}, got {}",
+        cell.map_or("no column", ColumnValues::variant_name)
+    ))
 }
 
 /// Reads a `u8` from an integer result-set cell.
@@ -122,9 +127,7 @@ fn read_u8(row: &[ColumnValues], index: usize) -> TdsResult<u8> {
 fn read_bytes(row: &[ColumnValues], index: usize) -> TdsResult<Vec<u8>> {
     match row.get(index) {
         Some(ColumnValues::Bytes(v)) => Ok(v.clone()),
-        other => Err(Error::ColumnEncryptionError(format!(
-            "sp_describe_parameter_encryption: expected binary at column {index}, got {other:?}"
-        ))),
+        other => Err(unexpected_cell("binary", index, other)),
     }
 }
 
@@ -132,9 +135,7 @@ fn read_bytes(row: &[ColumnValues], index: usize) -> TdsResult<Vec<u8>> {
 fn read_string(row: &[ColumnValues], index: usize) -> TdsResult<String> {
     match row.get(index) {
         Some(ColumnValues::String(s)) => Ok(s.to_utf8_string()),
-        other => Err(Error::ColumnEncryptionError(format!(
-            "sp_describe_parameter_encryption: expected string at column {index}, got {other:?}"
-        ))),
+        other => Err(unexpected_cell("string", index, other)),
     }
 }
 
@@ -313,5 +314,36 @@ mod tests {
         let mut bad = row.clone();
         bad[RS2_COLUMN_ENCRYPTION_KEY_ORDINAL] = sql("not-an-int");
         assert!(parse_parameter_info(&bad).is_err());
+    }
+
+    #[test]
+    fn cell_type_errors_name_the_variant_not_the_value() {
+        let row = [sql("secret-text"), ColumnValues::Int(0x1234_5678)];
+        let cases = [
+            (
+                read_i32(&row, 0).unwrap_err(),
+                "integer at column 0, got String",
+            ),
+            (
+                read_bytes(&row, 1).unwrap_err(),
+                "binary at column 1, got Int",
+            ),
+            (
+                read_string(&row, 1).unwrap_err(),
+                "string at column 1, got Int",
+            ),
+            (
+                read_string(&row, 2).unwrap_err(),
+                "string at column 2, got no column",
+            ),
+        ];
+        for (err, expected) in cases {
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "Column encryption error: sp_describe_parameter_encryption: expected {expected}"
+                )
+            );
+        }
     }
 }
