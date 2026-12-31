@@ -346,6 +346,10 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   the helper now run per value on workloads it never serves? Ask for an Ir-per-unit measurement
   on an existing benchmark that reaches the dispatch but not the new path.
 
+- **Inherited name rules can hide a second kind of name.** When a method's docs say its names
+  follow another method's rules, does the method also accept a different kind of server name
+  (such as a transaction name besides a savepoint) that matches differently? Check case and
+  collation for each kind, and check whether one error variant reports opposite outcomes.
 - **Facade methods can hide native timeout defaults.** If a wrapper omits native timeout options,
   does each public entry point document its effective deadline and what an external timeout means
   for connection reuse and server outcomes? Trace the defaults and check the rendered rustdoc.
