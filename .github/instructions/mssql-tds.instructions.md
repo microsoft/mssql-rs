@@ -274,6 +274,14 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   destructuring rather than manual `self.field = ...` lists that silently miss newly added fields.
   When carrying or adding any `clear*`/`reset*` helper, sweep every touched `clear*`/`reset*`
   method in the diff for exhaustiveness before pushing.
+- Release transient per-session receive arenas inside the reusable-session cache's own admission
+  preparation helper rather than relying on higher-level check-in wrappers to remember before
+  caching (especially when carving a cache layer ahead of its callers). *Audit question:* after a
+  session consumes arena-allocating payloads and is admitted through every cache push entry point,
+  do its transient receive arenas drop back to zero capacity while intentionally reused reader
+  buffers stay bounded? *Required test shape:* feed a non-boundary number of arena-allocating
+  frames on every cache push entry point, assert non-zero receive-arena capacity before admission
+  and zero capacity after admission, and falsify by removing the release call.
 - Reject and retire on any outbound send or cancellation re-entry while a prior cancellation
   remains unacknowledged. *Audit question:* if a cancellation future drops after committing its
   packet, can re-entering any cancellation or send path emit a second frame instead of rejecting

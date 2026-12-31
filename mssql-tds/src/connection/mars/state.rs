@@ -907,10 +907,12 @@ impl MarsSessionCache {
     }
 }
 
-/// Readies a transport to idle in the session cache: nothing left to read, and
-/// no reset hook or armed reset of the request that used it.
+/// Readies a transport to idle in the session cache: nothing left to read,
+/// receive arenas released, and no reset hook or armed reset of the request
+/// that used it.
 pub(super) fn prepare_for_session_cache(transport: &mut NetworkTransport) {
     crate::io::packet_reader::TdsPacketReader::reset_reader(transport);
+    transport.release_smp_recv_arena();
     transport.set_on_reset_enqueued(None);
     transport.clear_reset_arm();
     transport.set_pending_bulk_load_preamble(false);

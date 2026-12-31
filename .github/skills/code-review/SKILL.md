@@ -807,8 +807,10 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   every variant (tested through the real parser rather than hand-assembled tuples), whether every
   `reset*`/`clear*`/`restore*`/`adopt*` method (and every nested cleanup helper it delegates to) on
   a reused struct enforces compile-time field exhaustiveness via `*self = Self::new()`, full
-  struct-literal replacement, or `let Self { ... } = self;` without `..`, and whether
-  every helper, closing-state bookkeeping update, and adaptive derived-limit update has
+  struct-literal replacement, or `let Self { ... } = self;` without `..`, whether every
+  reusable-session cache's admission preparation helper itself releases transient receive arenas
+  (asserting non-zero pre-admission and zero post-admission capacity on every push entry point),
+  and whether every helper, closing-state bookkeeping update, and adaptive derived-limit update has
   mutation-tested coverage per [`mssql-tds.instructions.md`](../../instructions/mssql-tds.instructions.md).
 - **Layered post-commit hooks can wipe refusal tracking, pre-drain peer close or detach can race
   pending refusal reconciliation, and timer-wheel rounding can let expired waits poll work.**

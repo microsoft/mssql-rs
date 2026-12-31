@@ -1381,11 +1381,18 @@ async fn session_cache_push_and_push_clean_client_prepare_reused_sessions() {
     assert_eq!(cache.len(), 0);
 
     // Seed per-request state on BOTH a grown child client (`push_clean_client`)
-    // and an ungrown transport (`push`) before caching, then verify reuse clears
-    // all per-request state through BOTH cache admission paths.
+    // and an ungrown transport (`push`) after consuming arena-allocating frames,
+    // then verify reuse clears all per-request state and releases the SMP
+    // receive arenas through BOTH cache admission paths.
     let grown = mux.open_session().unwrap();
     let grown_sid = grown.sid();
-    retrieve_fast(&mut server, &grown, 1, 64).await;
+    // 64 frames grow the window (+192) and land on an exact 8-frame arena
+    // boundary; the 65th allocates a fresh receive arena with 56,000 bytes left.
+    retrieve_fast(&mut server, &grown, 1, 65).await;
+    assert!(
+        grown.recv_arena_capacity() > 0,
+        "precondition: grown session allocated receive arena before caching"
+    );
     let mut client = build_smp_client(grown);
     let client_hook_hits = seed_session_state(
         client
@@ -1395,8 +1402,13 @@ async fn session_cache_push_and_push_clean_client_prepare_reused_sessions() {
     );
     assert!(cache.push_clean_client(client).is_none());
 
-    let mut ungrown =
-        NetworkTransport::from_smp_session(mux.open_session().unwrap(), &test_template());
+    let ungrown_session = mux.open_session().unwrap();
+    retrieve_fast(&mut server, &ungrown_session, 1, 1).await;
+    assert!(
+        ungrown_session.recv_arena_capacity() > 0,
+        "precondition: ungrown session allocated receive arena before caching"
+    );
+    let mut ungrown = NetworkTransport::from_smp_session(ungrown_session, &test_template());
     let transport_hook_hits = seed_session_state(&mut ungrown);
     assert!(cache.push(ungrown).is_none());
     assert_eq!(cache.len(), 2);
@@ -1427,6 +1439,11 @@ async fn session_cache_push_and_push_clean_client_prepare_reused_sessions() {
             CachedMarsSession::Client(c) => c.transport.as_network_mut().expect("SMP network"),
             CachedMarsSession::Transport(net) => net,
         };
+        assert_eq!(
+            transport.smp_recv_arena_capacity(),
+            Some(0),
+            "{label}: SMP receive arenas released before idling in session cache"
+        );
         assert_eq!(
             transport.take_reset_mode(),
             ResetConnectionMode::None,
