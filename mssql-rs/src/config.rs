@@ -357,6 +357,7 @@ pub struct Config {
     readonly: bool,
     encryption: EncryptionLevel,
     application_name: Option<String>,
+    application_id: u16,
     instance_name: Option<String>,
     client_name: Option<String>,
     send_string_parameters_as_unicode: bool,
@@ -385,6 +386,7 @@ impl Config {
             readonly: false,
             encryption: EncryptionLevel::On,
             application_name: None,
+            application_id: crate::SQL_REGISTERED_APPLICATION_UNKNOWN,
             instance_name: None,
             client_name: None,
             send_string_parameters_as_unicode: true,
@@ -658,6 +660,15 @@ impl Config {
         self
     }
 
+    /// Set the UserAgent application ID independently of [`Self::application_name`].
+    ///
+    /// Defaults to [`crate::SQL_REGISTERED_APPLICATION_UNKNOWN`]. Any `u16` is valid,
+    /// including IDs not yet named by a `SQL_REGISTERED_APPLICATION_*` constant.
+    pub fn application_id(&mut self, id: u16) -> &mut Self {
+        self.application_id = id;
+        self
+    }
+
     /// Set the named instance (e.g., `SQLEXPRESS`).
     ///
     /// When set, the client uses SQL Browser to resolve the port.
@@ -804,6 +815,7 @@ impl Config {
         ctx.multi_subnet_failover = Some(self.multi_subnet_failover);
 
         // UserAgent feature extension (TDS 0x10)
+        ctx.user_agent.application_id = self.application_id;
         ctx.user_agent.set_library_name(DRIVER_NAME.to_string());
         ctx.user_agent
             .set_driver_version(env!("CARGO_PKG_VERSION").to_string());

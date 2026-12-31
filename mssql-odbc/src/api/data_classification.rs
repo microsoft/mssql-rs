@@ -479,6 +479,46 @@ mod tests {
     }
 
     #[test]
+    fn session_recovery_preserves_registered_application() {
+        use crate::api::SQLSetConnectAttrW;
+        use crate::api::odbc_types::{SQL_COPT_SS_REGISTERED_APPLICATION, SQL_IS_UINTEGER};
+
+        let server = Server::start(DataClassificationAck::Requested, |registry| {
+            registry.set_session_recovery(true);
+            registry.register("KILL SESSION", QueryResponse::select_one());
+            registry.close_connection_after("KILL SESSION");
+            registry.register("SELECT 1", QueryResponse::select_one());
+        });
+        let mut h = TestHandles::with_env_dbc();
+        assert_eq!(
+            unsafe {
+                SQLSetConnectAttrW(
+                    h.dbc,
+                    SQL_COPT_SS_REGISTERED_APPLICATION,
+                    0x8001usize as SqlPointer,
+                    SQL_IS_UINTEGER,
+                )
+            },
+            SQL_SUCCESS
+        );
+
+        let stmt = execute(&server, &mut h, "KILL SESSION");
+        assert_eq!(unsafe { sql_close_cursor(stmt) }, SQL_SUCCESS);
+        expire_liveness_check(h.dbc);
+        exec(stmt, "SELECT 1");
+
+        server.runtime.block_on(async {
+            let store = server.connections.lock().await;
+            assert_eq!(store.count(), 2);
+            for (index, (&id, connection)) in store.all().iter().enumerate() {
+                assert_eq!(store.login_details(id).unwrap().recovery_login, index == 1);
+                let agent = connection.received_user_agent().unwrap();
+                assert!(agent.ends_with("|8001|0"), "{agent}");
+            }
+        });
+    }
+
+    #[test]
     fn a_version_2_request_returns_the_ranks_verbatim() {
         let wire = classified_token(true);
         let registered = wire.clone();

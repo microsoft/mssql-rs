@@ -64,6 +64,14 @@ The example trusts the server certificate for local development. Remove
 `trust_cert()` and use a trusted certificate for production.
 `Debug` output for `Config` and `AuthMethod` redacts passwords and access tokens.
 
+### Registered application ID
+
+Middleware can identify itself at login with
+`config.application_id(mssql_rs::SQL_REGISTERED_APPLICATION_PYTHON_DJANGO)`.
+This is independent of `application_name`. The default is `0` (unknown).
+The crate exports the ODBC `SQL_REGISTERED_APPLICATION_*` constants and accepts
+any `u16`, including IDs registered after this release.
+
 ## Migration from tiberius
 
 | tiberius | mssql-rs |
