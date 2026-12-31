@@ -29,7 +29,9 @@ Do not force citations onto mechanical Rust helpers with no protocol rule.
    consult the official links in [`docs/protocols/README.md`](../../../docs/protocols/README.md)).
    - Format: `MS-TDS 2.2.6.4` or `MC-SMP 2.2.1` (prefer the most specific section number).
 2. **Known spec traps:** if the behavior resolves an ambiguity or server contradiction, also cite
-   [`docs/protocols/spec-ambiguities.md`](../../../docs/protocols/spec-ambiguities.md).
+   [`docs/protocols/spec-ambiguities.md`](../../../docs/protocols/spec-ambiguities.md) — and verify
+   that the cited `## <Doc> <Section>` entry already exists in that file at this commit (or land
+   the entry in the same PR, scoped strictly to files/symbols/tests present at this commit).
 3. **Reference drivers:** cite the driver and symbol/location when matching non-spec parity (e.g.
    `msodbcsql` file/function or `Microsoft.Data.SqlClient` method).
 4. **Local design choices:** when no spec or reference rule mandates the choice, state the *why*
@@ -56,7 +58,12 @@ Do not force citations onto mechanical Rust helpers with no protocol rule.
 - Byte-level constants, endianness choices, and protocol branches cite a verified section number or
   reference source.
 - Every cited `MS-TDS` / `MC-SMP` section number is verified against
-  `docs/protocols/.local/section-index.md` (when present) or the official specification.
+  `docs/protocols/.local/section-index.md` (when present) or the official specification, and its
+  text states the claim the comment cites it for, not only the topic: a message's section can
+  leave a field of the token that answers it to that token's own section.
+- Every `docs/protocols/spec-ambiguities.md` citation in the diff resolves to an existing
+  `## <Doc> <Section>` heading in `docs/protocols/spec-ambiguities.md` at this commit, with zero
+  unlanded files or test names in its `Pinned by` list.
 - A comment that names a specific ledger entry quotes its heading exactly as written in
   `docs/protocols/spec-ambiguities.md`, so a text search for the quoted name finds the entry.
 - Comments stay concise and explain *why* rather than restating Rust syntax.
