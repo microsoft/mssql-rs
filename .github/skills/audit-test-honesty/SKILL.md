@@ -397,7 +397,8 @@ closes a way such a test passed with the guard reverted.
   already dead (assert nothing was sent), a read that never finishes, a read that finishes but
   DONE_ATTN is withheld, an undecodable reply to ATTENTION, a stalled ATTENTION write, and a peer
   dropped before the write (assert the stream is gone). Falsify each arm's abort on its own.
-- **`[MC-SMP]` teardown.** After DONE_ATTN with a failed framing tail, require the session released,
+- **`[MC-SMP]` teardown.** After DONE_ATTN with a failed framing tail (and no fatal ERROR,
+  DONE_SRVERROR or unvalidated withdrawal), require the session released,
   that session's FIN as the next non-ACK frame while the transport is alive, and a sibling send
   that succeeds. With DONE_ATTN withheld, on both the explicit send and the interrupted read,
   require the session released, peer EOF with no FIN, and a sibling send that fails.

@@ -433,7 +433,7 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   and a real-transport follow-up send that skips the liveness check. Apply the unread-response
   audit questions in `mssql-tds.instructions.md` (transport-set dead flags, re-derived gates,
   recovery disarm on a desync, the site's own policy at a terminal DONE) and check the tests
-  against [`audit-test-honesty` ? Unread-response retirement tests](../audit-test-honesty/SKILL.md#unread-response-retirement-tests).
+  against [`audit-test-honesty` § Unread-response retirement tests](../audit-test-honesty/SKILL.md#unread-response-retirement-tests).
 - **Can an error or log format a token, or the payload a match arm binds, with Debug?** `{token:?}`,
   `?other`, `?return_status` and `"{:?}", return_status` all carry ROW, RETURNVALUE or RETURNSTATUS
   values, at any level. Check every arm that binds one of these tokens rather than grepping one

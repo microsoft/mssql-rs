@@ -75,8 +75,11 @@ pub(crate) trait TdsTransport: TdsTokenStreamReader + Send + Sync + std::fmt::De
     /// answer to a different request. Implementations must drop this
     /// transport's stream, not only mark it dead, because some requests send
     /// without checking liveness; that is why callers may ignore the return
-    /// value. On `[MC-SMP]` that releases only the session, and the shared
-    /// connection is retired only while the request may still run.
+    /// value. On `[MC-SMP]` the session is released, and the shared connection
+    /// is retired too when the request may still run, its withdrawal was not
+    /// validated, or unread state holds a fatal ERROR or DONE_SRVERROR
+    /// (`retire_if_request_may_be_active`). DONE_ATTN alone therefore does not
+    /// promise that sibling sessions survive.
     async fn send_attention_with_timeout(
         &mut self,
         context: &ParserContext,

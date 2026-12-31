@@ -372,14 +372,15 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   `next_response_token` and `receive_token` loop, not by name, then check each `?` and early
   `return` in it, unless the caller keeps the batch open for a later retiring drain. On `[MC-SMP]`, end a failed session according to whether its request may still
   run (`retire_if_request_may_be_active`): after DONE_ATTN with only a failed framing tail, release
-  the session with a FIN and keep the connection; after an unacknowledged ATTENTION, retire the
+  the session with a FIN and keep the connection unless unread state holds a fatal ERROR or
+  DONE_SRVERROR or the withdrawal was not validated; after an unacknowledged ATTENTION, retire the
   shared connection with no FIN (`docs/protocols/spec-ambiguities.md`, `MC-SMP 3.1.4.4`).
   *Audit question:* what does the caller see, and is the connection reusable,
   when the stream ends or desyncs *after* a non-final DONE, with and without ERRORs before it?
-  *Required test shape:* drive the public request entry over `DONE_MORE` ? end of stream
-  (transport loss: dead, recovery still armed) and ERROR ? `DONE_MORE` ? unexpected token (dead,
+  *Required test shape:* drive the public request entry over `DONE_MORE` → end of stream
+  (transport loss: dead, recovery still armed) and ERROR → `DONE_MORE` → unexpected token (dead,
   recovery disarmed, and the error variant the site's precedence requires), plus the legs in
-  [`audit-test-honesty` ? Unread-response retirement tests](../skills/audit-test-honesty/SKILL.md#unread-response-retirement-tests).
+  [`audit-test-honesty` § Unread-response retirement tests](../skills/audit-test-honesty/SKILL.md#unread-response-retirement-tests).
   Every read after a non-final DONE is a new
   `.await` the caller can drop: arm a request-boundary guard before the drain (a flag settled at
   both `begin_command` and `check_connection`, as for reset verification) and pin it with the
@@ -485,7 +486,7 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   rather than inferring one from the response boundary. Converting a pre-existing dead-flag
   return re-derives its gate (a MORE-only gate aborts a response that already ended; use
   `ends_response()`). *Audit question:* does every early return that stops mid-response abort the
-  transport ? new ones, pre-existing ones (list every `mark_known_dead()` caller that returns
+  transport — new ones, pre-existing ones (list every `mark_known_dead()` caller that returns
   before the terminal DONE, including protocol-state checks such as count mismatches and an
   unacknowledged reset, and every place the transport sets `known_dead` itself, such as an
   interrupted read or ATTENTION send that never reached DONE_ATTN), and rejections made newly
@@ -503,7 +504,7 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   site, and a control where the rejected DONE ends the response and asserts that site's existing
   outcome, so neither an RPC_IN_BATCH-only gate nor an unconditional abort survives. Isolate each
   site, cover each interruption arm and bound every call as in
-  [`audit-test-honesty` ? Unread-response retirement tests](../skills/audit-test-honesty/SKILL.md#unread-response-retirement-tests).
+  [`audit-test-honesty` § Unread-response retirement tests](../skills/audit-test-honesty/SKILL.md#unread-response-retirement-tests).
 - Protocol errors and logs name a ROW, RETURNVALUE or RETURNSTATUS token by
   `TdsClient::token_variant_name`, never by Debug: not `{token:?}`, and not the payload a match
   arm binds, in either field form (`?return_status`, or `?other` when the catch-all can receive
