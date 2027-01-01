@@ -935,31 +935,44 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   to retirement, and `finish_cache_push` reconciles dirty `Dispose` skipped-response invalidation
   and active-txn / unscannable / unsettled / dead-mux retirement under the existing `lifecycle`
   lock before releasing it — publishing `BrokenUnrecoverable`, clearing the cache, and setting a
-  lock-free/callback-free multiplexer stop gate — so neither concurrent admission nor a
-  pre-admitted sibling checkout can pop a newly cached session carrying a stale active txn or open
-  a fresh `SYN`, while sharing a single clean-physically-dead no-skipped-response predicate
-  (paired with finalized clean terminal RX evidence so a dropped `Weak<SmpReadCell>` after
-  `driver_ended` never overrides a proven-empty terminal snapshot) across both rejected-cache
-  disposal and child `classify_for_mars_cache`, and always upgrading `BrokenIdle ->
-  BrokenUnrecoverable` in `invalidate_skipped_response`; that terminal failure publication
-  synchronizes directly with `SmpReadCell` ownership (staging the original `FatalSmpError` — first
-  writer wins, preserving `Io(ErrorKind)`/`Protocol` over concurrent `mux.abort()` generic
-  `Closed` — and flipping a callback-free `failure_pending` stop gate before `io.stream.abort()`,
-  before cell unlock on every terminal arm including `Terminal::ShutDown` and `SmpDriver::drop`,
-  and immediately on inline `io.fatal` while keeping `io.fatal` ahead of `abort` in `poll_io`,
-  claiming `terminal_hook_deferred`, setting `io.stopped = true`, and snapshotting exact
-  `!io.rx().is_empty()` strictly *under exclusive `SmpIo` ownership* — never swapping `deferred`
-  unlocked on a stale pre-unlock snapshot and never bypassing `SmpIoGuard` with a raw guard in
-  `SmpDriver::drop` — running the `ReleaseNotice`/`task_wanted` driver-wake handshake after every
-  non-driver cell unlock including `publish_terminal_hook`, rechecking shared abort/death inside
-  `SmpDriver::poll_loop` *after* acquiring `SmpReadCell`, at the top of `WriteState::Idle` before
-  graceful FIN fan-out/`poll_shutdown`/command dequeue, under `entry.core.lock()` across FIN
-  fan-out and every `stamp_cmd` arm (`SYN`/`DATA`/`ACK`/`FIN`), unconditionally in `start_batch`
-  even when coalescing is off, and before `poll_write`/`poll_shutdown`, passing a caller-owned
-  `&mut DeferredFailureHook` sink declared *before* outer `MarsConnection` locks straight into
-  `SmpIoGuard` so even a panic unwind before probe return deposits the claimed hook and fires
-  `on_physical_transport_failure` strictly *after* outer locks drop without self-deadlock, and
-  preserving failure-time disqualifiers including deferred
+  lock-free/callback-free multiplexer stop gate — and `checkout_cached_or_open` serializes cache
+  pop and new-`SYN` allocation with `lifecycle` so neither concurrent admission nor a pre-admitted
+  sibling checkout can pop a newly installed cache replacement carrying a stale active txn or open
+  a fresh `SYN` even mid-reconciliation, while sharing a single clean-physically-dead
+  no-skipped-response predicate gated on positive `terminal_rx_finalized` evidence (remaining
+  `false` while any in-flight read still holds `SmpReadCell` unfinalized, and stopping buffered
+  frame dispatch once physical abort/death lands) across both rejected-cache disposal and child
+  `classify_for_mars_cache`, and always upgrading `BrokenIdle -> BrokenUnrecoverable` in
+  `invalidate_skipped_response`; that terminal failure publication synchronizes directly with
+  `SmpReadCell` ownership (staging the original `FatalSmpError` — first writer wins for plain
+  `abort`, preserving `Io(ErrorKind)`/`Protocol` over generic `Closed`, while pre-publication
+  `request_retire` on `!dead` upgrades staged errors to `Retired` and late `request_retire` on
+  `BrokenIdle` invalidates `awaits_recovery()` and promotes `BrokenIdle -> BrokenUnrecoverable` —
+  and flipping a callback-free `failure_pending` stop gate before `io.stream.abort()`, before
+  cell unlock on every terminal arm including `Terminal::ShutDown` and `SmpDriver::drop`, and
+  immediately on inline `io.fatal` while keeping `io.fatal` ahead of `abort` in `poll_io`, gating
+  external `open_session`, `send`/enqueue/inline write-and-flush loops, `probe_arrived`,
+  `see_arrived`, and `SmpSession::is_dead` on `is_stopping_or_dead()` while empty-queue readers
+  await driver publication so `mux.is_dead()` and `on_physical_failure` hold on `Err`, and
+  setting `peer_eof_observed` at `eof_grace_cmds` yield so `MarsConnection` blocks
+  `try_prepare_reset` while preserving bounded half-close `Shutdown` grace, claiming
+  `terminal_hook_deferred`, setting `io.stopped = true`, snapshotting exact `!io.rx().is_empty()`,
+  and setting `terminal_rx_finalized` strictly *under exclusive `SmpIo` ownership* — never
+  swapping `deferred` unlocked on a stale pre-unlock snapshot and never bypassing `SmpIoGuard`
+  with a raw guard in `SmpDriver::drop` — running the `ReleaseNotice`/`task_wanted` driver-wake
+  handshake after every non-driver cell unlock including `publish_terminal_hook`, rechecking
+  shared abort/death inside `SmpDriver::poll_loop` *after* acquiring `SmpReadCell`, at the top of
+  `WriteState::Idle` before graceful FIN fan-out/`poll_shutdown`/command dequeue, under
+  `entry.core.lock()` across FIN fan-out and every `stamp_cmd` arm (`SYN`/`DATA`/`ACK`/`FIN`,
+  preserving `was_refused_dirty()` on aborted tracked starts), unconditionally in `start_batch`
+  even when coalescing is off, and before every `poll_write`, `poll_flush`, and `poll_shutdown`
+  (driver and inline), passing a caller-owned `&mut DeferredFailureHook` sink declared *before*
+  outer `MarsConnection` locks straight into `SmpIoGuard` so even a panic unwind before probe
+  return deposits the claimed hook and fires `on_physical_transport_failure` strictly *after*
+  outer locks drop without self-deadlock, comparing `MarsClientDisposition::synced_dequeue_epoch`
+  against atomic `(recv_payload_epoch, recv_queue)` snapshots under `entry.core` so reverse
+  `ResetCarrierGuard::drop` defers re-arm across dequeue-to-mirror gaps, and preserving
+  failure-time disqualifiers including deferred
   `finish_disposal_and_rearm`/`finish_invalidation_and_rearm` while keeping `phase` a strict leaf
   lock) across polled EOF, inline read/write EOF/errors, `Terminal::ShutDown`, driver shutdown
   `Drop`, and direct `abort` without treating true empty-cell contention or post-shutdown-discard
@@ -967,9 +980,12 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   scanner on entry, partial-packet stall, and complete packets without read-ahead tail reseeding;
   that low-level `checkin_session` and post-`ENVCHANGE 18` `settle_carrier_guard` check fatal
   evidence before caching or waking siblings; that incremental token-prefix scanners check
-  `TransportIo::Smp` first (avoiding `NBCROW` bitmap scans on non-MARS transports, tracking
-  `wire_row_end_rearmed` and `prefix_dropped` to prevent `O(N^2)` rescanning on multi-NULL rows
-  and packed control tokens), respect `MS-TDS 2.2.7.9` `ENVCHANGE 0x0F` external `L_VARBYTE`
+  `TransportIo::Smp` first (avoiding `NBCROW` bitmap scans on non-MARS transports, caching
+  `active_row_wire_end_col` once per row including `PlpPaused` fresh-row starts and
+  `rearm_frontier_pos` per packet plus preserving `prefix_dropped` across coalesced EOM read-ahead
+  packets to prevent `O(N^2)` rescanning on mixed streams like leading-NULL `NBCROW`s and packed
+  `DONE + COLMETADATA` alongside homogeneous controls), respect `MS-TDS 2.2.7.9` `ENVCHANGE 0x0F`
+  external `L_VARBYTE`
   framing, skip `RETURNSTATUS` (`0x79`) and catch non-terminal `DONE_SRVERROR`, latch parsed fatal
   tokens AND retire the shared `[MC-SMP]` connection immediately via `note_smp_parsed_token()` /
   `note_smp_buffered_control_token()`, and re-arm `inbound_fatal_scanner.prefix` directly at

@@ -246,6 +246,7 @@ impl SmpDriver {
             if !io.rx().is_empty() {
                 self.shared.note_truncated_rx_on_failure();
             }
+            self.shared.note_terminal_rx_finalized();
             // Stage the original fatal error FIRST (preserving `Io(ErrorKind)`
             // / `Protocol` over any concurrent `mux.abort()` generic `Closed`)
             // and flip the callback-free stop gate BEFORE `io.stream.abort()`
@@ -557,19 +558,27 @@ impl SmpDriver {
                     }
                     io.write = WriteState::Flushing { deadline };
                 }
-                WriteState::Flushing { .. } => match Pin::new(&mut *io.stream).poll_flush(cx) {
-                    Poll::Ready(Ok(())) => {
-                        for tx in io.batch_done.drain(..) {
-                            let _ = tx.send(Ok(()));
-                        }
-                        io.write = WriteState::Idle;
-                    }
-                    Poll::Ready(Err(err)) => {
-                        self.fail_and_abort(FatalSmpError::io("SMP flush failed", err));
+                WriteState::Flushing { .. } => {
+                    if self.shared.is_dead() || self.shared.poll_abort_requested(cx) {
+                        self.fail_and_abort(FatalSmpError::Closed(
+                            "SMP transport connection aborted".to_string(),
+                        ));
                         return LoopStep::Done;
                     }
-                    Poll::Pending => return LoopStep::Pending,
-                },
+                    match Pin::new(&mut *io.stream).poll_flush(cx) {
+                        Poll::Ready(Ok(())) => {
+                            for tx in io.batch_done.drain(..) {
+                                let _ = tx.send(Ok(()));
+                            }
+                            io.write = WriteState::Idle;
+                        }
+                        Poll::Ready(Err(err)) => {
+                            self.fail_and_abort(FatalSmpError::io("SMP flush failed", err));
+                            return LoopStep::Done;
+                        }
+                        Poll::Pending => return LoopStep::Pending,
+                    }
+                }
                 WriteState::ShuttingDown { done_tx } => {
                     if self.shared.is_dead() || self.shared.poll_abort_requested(cx) {
                         self.fail_and_abort(FatalSmpError::Closed(
@@ -909,21 +918,26 @@ impl SmpDriver {
                     let frees_quota = core.reserved_sends() >= MAX_LOCAL_INFLIGHT_SENDS_PER_SID;
                     // Disarm before consuming the reservation so Drop cannot double-release.
                     credit.disarm();
+                    // Evaluate dirty-refusal evidence under `entry.core` BEFORE
+                    // the abort branch so a tracked start aborted with queued,
+                    // dequeued, or buffered `io.rx` inbound bytes preserves
+                    // `was_refused_dirty()` in parity with `drain_remaining_cmds`.
+                    let dirty_refusal = require_drained_epoch.is_some_and(|epoch| {
+                        core.recv_payload_epoch() != epoch
+                            || core.has_queued_recv_bytes()
+                            || holds_payload_for(rx, entry.sid)
+                    });
                     if self.shared.is_dead() {
                         core.release_reserved_send();
                         if let Some(generation) = stamp_track {
-                            entry.finish_tracked_send(generation, true);
+                            if dirty_refusal {
+                                entry.finish_tracked_send_dirty(generation);
+                            } else {
+                                entry.finish_tracked_send(generation, true);
+                            }
                         }
                         (Err(self.shared.dead_error()), frees_quota, true)
                     } else {
-                        // Reject queued, buffered, or already-dequeued inbound payload
-                        // before stamping (see `smp::io::holds_payload_for` for what
-                        // passes unseen: the driver stamps its writes before it reads).
-                        let dirty_refusal = require_drained_epoch.is_some_and(|epoch| {
-                            core.recv_payload_epoch() != epoch
-                                || core.has_queued_recv_bytes()
-                                || holds_payload_for(rx, entry.sid)
-                        });
                         let stamped = if dirty_refusal {
                             core.release_reserved_send();
                             Err(Error::ProtocolError(format!(
@@ -1115,6 +1129,14 @@ impl SmpDriver {
         let mut frames_completed = 0usize;
         let mut read_ops = 0usize;
         loop {
+            // Stop before dispatching newly read frames if physical abort/death
+            // landed while `poll_read_rx` was running, leaving those bytes in
+            // `io.rx` so terminal finalization records non-empty RX rather than
+            // dispatching them into a dropped/detached SID and publishing `BrokenIdle`.
+            // Keep `self.peer_read_eof` reachable across bounded `eof_grace_cmds` yields.
+            if self.shared.is_dead() || (io.stopped && !self.peer_read_eof) {
+                return LoopStep::Pending;
+            }
             // Dispatch every complete buffered frame before reading again, so a
             // later EOF or read error never preempts frames that fully arrived.
             let needed = match next_buffered_frame(io.rx()) {
@@ -1173,6 +1195,10 @@ impl SmpDriver {
             match poll_read_rx(io, cx) {
                 Poll::Ready(Ok(0)) => {
                     self.peer_read_eof = true;
+                    // Signal EOF immediately to `MarsConnection` so an active
+                    // txn/recovery disqualifier cannot be cleared during the
+                    // bounded `eof_grace_cmds` yield before `Terminal::Failed`.
+                    self.shared.note_peer_eof_observed();
                     // Stop inline readers/writers from observing persistent EOF and
                     // setting `io.fatal` before a queued graceful `Shutdown` runs.
                     io.stopped = true;
@@ -1368,6 +1394,10 @@ impl Drop for SmpDriver {
             self.shared.request_abort();
             if let Some(mut io) = self.cell.try_lock_io() {
                 io.stopped = true;
+                if !io.rx().is_empty() {
+                    self.shared.note_truncated_rx_on_failure();
+                }
+                self.shared.note_terminal_rx_finalized();
                 if !matches!(self.terminal, Some(Terminal::ShutDown { .. })) {
                     io.stream.abort();
                 }

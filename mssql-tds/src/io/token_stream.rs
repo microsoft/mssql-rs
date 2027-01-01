@@ -162,17 +162,21 @@ impl RowPauseState {
     }
 
     /// True when zero non-NULL wire columns remain from `next_col` through the
-    /// end of this row (0-column row, all-NULL `NBCROW` right at cursor
-    /// positioning, or after decoding the last non-NULL column when all
-    /// remaining columns are bitmap-NULL).
-    pub(crate) fn wire_row_complete_from(&self, next_col: usize) -> bool {
+    /// Returns the smallest column index from which zero wire payload bytes
+    /// remain for this row: `columns.len()` for ordinary `ROW`, or for `NBCROW`
+    /// the index just past the last non-NULL column in the bitmap (`0` for a
+    /// 0-column row or an all-NULL `NBCROW`). Computed once per row on SMP so
+    /// subsequent column exits check `next_col >= end_col` in O(1).
+    pub(crate) fn wire_row_end_col(&self) -> usize {
         let cols = self.metadata.columns.len();
-        if next_col >= cols {
-            return true;
+        let Some(bitmap) = self.nbc_null_bitmap.as_ref() else {
+            return cols;
+        };
+        let mut end = cols;
+        while end > 0 && bitmap[(end - 1) / 8] & (1 << ((end - 1) % 8)) != 0 {
+            end -= 1;
         }
-        self.nbc_null_bitmap.as_ref().is_some_and(|bitmap| {
-            (next_col..cols).all(|col| bitmap[col / 8] & (1 << (col % 8)) != 0)
-        })
+        end
     }
 }
 

@@ -389,6 +389,17 @@ pub(crate) struct SmpShared {
     /// deferred to an active `SmpReadCell` holder still observes exact post-read
     /// `truncated_rx_on_failure` instead of firing early.
     hook_fired: AtomicBool,
+    /// Set strictly when the terminal owner (`SmpDriver::poll_loop`,
+    /// `SmpDriver::drop`, `SmpReadCell::claim_under_lock`, or
+    /// `SmpReadCell::publish_terminal_hook`) has set `io.stopped = true` and
+    /// finalized the post-read `!io.rx().is_empty()` snapshot. Remains `false`
+    /// while another thread still holds an in-flight read on `SmpReadCell`.
+    terminal_rx_finalized: AtomicBool,
+    /// Set when `SmpDriver::poll_reads` observes peer EOF (`Ok(0)`), including
+    /// during the bounded `eof_grace_cmds` yield before `Terminal::Failed`, so
+    /// `MarsConnection` refuses to clear active-transaction or recovery
+    /// disqualifiers while preserving bounded half-close `Shutdown` grace.
+    peer_eof_observed: AtomicBool,
     /// Set before publishing physical transport failure when `io.rx` still held
     /// undispatched/truncated bytes (an incomplete SMP header or `DATA` frame),
     /// disqualifying idle session recovery (`BrokenIdle`).
@@ -450,6 +461,8 @@ impl SmpShared {
             caught_up_notify: Notify::new(),
             queued_cmds: AtomicUsize::new(0),
             hook_fired: AtomicBool::new(false),
+            terminal_rx_finalized: AtomicBool::new(false),
+            peer_eof_observed: AtomicBool::new(false),
             truncated_rx_on_failure: AtomicBool::new(false),
             spare_frames: Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -778,6 +791,18 @@ impl SmpShared {
     /// holder if terminal publication is deferred across contention.
     pub(crate) fn request_retire(&self) {
         self.retire_requested.store(true, Ordering::Release);
+        // Upgrade a merely-staged (`!dead`) physical error to `Retired` so
+        // waiters observe `Retired` in parity with publication while leaving
+        // an already-published (`dead`) error untouched for late retirement.
+        if !self.dead.load(Ordering::Acquire) {
+            let mut slot = self
+                .fatal_error
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !self.dead.load(Ordering::Acquire) && slot.is_some() {
+                *slot = Some(FatalSmpError::Retired(RETIRED_MESSAGE.to_string()));
+            }
+        }
         self.request_abort();
     }
 
@@ -817,14 +842,29 @@ impl SmpShared {
         self.failure_pending.load(Ordering::Acquire)
     }
 
+    /// Records that the terminal owner set `io.stopped = true` and finished
+    /// inspecting `io.rx` (`note_truncated_rx_on_failure` has already run if
+    /// `io.rx` was non-empty).
+    pub(crate) fn note_terminal_rx_finalized(&self) {
+        self.terminal_rx_finalized.store(true, Ordering::Release);
+    }
+
+    /// Records that `SmpDriver::poll_reads` observed peer EOF (`Ok(0)`).
+    pub(crate) fn note_peer_eof_observed(&self) {
+        self.peer_eof_observed.store(true, Ordering::Release);
+    }
+
+    /// True once `SmpDriver::poll_reads` has observed peer EOF.
+    pub(crate) fn peer_eof_observed(&self) -> bool {
+        self.peer_eof_observed.load(Ordering::Acquire)
+    }
+
     /// True once the physical transport's terminal RX snapshot has already
-    /// finalized cleanly (`dead && hook_fired && !truncated_rx_on_failure`),
-    /// proving zero undispatched partial bytes existed at death even after the
-    /// driver dropped its `SmpReadCell`.
+    /// finalized cleanly (`terminal_rx_finalized && !truncated_rx_on_failure`),
+    /// proving zero undispatched partial/complete bytes existed in `io.rx` at
+    /// death (remaining `false` while any in-flight read still holds the cell).
     pub(crate) fn terminal_rx_finalized_clean(&self) -> bool {
-        self.dead.load(Ordering::Acquire)
-            && self.hook_fired.load(Ordering::Acquire)
-            && !self.truncated_rx_on_failure()
+        self.terminal_rx_finalized.load(Ordering::Acquire) && !self.truncated_rx_on_failure()
     }
 
     /// Dead once the driver failed, and already once an abort is requested, so
@@ -912,10 +952,17 @@ impl SmpShared {
         } else {
             error
         };
-        self.fatal_error
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get_or_insert(error);
+        {
+            let mut slot = self
+                .fatal_error
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if matches!(error, FatalSmpError::Retired(_)) && !self.dead.load(Ordering::Acquire) {
+                *slot = Some(error);
+            } else {
+                slot.get_or_insert(error);
+            }
+        }
 
         let was_dead = self.dead.swap(true, Ordering::AcqRel);
         if !was_dead {
@@ -940,14 +987,14 @@ impl SmpShared {
         growth_pool: Arc<SmpRecvGrowthPool>,
         enqueue_syn: impl FnOnce(&Arc<SmpSessionEntry>) -> bool,
     ) -> TdsResult<Arc<SmpSessionEntry>> {
-        if self.is_dead() {
+        if self.is_stopping_or_dead() {
             return Err(self.dead_error());
         }
         #[cfg(test)]
         tests::run_after_open_dead_fast_path();
 
         let mut table = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.is_dead() {
+        if self.is_stopping_or_dead() {
             return Err(self.dead_error());
         }
         let prev_hint = table.next_sid_hint;

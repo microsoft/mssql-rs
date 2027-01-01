@@ -355,6 +355,12 @@ pub(crate) struct MarsClientDisposition {
     phase: Mutex<DispositionPhase>,
     dirty_inbound: AtomicBool,
     fatal_inbound: AtomicBool,
+    /// Last `SmpSessionCore::recv_payload_epoch` mirrored into `phase.fatal_scanner`
+    /// (initialized at carrier attachment and updated under `phase` inside
+    /// `feed_inbound_chunk`). Comparing this against an atomic `(epoch, queue)`
+    /// snapshot under `entry.core` detects any non-empty chunk currently
+    /// in-flight between dequeue and mirror during reverse `ResetCarrierGuard::drop`.
+    synced_dequeue_epoch: AtomicU64,
     #[cfg(test)]
     pause_in_disposal: Mutex<PauseHook>,
     #[cfg(test)]
@@ -365,6 +371,8 @@ pub(crate) struct MarsClientDisposition {
     pause_before_rearm_lifecycle: Mutex<PauseHook>,
     #[cfg(test)]
     pause_after_rearm_phase_check: Mutex<PauseHook>,
+    #[cfg(test)]
+    pause_before_mirror: Mutex<PauseHook>,
     #[cfg(test)]
     panic_in_disposal: AtomicBool,
 }
@@ -650,16 +658,98 @@ impl MarsClientDisposition {
         }
     }
 
-    pub(crate) fn feed_inbound_chunk(&self, bytes: &[u8]) {
+    pub(super) fn defer_rearm_until_disposal(&self, mode: ResetConnectionMode) -> bool {
+        let mut phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
+        if phase.disposal != DisposalStage::Done {
+            phase.deferred_rearm = Some(mode);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn set_initial_dequeue_epoch(&self, epoch: u64) {
+        let _phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
+        self.synced_dequeue_epoch.store(epoch, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_pause_before_mirror_for_test(
+        &self,
+        entered: std::sync::mpsc::Sender<()>,
+        resume: std::sync::mpsc::Receiver<()>,
+    ) {
+        *self
+            .pause_before_mirror
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((entered, resume));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn maybe_pause_before_mirror_for_test(&self) {
+        let hook = self
+            .pause_before_mirror
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some((entered, resume)) = hook {
+            let _ = entered.send(());
+            let _ = resume.recv();
+        }
+    }
+
+    pub(crate) fn feed_inbound_chunk(&self, bytes: &[u8], recv_epoch: u64) {
         self.dirty_inbound.store(true, Ordering::Release);
         let found = {
             let mut phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
             phase.fatal_scanner.feed(bytes);
+            self.synced_dequeue_epoch
+                .store(recv_epoch, Ordering::Release);
             phase.fatal_scanner.found
         };
         if found {
             self.fatal_inbound.store(true, Ordering::Release);
         }
+    }
+
+    /// Atomically compares `synced_dequeue_epoch` against `session`'s
+    /// `(recv_payload_epoch, recv_queue)` snapshot under `entry.core`:
+    /// - Returns `(in_flight_dequeue, has_queued_bytes, fatal)`:
+    ///   when `in_flight_dequeue` is `true`, a non-empty chunk was dequeued by
+    ///   the child and has not yet finished mirroring into `phase.fatal_scanner`,
+    ///   so reverse-order `ResetCarrierGuard::drop` defers re-arm to child
+    ///   disposal rather than waking siblings ahead of fatal inspection.
+    pub(super) fn inspect_queue_and_epoch(
+        &self,
+        session: Option<&crate::connection::transport::smp::SmpSession>,
+    ) -> (bool, bool, bool) {
+        let (synced_before, mut scanner, already_fatal) = {
+            let phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
+            (
+                self.synced_dequeue_epoch.load(Ordering::Acquire),
+                phase.fatal_scanner.clone(),
+                self.fatal_inbound.load(Ordering::Acquire) || phase.fatal_scanner.found,
+            )
+        };
+        let Some(session) = session else {
+            return (false, false, already_fatal);
+        };
+        session.inspect_recv_queue_with_epoch(|epoch, recv_queue| {
+            let has_queued = recv_queue.iter().any(|f| !f.is_empty());
+            if already_fatal {
+                return (false, has_queued, true);
+            }
+            if epoch != synced_before {
+                return (true, has_queued, false);
+            }
+            for frame in recv_queue {
+                scanner.feed(frame);
+                if scanner.found || scanner.malformed {
+                    break;
+                }
+            }
+            (false, has_queued, scanner.found)
+        })
     }
 
     /// Continues the incremental scanner across any frames still sitting in
@@ -669,27 +759,7 @@ impl MarsClientDisposition {
         &self,
         session: Option<&crate::connection::transport::smp::SmpSession>,
     ) -> bool {
-        if self.fatal_inbound.load(Ordering::Acquire) {
-            return true;
-        }
-        let Some(session) = session else {
-            return false;
-        };
-        let mut scanner = self
-            .phase
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .fatal_scanner
-            .clone();
-        session.inspect_recv_queue(|recv_queue| {
-            for frame in recv_queue {
-                scanner.feed(frame);
-                if scanner.found || scanner.malformed {
-                    break;
-                }
-            }
-            scanner.found
-        })
+        self.inspect_queue_and_epoch(session).2
     }
 
     /// Clears inbound dirty/fatal history once a MARS `EOM | IGNORE` withdrawal
@@ -916,12 +986,20 @@ impl Drop for ResetCarrierGuard {
                             );
                             let confirmed_rx = rx_probe == Some(Some(true));
                             let refused_dirty = self.was_refused_dirty();
+                            let (in_flight_dequeue, has_queued_bytes, fatal_in_mirror_or_queue) =
+                                disp.inspect_queue_and_epoch(session.as_deref());
+                            if in_flight_dequeue && disp.defer_rearm_until_disposal(self.mode) {
+                                // A non-empty chunk was dequeued on the child and
+                                // has not yet mirrored into `carrier_disposition`:
+                                // hold `ResetPhase::InFlight` until child disposal
+                                // inspects it (avoiding early sibling admission).
+                                return;
+                            }
                             let dirty = disp.is_dirty_inbound()
                                 || refused_dirty
                                 || confirmed_rx
-                                || session
-                                    .as_deref()
-                                    .is_some_and(crate::connection::transport::smp::SmpSession::has_queued_recv_bytes);
+                                || has_queued_bytes
+                                || in_flight_dequeue;
                             if dirty {
                                 // Reverse drop order (`drop(op)` before `drop(client)`) on a
                                 // dirty carrier: fail closed on any confirmed or contended
@@ -934,9 +1012,7 @@ impl Drop for ResetCarrierGuard {
                                         .as_deref()
                                         .is_some_and(|s| s.rx_probe_is_unscannable(probe))
                                 });
-                                if rx_unscannable
-                                    || disp.has_fatal_including_queue(session.as_deref())
-                                {
+                                if rx_unscannable || fatal_in_mirror_or_queue || in_flight_dequeue {
                                     self.mars.mark_unrecoverable();
                                     return;
                                 }

@@ -194,7 +194,7 @@ impl SmpMultiplexer {
         &self,
         deferred_sink: &mut super::io::DeferredFailureHook,
     ) -> ReuseProbe {
-        if self.is_dead() {
+        if self.is_stopping_or_dead() {
             return ReuseProbe::Stopped;
         }
         let mut budget = MAX_INLINE_FRAMES;
@@ -230,7 +230,7 @@ impl SmpMultiplexer {
     /// proves nothing. `false` when the transport failed or is shutting down
     /// instead; the driver task publishes why.
     pub(crate) async fn see_arrived(&self) -> bool {
-        if self.shared.is_dead() {
+        if self.shared.is_stopping_or_dead() {
             return false;
         }
         // Yield once through Tokio's deferred queue BEFORE minting the catch-up
@@ -240,7 +240,7 @@ impl SmpMultiplexer {
         // ahead of `park_yield` could observe stale `WouldBlock` and falsely
         // acknowledge the newly minted epoch.
         tokio::task::yield_now().await;
-        if self.shared.is_dead() {
+        if self.shared.is_stopping_or_dead() {
             return false;
         }
         // Advance the catch-up epoch only after readiness is refreshed so neither
@@ -254,7 +254,7 @@ impl SmpMultiplexer {
             caught_up.as_mut().enable();
             // Death first: no pass records a catch-up or notifies after it, and the
             // stream may stay busy with a holder that cannot know.
-            if self.shared.is_dead() {
+            if self.shared.is_stopping_or_dead() {
                 return false;
             }
             if self.shared.caught_up_to(epoch) {
@@ -312,6 +312,17 @@ impl SmpMultiplexer {
     /// physical failure waiting for driver publication (never peeks the socket).
     pub(crate) fn is_stopping_or_dead(&self) -> bool {
         self.shared.is_stopping_or_dead()
+    }
+
+    /// True once `SmpDriver::poll_reads` observed peer EOF (`Ok(0)`), including
+    /// across any bounded `eof_grace_cmds` half-close yield.
+    pub(crate) fn peer_eof_observed(&self) -> bool {
+        self.shared.peer_eof_observed()
+    }
+
+    /// True if any session requested explicit shared-connection retirement.
+    pub(crate) fn is_retired(&self) -> bool {
+        self.shared.retire_requested()
     }
 
     pub(crate) fn had_truncated_rx_on_failure(&self) -> bool {
@@ -476,7 +487,7 @@ impl SmpSession {
     }
 
     pub(crate) fn is_dead(&self) -> bool {
-        self.mux.is_dead()
+        self.mux.is_stopping_or_dead()
     }
 
     pub(crate) fn attention_outstanding(&self) -> bool {
@@ -558,6 +569,21 @@ impl SmpSession {
         f(core.recv_queue())
     }
 
+    /// Atomically snapshots `(recv_payload_epoch, recv_queue)` under a single
+    /// `entry.core` lock so `ResetCarrierGuard::drop` detects any non-empty
+    /// chunk currently in-flight between dequeue and `carrier_disposition` mirror.
+    pub(crate) fn inspect_recv_queue_with_epoch<R>(
+        &self,
+        f: impl FnOnce(u64, &std::collections::VecDeque<Bytes>) -> R,
+    ) -> R {
+        let core = self
+            .entry
+            .core
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        f(core.recv_payload_epoch(), core.recv_queue())
+    }
+
     /// Non-blocking check for whether the multiplexer's undispatched read
     /// buffer (`io.rx`) currently holds a `DATA` header/payload prefix for this
     /// session (`holds_payload_for`), using `lock_for_inline` + `ReleaseNotice`
@@ -592,15 +618,10 @@ impl SmpSession {
         self.mux_rx_holds_payload() == Some(true)
     }
 
-    /// True when the physical multiplexer itself is dead or aborting.
-    pub(crate) fn is_mux_dead(&self) -> bool {
-        self.mux.is_dead()
-    }
-
-    /// True if physical transport failure recorded truncated/undispatched bytes
-    /// in `io.rx`.
-    pub(crate) fn mux_had_truncated_rx_on_failure(&self) -> bool {
-        self.mux.had_truncated_rx_on_failure()
+    /// True once the physical multiplexer's terminal RX snapshot finalized
+    /// cleanly (zero undispatched bytes in `io.rx` after `io.stopped = true`).
+    pub(crate) fn mux_terminal_rx_finalized_clean(&self) -> bool {
+        self.mux.shared.terminal_rx_finalized_clean()
     }
 
     /// Evaluates whether an already-collected [`Self::mux_rx_holds_payload`]
@@ -942,7 +963,7 @@ impl SmpSession {
                 "Timed out waiting for SMP send window".to_string(),
             )));
         }
-        if self.mux.is_dead() {
+        if self.mux.is_stopping_or_dead() {
             return Err(self.mux.dead_error());
         }
         if core.is_closing() || core.state() != SmpSessionState::Established {
@@ -1216,7 +1237,7 @@ impl SmpSession {
     /// frames not yet charged by `read_inline`).
     fn take_recv_data(&self, budget: &mut usize, charge_data: bool) -> Taken {
         loop {
-            let (payload, should_ack, pre_stamp) = {
+            let (payload, should_ack, pre_stamp, recv_epoch) = {
                 let mut core = self
                     .entry
                     .core
@@ -1234,6 +1255,7 @@ impl SmpSession {
                 // if `SmpDriver` stamps it before the reader frames or parses them.
                 let pre_stamp = core.reserved_sends() > 0;
                 let consumed = core.consume_recv_packet(Instant::now);
+                let recv_epoch = core.recv_payload_epoch();
                 if consumed.is_none() && !self.is_read_terminal(&core) {
                     let maybe_dropped_unstamped = core.is_closing() && !core.is_syn_stamped();
                     drop(core);
@@ -1251,7 +1273,7 @@ impl SmpSession {
                     self.mux.shared.remove_read_waiter();
                 }
                 match consumed {
-                    Some((payload, should_ack)) => (payload, should_ack, pre_stamp),
+                    Some((payload, should_ack)) => (payload, should_ack, pre_stamp, recv_epoch),
                     None if self.mux.is_dead() => {
                         return Taken::Ready(Err(self.mux.dead_error()));
                     }
@@ -1267,7 +1289,11 @@ impl SmpSession {
                 if charge_data {
                     *budget = budget.saturating_sub(1);
                 }
-                return Taken::Ready(Ok(Some(RecvChunk { payload, pre_stamp })));
+                return Taken::Ready(Ok(Some(RecvChunk {
+                    payload,
+                    pre_stamp,
+                    recv_epoch,
+                })));
             }
         }
     }
@@ -1409,6 +1435,7 @@ impl SmpSession {
 pub(crate) struct RecvChunk {
     pub(crate) payload: Bytes,
     pub(crate) pre_stamp: bool,
+    pub(crate) recv_epoch: u64,
 }
 
 /// What one non-blocking receive attempt found ([`SmpSession::take_recv_data`]).

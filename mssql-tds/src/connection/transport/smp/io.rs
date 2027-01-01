@@ -394,6 +394,7 @@ impl SmpReadCell {
             if !io.rx.is_empty() {
                 shared.note_truncated_rx_on_failure();
             }
+            shared.note_terminal_rx_finalized();
             Some(DeferredFailureHook(Some(Arc::clone(shared))))
         } else {
             None
@@ -428,6 +429,7 @@ impl SmpReadCell {
                 if !io.rx.is_empty() {
                     shared.note_truncated_rx_on_failure();
                 }
+                shared.note_terminal_rx_finalized();
                 claimed = true;
             }
             drop(io);
@@ -758,6 +760,13 @@ fn read_held(
     loop {
         let mut dispatched_any = false;
         let needed = loop {
+            // Stop before dispatching newly read frames if physical abort/death
+            // landed during `poll_read_rx`, leaving those bytes in `io.rx` so
+            // `claim_under_lock` records non-empty terminal RX and disqualifies
+            // `BrokenIdle` instead of dispatching them into a dropped SID.
+            if io.stopped || shared.is_dead() {
+                return InlineRead::Stopped;
+            }
             match next_buffered_frame(&io.rx) {
                 Ok(BufferedFrame::Complete(header)) => {
                     if *budget == 0 {
@@ -1007,7 +1016,7 @@ pub(crate) fn write_inline(
     tests::run_before_write_inline_core_lock();
     let header = {
         let mut core = entry.core.lock().unwrap_or_else(PoisonError::into_inner);
-        if shared.is_dead()
+        if shared.is_stopping_or_dead()
             || shared.has_queued_cmds()
             || cancel.is_some_and(|c| c.cancel_token.is_cancelled())
             || deadline.is_some_and(|dl| Instant::now() >= dl)
@@ -1079,7 +1088,7 @@ pub(crate) fn write_ack_inline(
     tests::run_before_write_ack_inline_core_lock();
     let stamped = {
         let mut core = entry.core.lock().unwrap_or_else(PoisonError::into_inner);
-        if shared.is_dead() || shared.has_queued_cmds() {
+        if shared.is_stopping_or_dead() || shared.has_queued_cmds() {
             return false;
         }
         core.stamp_ack_if_needed()
@@ -1113,7 +1122,7 @@ pub(crate) fn write_ack_inline(
 fn writer_idle(io: &SmpIo, shared: &SmpShared) -> bool {
     !io.stopped
         && io.fatal.is_none()
-        && !shared.is_dead()
+        && !shared.is_stopping_or_dead()
         && matches!(io.write, WriteState::Idle)
         && !shared.has_queued_cmds()
 }
@@ -1139,6 +1148,10 @@ fn write_frame_held(
     let mut cursor = 0;
     let mut write_ops = 0;
     while cursor < buf.len() {
+        if shared.is_stopping_or_dead() {
+            io.coalesce_buf = buf;
+            return FrameWrite::Failed;
+        }
         if write_ops >= MAX_INLINE_FRAMES {
             io.write = WriteState::Writing {
                 buf,
@@ -1172,6 +1185,9 @@ fn write_frame_held(
         return FrameWrite::Failed;
     }
     io.coalesce_buf = buf;
+    if shared.is_stopping_or_dead() {
+        return FrameWrite::Failed;
+    }
     match Pin::new(&mut *io.stream).poll_flush(&mut cx) {
         Poll::Ready(Ok(())) => FrameWrite::Written,
         Poll::Ready(Err(err)) => {
