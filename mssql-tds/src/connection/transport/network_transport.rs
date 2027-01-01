@@ -2124,12 +2124,15 @@ impl NetworkTransport {
         self.read_tds_packet().await
     }
 
-    fn finish_framed_tds_packet(&mut self, packet_size: usize) {
-        self.tds_read_buffer.remove_header_from_packet(packet_size);
+    fn note_smp_framed_payload_bytes(&mut self, packet_size: usize) {
         if let Some(TransportIo::Smp(smp)) = self.stream.as_mut() {
             smp.delivered_payload_bytes +=
                 packet_size.saturating_sub(PacketWriter::PACKET_HEADER_SIZE) as u64;
         }
+    }
+
+    fn finish_framed_tds_packet(&mut self, packet_size: usize) {
+        self.tds_read_buffer.remove_header_from_packet(packet_size);
     }
 
     async fn read_tds_packet(&mut self) -> TdsResult<()> {
@@ -2568,6 +2571,7 @@ impl NetworkTransport {
                     bytes_available,
                     Some(budget),
                 )? {
+                    self.note_smp_framed_payload_bytes(packet_size);
                     coop.made_progress();
                     return Ok(Some(packet_size));
                 }
@@ -2577,6 +2581,7 @@ impl NetworkTransport {
             } else if let Some(packet_size) =
                 self.complete_tds_packet_if_available(base_offset, bytes_available, Some(budget))?
             {
+                self.note_smp_framed_payload_bytes(packet_size);
                 return Ok(Some(packet_size));
             }
             from_pending = false;
@@ -2611,6 +2616,7 @@ impl NetworkTransport {
                         if self
                             .try_expose_retired_fatal_partial_packet(base_offset, bytes_available)
                         {
+                            self.note_smp_framed_payload_bytes(bytes_available);
                             return Ok(Some(bytes_available));
                         }
                         return Err(error);
@@ -2626,6 +2632,7 @@ impl NetworkTransport {
                 Poll::Ready(0) => {
                     if self.try_expose_retired_fatal_partial_packet(base_offset, bytes_available) {
                         self.set_known_dead();
+                        self.note_smp_framed_payload_bytes(bytes_available);
                         return Ok(Some(bytes_available));
                     }
                     return Err(self.closed_mid_packet(bytes_available));

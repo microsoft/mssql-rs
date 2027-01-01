@@ -22,7 +22,7 @@ use crate::connection::transport::smp::session::{
     SmpRecvGrowthPool, SmpRecvWindow, SmpSessionCore, SmpSessionState,
 };
 use crate::connection::transport::smp::shared::{
-    CARRIER_DISPATCHED, CARRIER_OPEN, FatalSmpError, SendCreditGuard, SmpSessionEntry, SmpShared,
+    CarrierDispatchGate, FatalSmpError, SendCreditGuard, SmpSessionEntry, SmpShared,
     TrackedSendHandle,
 };
 use crate::core::{CancelHandle, TdsResult};
@@ -264,8 +264,10 @@ impl SmpMultiplexer {
             if self.shared.is_stopping_or_dead() {
                 return false;
             }
+            #[cfg(test)]
+            self.shared.run_before_see_arrived_epoch_check();
             if self.shared.caught_up_to(epoch) {
-                return true;
+                return !self.shared.is_stopping_or_dead();
             }
             let mut budget = MAX_INLINE_FRAMES;
             match self.read_inline(None, &mut budget) {
@@ -285,14 +287,26 @@ impl SmpMultiplexer {
         }
     }
 
-    /// Queues `cmd` for the driver task, counted until the task takes it.
+    /// Queues `cmd` for the driver task under `SmpShared`'s leaf `cmd_gate`
+    /// so Tokio's two-phase mpsc push can never race with `drain_remaining_cmds`.
     fn send_cmd(&self, cmd: SmpDriverCmd) -> Result<(), mpsc::error::SendError<SmpDriverCmd>> {
-        self.shared.cmd_queued();
-        let sent = self.cmd_tx.send(cmd);
-        if sent.is_err() {
-            self.shared.cmd_taken();
-        }
-        sent
+        self.shared.try_send_cmd(&self.cmd_tx, cmd)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_before_data_enqueued_callback_for_test(
+        &self,
+        hook: impl FnOnce() + Send + 'static,
+    ) {
+        self.shared.set_before_data_enqueued_callback(hook);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_before_see_arrived_epoch_check_for_test(
+        &self,
+        hook: impl FnOnce() + Send + 'static,
+    ) {
+        self.shared.set_before_see_arrived_epoch_check(hook);
     }
 
     /// Registers a one-shot callback fired on the first physical transport
@@ -484,6 +498,27 @@ impl SmpSession {
         self.entry.payload_epochs()
     }
 
+    /// Synchronizes with `dispatch_frame`'s `entry.core` lock and reports
+    /// whether this session's `(enqueued_payload_epoch, dequeued_payload_epoch)`
+    /// advanced past `observed` since the carrier snapshot (never re-triggering
+    /// on already-inspected queued nonfatal frames). Caller must NOT hold
+    /// `MarsClientDisposition::phase` (`lifecycle -> entry.core`).
+    pub(crate) fn has_late_payload_since(&self, observed: (u64, u64)) -> bool {
+        let _core = self
+            .entry
+            .core
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.entry.payload_epochs() != observed
+    }
+
+    /// Wakes any sender parked on `send_window_notify` (e.g., after
+    /// `ResetCarrierGuard::drop` sealed `CARRIER_RELEASED`). Must be called
+    /// outside all locks.
+    pub(crate) fn wake_send_waiters(&self) {
+        self.entry.send_window_notify.notify_waiters();
+    }
+
     /// The multiplexer this session runs on, kept as a connection would keep it.
     #[cfg(test)]
     pub(crate) fn multiplexer(&self) -> Arc<SmpMultiplexer> {
@@ -498,6 +533,13 @@ impl SmpSession {
             .core
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_lock_core_for_test(
+        &self,
+    ) -> Option<std::sync::MutexGuard<'_, super::session::SmpSessionCore>> {
+        self.entry.core.try_lock().ok()
     }
 
     pub(crate) fn is_dead(&self) -> bool {
@@ -774,7 +816,7 @@ impl SmpSession {
         deadline: Option<Instant>,
         cancel: Option<&CancelHandle>,
         options: SendOptions,
-        dispatch_gate: Option<&std::sync::atomic::AtomicU8>,
+        dispatch_gate: Option<&CarrierDispatchGate>,
         mut on_enqueued: impl FnMut(Option<TrackedSendHandle>),
     ) -> TdsResult<bool> {
         let SendOptions {
@@ -795,6 +837,11 @@ impl SmpSession {
         let mut coop_checked = inline;
         // Phase 1: wait for send credit and atomically enqueue under entry.core lock.
         let done_rx = loop {
+            if dispatch_gate.is_some_and(CarrierDispatchGate::is_released) {
+                return Err(Error::ConnectionClosed(
+                    "MARS reset carrier guard was dropped before dispatch".to_string(),
+                ));
+            }
             if cancel.is_some_and(|c| c.cancel_token.is_cancelled()) {
                 return Err(Error::OperationCancelledError(
                     "SMP send cancelled before window credit acquired".to_string(),
@@ -1004,20 +1051,21 @@ impl SmpSession {
                 self.entry.sid
             )));
         }
+        // Check a sealed carrier gate BEFORE testing send credit so an orphaned
+        // carrier on a credit-exhausted SID fails promptly instead of parking
+        // on `send_window_notify`.
+        if dispatch_gate.is_some_and(CarrierDispatchGate::is_released) {
+            return Err(Error::ConnectionClosed(
+                "MARS reset carrier guard was dropped before dispatch".to_string(),
+            ));
+        }
         if !core.try_reserve_send() {
             return Ok(Enqueued::NoCredit {
                 peer: core.awaits_peer_credit(),
             });
         }
         if let Some(gate_state) = dispatch_gate
-            && gate_state
-                .compare_exchange(
-                    CARRIER_OPEN,
-                    CARRIER_DISPATCHED,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_err()
+            && !gate_state.try_claim_dispatch()
         {
             core.release_reserved_send();
             return Err(Error::ConnectionClosed(
@@ -1062,17 +1110,21 @@ impl SmpSession {
             }
             core.release_reserved_send();
             if let Some(gate_state) = dispatch_gate {
-                let _ = gate_state.compare_exchange(
-                    CARRIER_DISPATCHED,
-                    CARRIER_OPEN,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                );
+                gate_state.rollback_dispatch();
             }
             drop(core);
             return Err(self.mux.dead_error());
         }
+        // Publish the generation-specific refusal handle mechanically into
+        // `CarrierDispatchGate` BEFORE releasing `entry.core` (no user callback
+        // under lock!) so a clean peer `FIN` + `ResetCarrierGuard::drop` racing
+        // before `on_enqueued` still sees `was_refused_unstamped() == true`.
+        if let Some(gate_state) = dispatch_gate {
+            gate_state.set_stamp_track(stamp_track.clone());
+        }
         drop(core);
+        #[cfg(test)]
+        self.mux.shared.run_before_data_enqueued_callback();
         // Run caller hook strictly OUTSIDE `entry.core` so re-entrant hooks
         // (e.g. querying `session.state()`) never self-deadlock.
         on_enqueued(stamp_track);

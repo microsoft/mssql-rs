@@ -1266,7 +1266,7 @@ impl TdsClient {
     pub(crate) fn arm_mars_reset_carrier(
         &mut self,
         mode: ResetConnectionMode,
-        dispatch_gate: Arc<std::sync::atomic::AtomicU8>,
+        dispatch_gate: Arc<crate::connection::transport::smp::shared::CarrierDispatchGate>,
         on_reset_enqueued: Arc<dyn Fn(Option<TrackedSendHandle>) + Send + Sync>,
     ) {
         if let Some(state) = self.mars_state.as_mut() {

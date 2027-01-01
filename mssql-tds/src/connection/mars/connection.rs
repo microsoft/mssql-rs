@@ -1415,10 +1415,9 @@ impl MarsConnection {
                 Some(ResetCarrierGuard {
                     mars: Arc::clone(self),
                     mode,
-                    carrier_state: Arc::new(std::sync::atomic::AtomicU8::new(
-                        crate::connection::transport::smp::shared::CARRIER_OPEN,
-                    )),
-                    stamp_track: Arc::new(Mutex::new(None)),
+                    dispatch_gate: Arc::new(
+                        crate::connection::transport::smp::shared::CarrierDispatchGate::new(),
+                    ),
                     attached: Mutex::new(None),
                     settled_for_rearm: false,
                     acknowledged: false,

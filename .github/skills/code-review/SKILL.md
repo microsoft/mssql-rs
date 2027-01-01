@@ -959,18 +959,25 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   `poll_io`, separating the normal write-path EOF fence in `poll_next_cmd`/`try_next_cmd` across
   both `staged_cmds` and `cmd_rx` — counting only pre-EOF staged `Shutdown(true)` — from teardown
   control polling in `poll_teardown_cmds` so ungraceful `shutdown(false)` escalation never hangs
-  after peer half-close EOF, closing `cmd_rx` at the top of `drain_remaining_cmds`, preserving
-  per-SID `io.rx` payload evidence across `poll_drain_shutdown_reads` discards and failing closed
-  on contended `SmpDriver::drop`, gating external `open_session`, `send`/enqueue/inline
-  write-and-flush loops, `probe_arrived`, `see_arrived` — rechecking `is_stopping_or_dead()`
-  before acknowledging catch-up or returning `Clean`/`true` — and `SmpSession::is_dead` on
-  `is_stopping_or_dead()` while empty-queue readers on inline `io.fatal` await driver publication
-  (noting driver teardown sets `request_abort` ahead of `publish`), synchronizing outbound reset
-  dispatch commitment (`CARRIER_OPEN -> CARRIER_DISPATCHED`) and `ResetCarrierGuard::drop`
-  release (`CARRIER_OPEN -> CARRIER_RELEASED`) via one lock-free `AtomicU8` gate under
-  `entry.core` while running general `on_enqueued` callbacks strictly outside `entry.core` and
-  `SmpReadCell`, revalidating lock-free `(enqueued_payload_epoch, dequeued_payload_epoch)` inside
-  `with_rearm_allowed` under `lifecycle -> phase`,
+  after peer half-close EOF,   closing `cmd_rx` at the top of `drain_remaining_cmds` behind a strict leaf `cmd_gate` mutex
+  synchronizing Tokio's two-phase `mpsc::send` against `close` + `try_recv`, using a bounded
+  (`<= 8` frames/poll) stateful incremental `ShutdownRxDiscardScanner` across chunk splits and
+  budgets (keeping complete control frames clean while failing closed on uninspected suffixes,
+  malformed framing, or contended `SmpDriver::drop`), distinguishing `eof_uninspected_cmds` from
+  `eof_grace_cmds` so wedged writers never livelock EOF publication, gating external
+  `open_session`, `send`/enqueue/inline write-and-flush loops, `probe_arrived`, `see_arrived` —
+  rechecking `is_stopping_or_dead()` inside shared `read_would_block` and on epoch-hit returns —
+  and `SmpSession::is_dead` on `is_stopping_or_dead()` while empty-queue readers on inline
+  `io.fatal` await driver publication (noting driver teardown sets `request_abort` ahead of
+  `publish`), synchronizing outbound reset dispatch commitment (`CARRIER_OPEN ->
+  CARRIER_DISPATCHED`) and `ResetCarrierGuard::drop` release (`CARRIER_OPEN -> CARRIER_RELEASED`)
+  via one 100% lock-free `CarrierDispatchGate` (publishing the queued generation tracker
+  mechanically before `drop(core)` so `phase` stays a strict leaf lock, rejecting sealed carriers
+  before credit waits and waking parked `send_window_notify` waiters outside locks, exempting
+  clean `CARRIER_RELEASED` orphan disposals from shared invalidation, and running general
+  `on_enqueued` callbacks strictly outside `entry.core` and `SmpReadCell`), linearizing carrier
+  re-arm under `lifecycle` against both `dispatch_frame` (`entry.core`) and undispatched same-SID
+  `io.rx` prefixes (`mux_rx_holds_payload_into`) before releasing `lifecycle`,
   claiming `terminal_hook_deferred`, setting `io.stopped = true`, snapshotting exact
   `!io.rx().is_empty()`, and setting `terminal_rx_finalized` strictly *under exclusive `SmpIo`
   ownership* — never swapping `deferred` unlocked on a stale pre-unlock snapshot and never
@@ -1002,15 +1009,19 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   `TransportIo::Smp` first (avoiding `NBCROW` bitmap scans on non-MARS transports, caching
   `active_row_wire_end_col` once per row including `PlpPaused` fresh-row starts, preserving
   `prefix_dropped` across coalesced EOM read-ahead packets, gating re-arm on the
-  compaction-invariant payload stream coordinate (`parser_pos = delivered_payload_bytes - unread`
-  past `stop_payload_pos`) and stopping pending-tier probes immediately on `Inactive` rather than
-  buffer offsets or token-kind whitelists so compaction never stales state, raw-read `ROW` +
-  `DONE(MORE)` and `0xFFFF` `MsgText` mismatches always re-arm, and mixed streams like
-  leading-NULL `NBCROW`s, coalesced `!EOM` `ROW` packets, and single- or multi-packet packed
-  `DONE + COLMETADATA` stay O(N) alongside homogeneous controls, calling `mark_connection_broken()`
-  on pre-latched `found` as well as newly detected fatal matches while exposing a retired partial
-  TDS packet's already-buffered prefix when it holds a complete fatal `ERROR(>=20)` so
-  `TdsClient` still surfaces the exact SQL diagnostic), respect `MS-TDS 2.2.7.9`
+  compaction-invariant payload stream coordinate accounted once inside
+  `poll_new_tds_packet_with_budget` across every parsed and unparsed drain (`parser_pos <
+  stop_payload_pos` using strict `<` so 1-byte zero-column `ROW`/`NBCROW` re-arms immediately,
+  never overwriting live wire-tail post-EOM `prefix` when an early mid-buffer probe stops at
+  `Inactive`, and stopping pending-tier probes immediately on `Inactive`) rather than buffer
+  offsets or token-kind whitelists so compaction never stales state, raw-read `ROW` +
+  `DONE(MORE)`, repeated `Discard`/withdrawal/`ATTENTION` retries, and `0xFFFF` `MsgText`
+  mismatches always re-arm, and mixed streams like leading-NULL `NBCROW`s, coalesced `!EOM` `ROW`
+  packets, and single- or multi-packet packed `DONE + COLMETADATA` stay O(N) alongside homogeneous
+  controls, calling `mark_connection_broken()` on pre-latched `found` as well as newly detected
+  fatal matches while exposing a retired partial TDS packet's already-buffered prefix using the
+  verified cumulative `fatal_end_payload_pos` endpoint so split `ERROR(>=20)` tokens across `P1`
+  and partial `P2` still surface exact SQL diagnostics), respect `MS-TDS 2.2.7.9`
   `ENVCHANGE 0x0F` external `L_VARBYTE`
   framing, skip `RETURNSTATUS` (`0x79`) and catch non-terminal `DONE_SRVERROR`, latch parsed fatal
   tokens AND retire the shared `[MC-SMP]` connection immediately via `note_smp_parsed_token()` /

@@ -883,11 +883,14 @@ fn read_held(
 /// proves nothing about what arrived. A pass that started at catch-up `epoch` and
 /// found the stream empty has dispatched everything that arrived before it.
 pub(crate) fn read_would_block(shared: &SmpShared, epoch: u64) -> bool {
+    if shared.is_stopping_or_dead() {
+        return false;
+    }
     let found_empty = tokio::task::coop::has_budget_remaining();
-    if found_empty {
+    if found_empty && !shared.is_stopping_or_dead() {
         shared.note_caught_up(epoch);
     }
-    found_empty
+    found_empty && !shared.is_stopping_or_dead()
 }
 
 /// Makes room in `rx` for the next read: `needed` bytes and at least
@@ -967,11 +970,12 @@ pub(crate) struct WriteGate<'a> {
     pub(crate) deadline: Option<Instant>,
     pub(crate) cancel: Option<&'a CancelHandle>,
     pub(crate) require_drained: bool,
-    /// Optional lock-free `AtomicU8` (`CARRIER_OPEN -> CARRIER_DISPATCHED`)
-    /// claimed under `entry.core` strictly before wire stamping or queuing,
-    /// preventing any closure invocation under `entry.core` / `SmpReadCell` and
-    /// serializing atomically with `ResetCarrierGuard::drop`'s `Open -> Released`.
-    pub(crate) dispatch_gate: Option<&'a std::sync::atomic::AtomicU8>,
+    /// Optional carrier dispatch gate (`CARRIER_OPEN -> CARRIER_DISPATCHED` +
+    /// leaf `TrackedSendHandle` slot) claimed mechanically under `entry.core`
+    /// strictly before stamping or queuing, preventing any callback under
+    /// `entry.core` / `SmpReadCell` and serializing atomically with guard re-arm.
+    pub(crate) dispatch_gate:
+        Option<&'a crate::connection::transport::smp::shared::CarrierDispatchGate>,
 }
 
 /// Writes one `DATA` frame of `entry` on the sender's thread, as a connection
@@ -1043,18 +1047,17 @@ pub(crate) fn write_inline(
         {
             return InlineWrite::NotNow;
         }
-        if !core.is_syn_stamped() || core.reserved_sends() != 0 || !core.try_reserve_send() {
+        if !core.is_syn_stamped() || core.reserved_sends() != 0 {
+            return InlineWrite::NotNow;
+        }
+        if dispatch_gate.is_some_and(|g| g.is_released()) {
+            return InlineWrite::Rejected;
+        }
+        if !core.try_reserve_send() {
             return InlineWrite::NotNow;
         }
         if let Some(gate_state) = dispatch_gate
-            && gate_state
-                .compare_exchange(
-                    crate::connection::transport::smp::shared::CARRIER_OPEN,
-                    crate::connection::transport::smp::shared::CARRIER_DISPATCHED,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_err()
+            && !gate_state.try_claim_dispatch()
         {
             core.release_reserved_send();
             return InlineWrite::Rejected;
@@ -1063,12 +1066,7 @@ pub(crate) fn write_inline(
             Ok(header) => header,
             Err(_) => {
                 if let Some(gate_state) = dispatch_gate {
-                    let _ = gate_state.compare_exchange(
-                        crate::connection::transport::smp::shared::CARRIER_DISPATCHED,
-                        crate::connection::transport::smp::shared::CARRIER_OPEN,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    );
+                    gate_state.rollback_dispatch();
                 }
                 return InlineWrite::NotNow;
             }
@@ -1322,35 +1320,134 @@ pub(crate) fn holds_payload_for(rx: &[u8], sid: u16) -> bool {
             && u32::from_le_bytes([*l0, *l1, *l2, *l3]) as usize > SMP_HEADER_SIZE)
 }
 
-/// Records every open session whose non-empty `DATA` frame or >= 8-byte header
-/// prefix appears in `rx` onto that session's `recv_payload_epoch` before
-/// graceful-shutdown read draining discards `rx`, preserving per-SID dirty
-/// refusal evidence across multi-turn `poll_teardown_cmds` budgets without
-/// altering shutdown's clean-RX classification.
-pub(crate) fn note_rx_payload_sids(shared: &SmpShared, rx: &[u8]) {
-    let mut rest = rx;
-    while let Some(raw) = rest.first_chunk::<SMP_HEADER_SIZE>() {
-        match SmpHeader::decode(raw) {
-            Ok(h) => {
-                if h.flags == SmpFlags::Data
-                    && h.payload_len() > 0
-                    && let Some(entry) = shared.get_session(h.sid)
-                {
-                    let mut core = entry.core.lock().unwrap_or_else(PoisonError::into_inner);
-                    core.note_post_death_rx_payload();
-                }
-                rest = rest.get(h.length as usize..).unwrap_or_default();
-            }
-            Err(_) => return,
-        }
+/// Stateful framing scanner used by `SmpDriver::poll_drain_shutdown_reads`
+/// across chunk splits and poll-budget boundaries so discarding `io.rx` during
+/// graceful teardown preserves exact per-SID non-empty `DATA` dirty-refusal
+/// evidence without ever misparsing payload continuation bytes as SMP headers
+/// (failing closed on malformed SMP framing).
+#[derive(Debug, Default)]
+pub(crate) struct ShutdownRxDiscardScanner {
+    header: [u8; SMP_HEADER_SIZE],
+    header_len: usize,
+    payload_remaining: usize,
+    prefix_reported: bool,
+    saw_any_frame: bool,
+    saw_nonempty_data: bool,
+    malformed: bool,
+    #[cfg(test)]
+    frames_decoded_for_test: usize,
+}
+
+impl ShutdownRxDiscardScanner {
+    pub(crate) fn is_malformed(&self) -> bool {
+        self.malformed
     }
-    if let [SMP_ID, flags, s0, s1, l0, l1, l2, l3, ..] = rest
-        && *flags == SmpFlags::Data as u8
-        && u32::from_le_bytes([*l0, *l1, *l2, *l3]) as usize > SMP_HEADER_SIZE
-        && let Some(entry) = shared.get_session(u16::from_le_bytes([*s0, *s1]))
-    {
-        let mut core = entry.core.lock().unwrap_or_else(PoisonError::into_inner);
-        core.note_post_death_rx_payload();
+
+    /// True when the incremental shutdown-RX cursor is currently mid-frame or
+    /// still has uninspected residual bytes in `residual_rx` (fails closed in
+    /// O(1) without re-walking an unbounded or misaligned suffix).
+    pub(crate) fn has_uninspected_suffix(&self, residual_rx: &[u8]) -> bool {
+        self.malformed
+            || self.header_len > 0
+            || self.payload_remaining > 0
+            || ((self.saw_any_frame || self.saw_nonempty_data) && !residual_rx.is_empty())
+    }
+
+    /// True iff shutdown-read draining observed non-empty `DATA` payload bytes,
+    /// malformed SMP framing, an incomplete trailing header/payload, or
+    /// uninspected residual bytes in `io.rx` (complete `ACK`/`FIN`/0-byte `DATA`
+    /// control frames leave this `false` so idle `BrokenIdle` is preserved).
+    pub(crate) fn had_truncated_or_payload_rx(&self, residual_rx: &[u8]) -> bool {
+        self.saw_nonempty_data
+            || self.malformed
+            || self.header_len > 0
+            || self.payload_remaining > 0
+            || !residual_rx.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn frames_decoded_for_test(&self) -> usize {
+        self.frames_decoded_for_test
+    }
+
+    /// Scans at most `*frame_budget` SMP frames from `chunk`, returning the
+    /// exact number of bytes consumed so uninspected coalesced bytes stay in
+    /// `io.rx` for the next self-woken poll without monopolizing `SmpReadCell`.
+    pub(crate) fn feed_budgeted(
+        &mut self,
+        shared: &SmpShared,
+        mut chunk: &[u8],
+        frame_budget: &mut usize,
+    ) -> usize {
+        let orig_len = chunk.len();
+        if self.malformed {
+            // Once malformed, fail closed for all future refusals and discard
+            // remaining garbage bytes without spinning.
+            return orig_len;
+        }
+        while !chunk.is_empty() {
+            if self.payload_remaining > 0 {
+                let skip = chunk.len().min(self.payload_remaining);
+                chunk = &chunk[skip..];
+                self.payload_remaining -= skip;
+                continue;
+            }
+            if *frame_budget == 0 {
+                break;
+            }
+            let need = SMP_HEADER_SIZE - self.header_len;
+            let take = chunk.len().min(need);
+            self.header[self.header_len..self.header_len + take].copy_from_slice(&chunk[..take]);
+            self.header_len += take;
+            chunk = &chunk[take..];
+
+            if self.header_len >= 1 && self.header[0] != SMP_ID {
+                self.malformed = true;
+                return orig_len;
+            }
+            if self.header_len >= 8 && !self.prefix_reported {
+                let flags = self.header[1];
+                let sid = u16::from_le_bytes([self.header[2], self.header[3]]);
+                let length = u32::from_le_bytes([
+                    self.header[4],
+                    self.header[5],
+                    self.header[6],
+                    self.header[7],
+                ]) as usize;
+                if length < SMP_HEADER_SIZE {
+                    self.malformed = true;
+                    return orig_len;
+                }
+                if flags == SmpFlags::Data as u8 && length > SMP_HEADER_SIZE {
+                    self.prefix_reported = true;
+                    self.saw_nonempty_data = true;
+                    if let Some(entry) = shared.get_session(sid) {
+                        let mut core = entry.core.lock().unwrap_or_else(PoisonError::into_inner);
+                        core.note_post_death_rx_payload();
+                    }
+                }
+            }
+            if self.header_len == SMP_HEADER_SIZE {
+                *frame_budget -= 1;
+                self.saw_any_frame = true;
+                #[cfg(test)]
+                {
+                    self.frames_decoded_for_test += 1;
+                }
+                match SmpHeader::decode(&self.header) {
+                    Ok(h) => {
+                        self.payload_remaining = h.payload_len();
+                        self.header_len = 0;
+                        self.prefix_reported = false;
+                    }
+                    Err(_) => {
+                        self.malformed = true;
+                        return orig_len;
+                    }
+                }
+            }
+        }
+        orig_len - chunk.len()
     }
 }
 
