@@ -832,6 +832,25 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   (zero post-reconcile block), and guard final recheck with single class-16 vs `ERROR(20)`/active
   txn on both child-first `Done` and op-first racing concurrent clean `Done` (plus held cell),
   falsifying every guard independently.
+- When a reset guard's final recheck or deferred RX verifier observes a non-prefix late epoch on a
+  `Done` checkout whose session is not in `session_cache` (e.g., `settle_carrier_guard` on a
+  refused-dirty carrier, `drop(client)`, or full-cache rejection), scan the session's queue via
+  the disposition/base scanner under `lifecycle` (evicting cached entries strictly by exact
+  `(sid, session_ptr, checkout_gen)` identity) before deciding, retiring on fatal/active-txn/
+  in-flight dequeue and otherwise charging once, re-arming `Reset`, or deferring cleanly behind a
+  held cell; and whenever `[MC-SMP]` frame dispatch rejects a nonempty `DATA` frame (out-of-order
+  `SEQNUM`, window regression/overflow, post-`FIN` `DATA`, or unknown `SID`) on either the driver
+  loop or inline `read_held` (`Buffered` or `Taken`), record sticky dirty-RX and per-session
+  payload-epoch evidence *before* callers advance `io.rx` so `on_physical_transport_failure`
+  publishes `BrokenUnrecoverable` rather than `BrokenIdle`. *Audit question:* can a nonfatal late
+  frame on an uncached `Done` child retire healthy siblings without scanning its queue, or can
+  rejecting and advancing past a nonempty `DATA` frame leave `io.rx` and `recv_queue` empty so an
+  idle connection erroneously enters `BrokenIdle`? *Required test shape:* uncached `Done` late
+  class-16 (free & held) vs `ERROR(20)`/active-txn across `settle_carrier_guard`, op-first racing
+  `drop(client)`/full-cache rejection, and deferred verifier callback; and nonempty `DATA`
+  protocol rejections (`SEQNUM 2`, unknown `SID`, post-`FIN`) on both driver `poll_reads` and
+  inline `read_held` vs clean EOF control asserting `BrokenUnrecoverable` vs `BrokenIdle`,
+  falsifying every guard independently.
   *Audit question:* can a guard release a reset barrier while disposal/invalidation is `InProgress`
   (including during `checkin_client` classification, while waiting on `lifecycle`, or between the
   `phase` check and `Armed` write, or violating the strict `phase` leaf-lock invariant), can

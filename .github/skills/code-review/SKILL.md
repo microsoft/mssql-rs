@@ -1208,6 +1208,15 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   final recheck reconciles a non-prefix late epoch after disposal `Done` inside the same
   `lifecycle` lock via the fenced cached verifier (retiring immediately on fatal/txn while keeping
   nonfatal class-16 alive and re-arming `Reset`).
+- **Uncached `Done` queue scanning on guard/verifier late epochs, and sticky dirty-RX on rejected
+  nonempty `DATA` frames.**
+  Check that both `ResetCarrierGuard::drop`'s final recheck and `resolve_inconclusive_rearm_rx`
+  scan an uncached `Done` session's queue (matching cached entries by exact `(sid, session_ptr,
+  checkout_gen)` identity) before deciding rather than retiring unconditionally when `evicted` is
+  `None`; and that `dispatch_frame` records sticky dirty-RX (and per-session payload epoch) before
+  returning `Err` on every rejected nonempty `DATA` frame across both `SmpDriver::poll_reads` and
+  inline `read_held` (`Buffered` and `Taken`) so an idle connection never enters `BrokenIdle`
+  after discarding uninspected payload.
 - **A configuration knob tested alone hides its interactions.** For each new or changed
   knob, list the other knobs acting on the same response or frame path and look for a
   cross-product test asserting both effects, or a documented exclusion that fails

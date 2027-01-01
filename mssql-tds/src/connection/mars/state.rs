@@ -1451,13 +1451,13 @@ impl Drop for ResetCarrierGuard {
                                     self.mars.mark_unrecoverable();
                                     return;
                                 }
-                                let (_, has_queued, fatal, _, exact_epochs) =
+                                let (in_flight, has_queued, fatal, _, exact_epochs) =
                                     disp.inspect_queue_and_exact_epochs(Some(sess.as_ref()));
                                 let cur_epochs =
                                     exact_epochs.unwrap_or_else(|| sess.payload_epochs());
                                 if sess.checkout_generation() == attached_checkout_gen {
                                     if reconciled != Some(cur_epochs) {
-                                        if fatal {
+                                        if in_flight || fatal {
                                             self.mars.mark_unrecoverable();
                                             return;
                                         }
@@ -1714,62 +1714,60 @@ impl Drop for ResetCarrierGuard {
                                 if let Some(disp) = disp_for_rearm.as_ref() {
                                     if late_epoch && was_done {
                                         // Non-prefix late epoch after disposal `Done`
-                                        // (`Round-28 #3`): reconcile the fenced cached
-                                        // entry inside THIS SAME `lifecycle` lock so
-                                        // nonfatal class-16 invalidates once, evicts
-                                        // the dirty session, and re-arms `Reset` (or
-                                        // defers cleanly if held) while fatal `ERROR(20)`
-                                        // or active txn still retires immediately before
-                                        // any held cell unlocks!
+                                        // (`Round-28 #3`, `Round-29 #1`): reconcile BOTH
+                                        // cached AND uncached `Done` sessions inside THIS
+                                        // SAME `lifecycle` lock so nonfatal class-16
+                                        // invalidates once, evicts any cached dirty
+                                        // session, and re-arms `Reset` (or defers cleanly
+                                        // if held) while fatal `ERROR(20)` or active txn
+                                        // still retires immediately before any held cell
+                                        // unlocks!
                                         let evicted = self.mars.remove_cached_by_identity_locked(
                                             sess.sid(),
                                             Arc::as_ptr(sess) as usize,
                                             expected_checkout_gen,
                                         );
-                                        if let Some(evicted) = evicted {
-                                            let (
-                                                should_notify,
-                                                step_retired,
-                                                step_detached,
-                                                step_abort_mux,
-                                                step_re_defer,
-                                            ) = self.mars.reconcile_fenced_cached_entry_locked(
-                                                &mut lc,
-                                                &current_mux,
-                                                disp,
-                                                sess,
-                                                evicted,
-                                                effective_obs,
-                                                verifier_gen,
-                                                Some(self.mode),
-                                                &mut deferred_hook,
-                                            );
-                                            reconciled_detached = step_detached;
-                                            reconciled_abort_mux = step_abort_mux;
-                                            if step_retired {
-                                                retired = true;
-                                            } else if let Some(watermark) = step_re_defer {
+                                        let was_cached = evicted.is_some();
+                                        let (
+                                            should_notify,
+                                            step_retired,
+                                            step_detached,
+                                            step_abort_mux,
+                                            step_re_defer,
+                                        ) = self.mars.reconcile_fenced_cached_entry_locked(
+                                            &mut lc,
+                                            &current_mux,
+                                            disp,
+                                            sess,
+                                            evicted,
+                                            None,
+                                            effective_obs,
+                                            verifier_gen,
+                                            Some(self.mode),
+                                            &mut deferred_hook,
+                                        );
+                                        reconciled_detached = step_detached;
+                                        reconciled_abort_mux = step_abort_mux;
+                                        if step_retired {
+                                            retired = true;
+                                        } else if let Some(watermark) = step_re_defer {
+                                            if was_cached {
                                                 self.mars.mark_pending_rx_locked(
                                                     sess,
                                                     expected_checkout_gen,
                                                     Arc::clone(disp),
                                                 );
-                                                defer_rx_verify = Some((
-                                                    Arc::clone(sess),
-                                                    watermark,
-                                                    expected_checkout_gen,
-                                                    verifier_gen,
-                                                    Arc::clone(disp),
-                                                ));
-                                            } else if should_notify {
-                                                rearmed = true;
-                                            } else {
-                                                *lc = ConnectionLifecycleState::BrokenUnrecoverable;
-                                                retired = true;
                                             }
+                                            defer_rx_verify = Some((
+                                                Arc::clone(sess),
+                                                watermark,
+                                                expected_checkout_gen,
+                                                verifier_gen,
+                                                Arc::clone(disp),
+                                            ));
+                                        } else if should_notify {
+                                            rearmed = true;
                                         } else {
-                                            let _ =
-                                                disp.clear_rx_verification_if_active(verifier_gen);
                                             *lc = ConnectionLifecycleState::BrokenUnrecoverable;
                                             retired = true;
                                         }
@@ -1846,6 +1844,7 @@ impl Drop for ResetCarrierGuard {
                     expected_checkout_gen,
                     verifier_gen,
                     mode: Some(self.mode),
+                    base_scanner: None,
                 };
                 if !sess.verify_rx_or_defer(obs_epochs, expected_checkout_gen, move |outcome| {
                     mars_arc.resolve_inconclusive_rearm_rx(&ctx, outcome);

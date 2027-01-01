@@ -166,6 +166,8 @@ pub(super) struct DeferredRxContext {
     pub(super) expected_checkout_gen: u64,
     pub(super) verifier_gen: u64,
     pub(super) mode: Option<ResetConnectionMode>,
+    pub(super) base_scanner:
+        Option<crate::connection::transport::network_transport::UnframedTdsServerErrorScanner>,
 }
 
 /// Disposal context carried atomically into `finish_cache_push_inner` under
@@ -1017,6 +1019,7 @@ impl MarsConnection {
                     expected_checkout_gen: expected_cg,
                     verifier_gen,
                     mode,
+                    base_scanner: base_scanner.cloned(),
                 };
                 if !sess.verify_rx_or_defer(obs_epochs, expected_cg, move |outcome| {
                     mars_arc.resolve_inconclusive_rearm_rx(&ctx, outcome);
@@ -1038,9 +1041,10 @@ impl MarsConnection {
         }
     }
 
-    /// Scans and reconciles a fenced cached entry inside an already-held
-    /// `lifecycle` lock (`Round-25 #3/#4/#5`, `Round-28 #3`), publishing
-    /// stop/terminal immediately on fatal, active-txn, or prefix evidence, or
+    /// Scans and reconciles a fenced cached OR uncached `Done` session inside
+    /// an already-held `lifecycle` lock (`Round-25 #3/#4/#5`, `Round-28 #3`,
+    /// `Round-29 #1`), publishing stop/terminal immediately on fatal,
+    /// active-txn, unscanned in-flight dequeue, or prefix evidence, or
     /// invalidating once and re-deferring only unresolved open-SID RX.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn reconcile_fenced_cached_entry_locked(
@@ -1049,15 +1053,29 @@ impl MarsConnection {
         current_mux: &Arc<SmpMultiplexer>,
         disp: &Arc<super::MarsClientDisposition>,
         sess: &Arc<crate::connection::transport::smp::SmpSession>,
-        evicted: CachedMarsSession,
+        evicted: Option<CachedMarsSession>,
+        base_scanner: Option<
+            &crate::connection::transport::network_transport::UnframedTdsServerErrorScanner,
+        >,
         effective_obs: (u64, u64),
         verifier_gen: u64,
         mode: Option<ResetConnectionMode>,
         deferred_hook: &mut crate::connection::transport::smp::DeferredFailureHook,
     ) -> DeferredRxStepResult {
-        let (fatal, exact_epochs) = evicted.unread_has_fatal_error_with_exact_epochs();
+        let (unscanned, fatal, exact_epochs) = if let Some(ref ev) = evicted {
+            let (f, ep) = ev.unread_has_fatal_error_with_exact_epochs();
+            (false, f, ep)
+        } else if let Some(sc) = base_scanner {
+            let (f, ep) = sess.scan_recv_queue_with_exact_epochs(sc);
+            (ep.1 != effective_obs.1, f, Some(ep))
+        } else {
+            let (in_flight, _, fatal_disp, _, exact_disp) =
+                disp.inspect_queue_and_exact_epochs(Some(sess.as_ref()));
+            (in_flight, fatal_disp, exact_disp)
+        };
         let has_txn = lock_unpoisoned(&self.txn_state).descriptor() != 0;
-        let nonfatal_reconcilable = !fatal
+        let nonfatal_reconcilable = !unscanned
+            && !fatal
             && !has_txn
             && !matches!(**lc, ConnectionLifecycleState::BrokenIdle { .. })
             && !current_mux.is_stopping_or_dead();
@@ -1081,7 +1099,9 @@ impl MarsConnection {
                 let _ = disp.clear_rx_verification_if_active(verifier_gen);
                 let mux = self.publish_unrecoverable_locked(lc);
                 let mut cached = self.clear_session_cache_locked();
-                cached.push(evicted);
+                if let Some(ev) = evicted {
+                    cached.push(ev);
+                }
                 (false, true, cached, Some(mux), None)
             } else if !post_unscannable {
                 let mux_dead = current_mux.is_stopping_or_dead();
@@ -1108,23 +1128,29 @@ impl MarsConnection {
                 } else {
                     (Vec::new(), None)
                 };
-                detached.push(evicted);
+                if let Some(ev) = evicted {
+                    detached.push(ev);
+                }
                 (should_notify, retired, detached, abort_mux, None)
             } else {
                 // Unresolved open-SID RX behind a second empty-cell hold
                 // (`Round-23 #3`, `Round-24 #1/#2`): record `redefer_evict_epochs`
                 // so clean retry discards ONLY this already-scanned entry without
-                // double-invalidating, keep `evicted` fenced in `session_cache`,
-                // and re-defer!
+                // double-invalidating, keep any cached `evicted` fenced in
+                // `session_cache`, and re-defer!
                 disp.record_redefer_evict_epochs(watermark);
-                lock_unpoisoned(&self.session_cache).push_fenced_redefer(evicted);
+                if let Some(ev) = evicted {
+                    lock_unpoisoned(&self.session_cache).push_fenced_redefer(ev);
+                }
                 (false, false, Vec::new(), None, Some(watermark))
             }
         } else {
             let _ = disp.clear_rx_verification_if_active(verifier_gen);
             let mux = self.publish_unrecoverable_locked(lc);
             let mut cached = self.clear_session_cache_locked();
-            cached.push(evicted);
+            if let Some(ev) = evicted {
+                cached.push(ev);
+            }
             (false, true, cached, Some(mux), None)
         }
     }
@@ -1171,6 +1197,7 @@ impl MarsConnection {
             expected_checkout_gen,
             verifier_gen,
             mode,
+            base_scanner,
         } = ctx;
         let mut obs_epochs = *obs_epochs;
         let expected_checkout_gen = *expected_checkout_gen;
@@ -1234,27 +1261,23 @@ impl MarsConnection {
                             let _ = disp.clear_rx_verification_if_active(verifier_gen);
                             (false, false, Vec::new(), None, None)
                         } else {
-                            let evicted =
-                                lock_unpoisoned(&self.session_cache).remove_by_sid(sess.sid());
-                            if let Some(evicted) = evicted {
-                                self.reconcile_fenced_cached_entry_locked(
-                                    &mut lc,
-                                    &current_mux,
-                                    disp,
-                                    sess,
-                                    evicted,
-                                    effective_obs,
-                                    verifier_gen,
-                                    mode,
-                                    &mut deferred_hook,
-                                )
-                            } else if !disp.clear_rx_verification_if_active(verifier_gen) {
-                                (false, false, Vec::new(), None, None)
-                            } else {
-                                let mux = self.publish_unrecoverable_locked(&mut lc);
-                                let cached = self.clear_session_cache_locked();
-                                (false, true, cached, Some(mux), None)
-                            }
+                            let evicted = lock_unpoisoned(&self.session_cache).remove_by_identity(
+                                sess.sid(),
+                                Arc::as_ptr(sess) as usize,
+                                expected_checkout_gen,
+                            );
+                            self.reconcile_fenced_cached_entry_locked(
+                                &mut lc,
+                                &current_mux,
+                                disp,
+                                sess,
+                                evicted,
+                                base_scanner.as_ref(),
+                                effective_obs,
+                                verifier_gen,
+                                mode,
+                                &mut deferred_hook,
+                            )
                         }
                     } else if busy_again {
                         (false, false, Vec::new(), None, Some(effective_obs))
@@ -1264,8 +1287,11 @@ impl MarsConnection {
                         // revalidate RX then atomic `(unscannable, late)` under
                         // `entry.core` (`Round-25 #5`) BEFORE clearing
                         // `rx_verification_pending` or discarding `evicted`!
-                        let evicted =
-                            lock_unpoisoned(&self.session_cache).remove_by_sid(sess.sid());
+                        let evicted = lock_unpoisoned(&self.session_cache).remove_by_identity(
+                            sess.sid(),
+                            Arc::as_ptr(sess) as usize,
+                            expected_checkout_gen,
+                        );
                         let post_rx = sess.mux_rx_holds_payload_direct_into(&mut deferred_hook);
                         let (post_unscannable, post_late) =
                             sess.rx_unscannable_and_late_since(post_rx, redefer_ep);
@@ -1280,25 +1306,19 @@ impl MarsConnection {
                         } else if post_late {
                             // Fresh payload arrived since `redefer_ep`: scan and
                             // reconcile inside THIS SAME `lifecycle` lock
-                            // (`Round-25 #3`, never unlocking before scanning)!
-                            if let Some(ev) = evicted {
-                                self.reconcile_fenced_cached_entry_locked(
-                                    &mut lc,
-                                    &current_mux,
-                                    disp,
-                                    sess,
-                                    ev,
-                                    redefer_ep,
-                                    verifier_gen,
-                                    mode,
-                                    &mut deferred_hook,
-                                )
-                            } else {
-                                let _ = disp.clear_rx_verification_if_active(verifier_gen);
-                                let mux = self.publish_unrecoverable_locked(&mut lc);
-                                let cached = self.clear_session_cache_locked();
-                                (false, true, cached, Some(mux), None)
-                            }
+                            // (`Round-25 #3`, `Round-29 #1`, never unlocking before scanning)!
+                            self.reconcile_fenced_cached_entry_locked(
+                                &mut lc,
+                                &current_mux,
+                                disp,
+                                sess,
+                                evicted,
+                                base_scanner.as_ref(),
+                                redefer_ep,
+                                verifier_gen,
+                                mode,
+                                &mut deferred_hook,
+                            )
                         } else if post_unscannable {
                             if let Some(ev) = evicted {
                                 lock_unpoisoned(&self.session_cache).push_fenced_redefer(ev);
@@ -1388,6 +1408,7 @@ impl MarsConnection {
                         expected_checkout_gen,
                         verifier_gen,
                         mode,
+                        base_scanner: base_scanner.clone(),
                     };
                     match sess.try_verify_rx_or_defer_step(
                         next_obs,
@@ -3140,6 +3161,7 @@ impl MarsConnection {
                     expected_checkout_gen: expected_cg,
                     verifier_gen,
                     mode,
+                    base_scanner: None,
                 };
                 if !sess.verify_rx_or_defer(obs_epochs, expected_cg, move |outcome| {
                     mars_arc.resolve_inconclusive_rearm_rx(&ctx, outcome);

@@ -1825,12 +1825,19 @@ pub(crate) fn dispatch_frame(
     }
 
     // MC-SMP 3.1.5.1: unknown SID for non-SYN is a fatal protocol error.
-    let entry = shared.get_session(header.sid).ok_or_else(|| {
-        Error::ProtocolError(format!(
+    let Some(entry) = shared.get_session(header.sid) else {
+        // Preserve sticky dirty-RX evidence whenever rejecting a nonempty DATA
+        // frame (`thread:5118555395`) before callers advance `io.rx`, so an
+        // idle connection cannot enter `BrokenIdle` after discarding uninspected
+        // payload.
+        if header.flags == SmpFlags::Data && !payload.is_empty() {
+            shared.note_truncated_rx_on_failure();
+        }
+        return Err(Error::ProtocolError(format!(
             "Received SMP {:?} for unknown session {} (MC-SMP 3.1.5.1)",
             header.flags, header.sid
-        ))
-    })?;
+        )));
+    };
 
     #[cfg(test)]
     entry.run_before_dispatch_core_lock();
@@ -1850,14 +1857,13 @@ pub(crate) fn dispatch_frame(
             return Ok(false);
         }
         let non_empty_data = header.flags == SmpFlags::Data && !payload.is_empty();
-        let outcome = match header.flags {
+        let recv_result = match header.flags {
             SmpFlags::Data => match payload {
-                FramePayload::Buffered(bytes) => core.on_recv_data(&header, bytes)?,
-                FramePayload::Taken(bytes) => core.on_recv_taken_data(&header, bytes)?,
+                FramePayload::Buffered(bytes) => core.on_recv_data(&header, bytes),
+                FramePayload::Taken(bytes) => core.on_recv_taken_data(&header, bytes),
             },
-            SmpFlags::Ack => core.on_recv_ack(&header)?,
-            SmpFlags::Fin => {
-                let outcome = core.on_recv_fin(&header)?;
+            SmpFlags::Ack => core.on_recv_ack(&header),
+            SmpFlags::Fin => core.on_recv_fin(&header).inspect(|_| {
                 // Once peer FIN transitions `state` out of `Established`, any
                 // still-pending queued tracked send can never be stamped; mark
                 // it refused now under `entry.core` lock (recording dirty when
@@ -1866,9 +1872,26 @@ pub(crate) fn dispatch_frame(
                 // zero-byte `DATA` frames per MC-SMP 2.2.5) while leaving any
                 // stamped send intact.
                 entry.refuse_pending_tracked_send_with_dirty(core.tracked_send_saw_payload());
-                outcome
-            }
+            }),
             SmpFlags::Syn => unreachable!("handled above"),
+        };
+        let outcome = match recv_result {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                // Preserve sticky dirty-RX and per-session payload-epoch
+                // evidence whenever rejecting a nonempty DATA frame (e.g.,
+                // out-of-order SEQNUM, WNDW regression, window overflow, or
+                // post-FIN DATA; `thread:5118555395`) BEFORE `poll_reads` or
+                // inline `read_held` advances/splits `io.rx` and publishes
+                // failure, so `on_physical_transport_failure` publishes
+                // `BrokenUnrecoverable` instead of `BrokenIdle`.
+                if non_empty_data {
+                    shared.note_truncated_rx_on_failure();
+                    core.note_post_death_rx_payload();
+                    entry.note_enqueued_payload();
+                }
+                return Err(err);
+            }
         };
         if non_empty_data {
             entry.note_enqueued_payload();
