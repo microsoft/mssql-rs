@@ -293,6 +293,18 @@ impl SmpMultiplexer {
         self.shared.try_send_cmd(&self.cmd_tx, cmd)
     }
 
+    fn send_teardown_cmd(
+        &self,
+        cmd: SmpDriverCmd,
+    ) -> Result<(), mpsc::error::SendError<SmpDriverCmd>> {
+        self.shared.try_send_teardown_cmd(&self.cmd_tx, cmd)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lock_cmd_gate_for_test(&self) -> std::sync::MutexGuard<'_, bool> {
+        self.shared.lock_cmd_gate_for_test()
+    }
+
     #[cfg(test)]
     pub(crate) fn set_before_data_enqueued_callback_for_test(
         &self,
@@ -380,10 +392,13 @@ impl SmpMultiplexer {
     /// `FIN` frames on open sessions and shuts down the underlying stream.
     pub(crate) async fn shutdown(&self, graceful: bool) -> TdsResult<()> {
         let (done_tx, done_rx) = oneshot::channel();
-        if self
-            .send_cmd(SmpDriverCmd::Shutdown { graceful, done_tx })
-            .is_err()
-        {
+        let cmd = SmpDriverCmd::Shutdown { graceful, done_tx };
+        let res = if graceful {
+            self.send_cmd(cmd)
+        } else {
+            self.send_teardown_cmd(cmd)
+        };
+        if res.is_err() {
             return Ok(());
         }
         match done_rx.await {
@@ -680,6 +695,22 @@ impl SmpSession {
         self.mux.shared.terminal_rx_finalized_clean()
     }
 
+    /// Registers a deferred RX/epoch verification on `SmpReadCell` using a
+    /// `SeqCst` Dekker handshake (`io.rx` -> `entry.core`). Returns `true` if
+    /// registered or resolved immediately, or `false` if the physical transport
+    /// cell is already torn down.
+    pub(crate) fn verify_rx_or_defer(
+        &self,
+        observed_epochs: (u64, u64),
+        on_resolved: impl FnOnce(bool) + Send + 'static,
+    ) -> bool {
+        let Some(cell) = self.mux.io.upgrade() else {
+            return false;
+        };
+        cell.verify_rx_or_defer(Arc::clone(&self.entry), observed_epochs, on_resolved);
+        true
+    }
+
     /// Evaluates whether an already-collected [`Self::mux_rx_holds_payload`]
     /// probe leaves an unscannable inbound payload possible for this session:
     /// an actual `DATA` prefix (`Some(true)`), or a contended I/O cell (`None`)
@@ -837,11 +868,6 @@ impl SmpSession {
         let mut coop_checked = inline;
         // Phase 1: wait for send credit and atomically enqueue under entry.core lock.
         let done_rx = loop {
-            if dispatch_gate.is_some_and(CarrierDispatchGate::is_released) {
-                return Err(Error::ConnectionClosed(
-                    "MARS reset carrier guard was dropped before dispatch".to_string(),
-                ));
-            }
             if cancel.is_some_and(|c| c.cancel_token.is_cancelled()) {
                 return Err(Error::OperationCancelledError(
                     "SMP send cancelled before window credit acquired".to_string(),
@@ -1102,18 +1128,41 @@ impl SmpSession {
         };
         #[cfg(test)]
         self.mux.shared.run_before_data_queued();
-        if let Err(send_err) = self.mux.send_cmd(cmd) {
+        if let Err(send_err) =
+            self.mux
+                .shared
+                .try_send_cmd_checked(&self.mux.cmd_tx, cmd, deadline, cancel)
+        {
+            let (returned_cmd, err) = match send_err {
+                super::shared::CmdSendError::Closed(c) => (c, self.mux.dead_error()),
+                super::shared::CmdSendError::Cancelled(c) => (
+                    c,
+                    Error::OperationCancelledError(
+                        "SMP send cancelled before enqueueing frame".to_string(),
+                    ),
+                ),
+                super::shared::CmdSendError::TimedOut(c) => (
+                    c,
+                    Error::TimeoutError(TimeoutErrorType::String(
+                        "Timed out before enqueueing SMP DATA frame".to_string(),
+                    )),
+                ),
+            };
             // Release credit while holding the lock and disarm guard to avoid
             // re-entrant mutex lock on SendCreditGuard::drop.
-            if let SmpDriverCmd::Data { mut credit, .. } = send_err.0 {
+            if let SmpDriverCmd::Data { mut credit, .. } = returned_cmd {
                 credit.disarm();
             }
             core.release_reserved_send();
             if let Some(gate_state) = dispatch_gate {
                 gate_state.rollback_dispatch();
             }
+            if let Some(track) = stamp_track {
+                self.entry.finish_tracked_send(track.generation(), true);
+            }
             drop(core);
-            return Err(self.mux.dead_error());
+            self.entry.send_window_notify.notify_waiters();
+            return Err(err);
         }
         // Publish the generation-specific refusal handle mechanically into
         // `CarrierDispatchGate` BEFORE releasing `entry.core` (no user callback
@@ -1590,7 +1639,7 @@ impl Drop for SmpSession {
         }
         // Ensure a dropped SMP session always transitions out of Established so the
         // server can reclaim the session and return FIN to recycle its SID.
-        if !self.mux.is_dead() {
+        if !self.mux.is_stopping_or_dead() {
             let _ = self.enqueue_fin();
         }
     }

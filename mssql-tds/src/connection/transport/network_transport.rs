@@ -2466,6 +2466,7 @@ impl NetworkTransport {
             &mut self.tds_read_buffer.working_buffer[base_offset..base_offset + packet_size]
                 .hex_dump()
         );
+        self.note_smp_framed_payload_bytes(packet_size);
         Ok(Some(packet_size))
     }
 
@@ -2571,7 +2572,6 @@ impl NetworkTransport {
                     bytes_available,
                     Some(budget),
                 )? {
-                    self.note_smp_framed_payload_bytes(packet_size);
                     coop.made_progress();
                     return Ok(Some(packet_size));
                 }
@@ -2581,7 +2581,6 @@ impl NetworkTransport {
             } else if let Some(packet_size) =
                 self.complete_tds_packet_if_available(base_offset, bytes_available, Some(budget))?
             {
-                self.note_smp_framed_payload_bytes(packet_size);
                 return Ok(Some(packet_size));
             }
             from_pending = false;
@@ -2626,6 +2625,18 @@ impl NetworkTransport {
             };
             match read {
                 Poll::Pending => {
+                    // If a separate SMP DATA frame already completed a verified
+                    // fatal ERROR(>=20) inside this stalled partial packet
+                    // (`cur < fatal_end && next >= fatal_end`), retire the
+                    // physical mux and expose the partial packet immediately so
+                    // typed reads surface SQL 50000/class 20 instead of hanging
+                    // (leaves incomplete ERROR, class 16, and complete packets
+                    // completely untouched).
+                    if self.try_expose_retired_fatal_partial_packet(base_offset, bytes_available) {
+                        self.mark_connection_broken();
+                        self.note_smp_framed_payload_bytes(bytes_available);
+                        return Ok(Some(bytes_available));
+                    }
                     self.park_partial_packet(base_offset, bytes_available);
                     return Ok(None);
                 }

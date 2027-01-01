@@ -666,7 +666,7 @@ pub(crate) struct UnframedTdsServerErrorScanner {
     total_payload_bytes: u64,
     /// Exact payload-byte coordinate where `prefix` entered `Inactive` (so
     /// `rearm_smp_fatal_scanner_at_token_boundary` skips in O(1) whenever
-    /// `parser_pos <= stop_payload_pos` and re-arms once `parser_pos > stop_payload_pos`,
+    /// `parser_pos < stop_payload_pos` and re-arms once `parser_pos >= stop_payload_pos`,
     /// immune to `working_buffer` compaction, coalesced packets, raw-read rows,
     /// and parser-vs-walker mismatches such as `0xFFFF` `MsgText`).
     stop_payload_pos: Option<u64>,
@@ -1415,9 +1415,12 @@ impl NetworkTransport {
                     let track_dirty = refused_start_rollback
                         .as_ref()
                         .is_some_and(|rb| rb.track.was_refused_dirty());
-                    let saw_payload = session.has_queued_recv_bytes()
-                        || start_epoch.is_some_and(|epoch| session.recv_payload_epoch() != epoch)
-                        || session.mux_rx_holds_payload() == Some(true);
+                    // Monotonic tier order: probe `io.rx` BEFORE `entry.core`
+                    // so bytes moving `io.rx -> entry.core` cannot slip unseen
+                    // between tiers (#6 variant).
+                    let saw_payload = session.mux_rx_holds_payload() == Some(true)
+                        || session.has_queued_recv_bytes()
+                        || start_epoch.is_some_and(|epoch| session.recv_payload_epoch() != epoch);
                     let dirty = matches!(err, crate::error::Error::ProtocolError(_))
                         || track_dirty
                         || saw_payload
@@ -1744,6 +1747,42 @@ impl NetworkTransport {
             return false;
         }
         !self.known_dead || self.smp_request.ended_cleanly || smp.refused_start_clean
+    }
+
+    /// True strictly for a clean losing carrier orphan (`Established &&
+    /// refused_start_clean`, zero queued/buffered/unframed/dirty/fatal bytes)
+    /// whose `io.rx` probe was transiently contended (`rx_probe == Some(None)`).
+    /// Lets disposal defer RX verification to `SmpReadCell`'s Dekker release
+    /// instead of spuriously retiring sibling transactions on an empty busy cell.
+    pub(crate) fn is_clean_losing_carrier_awaiting_rx_probe(
+        &self,
+        rx_probe: Option<Option<bool>>,
+    ) -> bool {
+        let Some(TransportIo::Smp(smp)) = self.stream.as_ref() else {
+            return false;
+        };
+        if smp.session.is_dead()
+            || smp.session.state() != SmpSessionState::Established
+            || !smp.refused_start_clean
+            || rx_probe != Some(None)
+            || smp.session.has_queued_recv_bytes()
+        {
+            return false;
+        }
+        if smp
+            .carrier_disposition
+            .as_ref()
+            .is_some_and(|d| d.is_dirty_inbound() || d.is_fatal_inbound())
+        {
+            return false;
+        }
+        if self.smp_request_may_be_active() || self.smp_request.withdrawal_owed {
+            return false;
+        }
+        let unread = self.tds_read_buffer.get_remaining_byte_count() > 0
+            || self.attention_settlement.is_some();
+        let unframed = self.has_unframed_smp_bytes();
+        !(unread || unframed)
     }
 
     /// True when this `[MC-SMP]` session's physical multiplexer has already
@@ -2265,6 +2304,9 @@ impl NetworkTransport {
         let next = cur.saturating_add((bytes_available - PacketWriter::PACKET_HEADER_SIZE) as u64);
         if cur >= fatal_end || next < fatal_end {
             return false;
+        }
+        if let Some(disp) = smp.carrier_disposition.as_ref() {
+            disp.mark_fatal_inbound();
         }
         self.tds_read_buffer.pending_bytes = 0;
         self.tds_read_buffer.pending_bytes_offset = 0;
@@ -3035,7 +3077,16 @@ impl NetworkTransport {
                 if end == UnparsedEnd::AttentionAck {
                     guard.transport.note_attention_acknowledged();
                 }
+                let has_pending = guard.transport.tds_read_buffer.pending_bytes > 0;
                 guard.transport.tds_read_buffer.reset_to_length(0);
+                if let Some(TransportIo::Smp(smp)) = guard.transport.stream.as_mut() {
+                    smp.active_row_wire_end_col = None;
+                    if !has_pending && smp.pending_offset == smp.pending.len() {
+                        smp.inbound_fatal_scanner.prefix = PrefixTokenState::ExpectToken;
+                        smp.inbound_fatal_scanner.prefix_dropped = false;
+                        smp.inbound_fatal_scanner.stop_payload_pos = None;
+                    }
+                }
                 guard.completed = true;
                 return Ok(());
             }

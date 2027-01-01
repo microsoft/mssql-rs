@@ -706,6 +706,7 @@ impl TdsServerSpid {
 pub(crate) enum MarsClientCheckin {
     Clean,
     Reject,
+    DeferCleanOrphan,
     Invalidate,
     Retire,
 }
@@ -1432,6 +1433,13 @@ impl TdsClient {
                         && !net.is_clean_physically_dead_without_payload())
             });
         if skips_response {
+            if self
+                .transport
+                .as_network()
+                .is_some_and(|net| net.is_clean_losing_carrier_awaiting_rx_probe(rx_probe))
+            {
+                return MarsClientCheckin::DeferCleanOrphan;
+            }
             if self
                 .transport
                 .as_network()

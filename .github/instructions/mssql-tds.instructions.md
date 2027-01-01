@@ -543,6 +543,29 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   treat zero-length `DATA` (`MC-SMP 2.2.5`) + `FIN` as zero skipped bytes consistently across
   refusal, cached disposal, `settle_smp_session` no-skip provenance, withdrawal, and idle EOF; and
   pause Tokio time (asserting positive window growth) in window-growth cache-eviction tests.
+- Enforce monotonic tier ordering (`stream RX -> session queue/epoch`) on every two-tier inbound
+  cleanliness check, serialize EOF cutoffs and command-queue deadline/cancel checks under the
+  queue's leaf gate (rechecking deadline, cancellation, and liveness after acquiring the gate and
+  deriving all EOF grace counts from a single snapshot while keeping ungraceful teardown
+  escalation open), latch shared dirty-RX state before discarding non-empty or malformed shutdown
+  frames and fail closed on unresolved partial headers/payloads across `Pending` yields, defer
+  inconclusive busy-cell RX checks for clean losing orphans and transient reset barriers via a
+  `SeqCst` Dekker release callback on the stream cell (so empty contention never aborts sibling
+  transactions or strands reset admission while real same-SID prefixes still retire on release),
+  revalidate post-disposal and deferred-finisher handoffs against recorded reconciled epochs
+  (catching post-cache fatal arrivals without over-retiring already-reconciled non-fatal bytes),
+  and expose stalled partial packets on `Pending` once the cumulative fatal endpoint is complete.
+  *Audit question:* can bytes transfer monotonically between RX and queue tiers unseen, can
+  gate-lock contention push an expired/cancelled/post-EOF command, can discarding a frame or
+  holding a partial header across `Pending` lose dirty-RX evidence across non-EOF exits, can
+  transient cell contention falsely retire or strand clean work, or can post-disposal/stalled
+  partial-packet fatal frames bypass revalidation? *Required test shape:* force cross-tier
+  `RX -> queue` transfer between checks, gate-lock contention past deadline/cancel and post-EOF
+  `FIN`/`Shutdown(true)` vs `Shutdown(false)`, `DATA`/malformed/partial-header `-> Pending ->`
+  read-error/completion/abort/drop exits vs complete control frames, busy empty vs dirty cell
+  across orphan disposal and reset handoff, reconciled non-fatal vs post-cache fatal
+  `DisposalFinished` and deferred-finisher arrivals, and stalled separate-frame partial-packet
+  fatal `Pending` vs incomplete/non-fatal controls, falsifying every guard.
   *Audit question:* can a guard release a reset barrier while disposal/invalidation is `InProgress`
   (including during `checkin_client` classification, while waiting on `lifecycle`, or between the
   `phase` check and `Armed` write, or violating the strict `phase` leaf-lock invariant), can

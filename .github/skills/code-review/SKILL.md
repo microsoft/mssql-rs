@@ -1037,6 +1037,24 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   detach `carrier_disposition` in parity with `ENVCHANGE 18` ACK; and that race/eviction tests use
   per-instance deterministic hooks (never `sleep`, process-global hooks, or signaling readiness
   under `SmpReadCell`) and pause Tokio time asserting positive growth.
+- **Monotonic RX-to-queue tier ordering, command-gate deadline/EOF serialization, sticky shutdown
+  dirty-RX, Dekker busy-cell deferral, and post-disposal / stalled-partial-packet fatal revalidation.**
+  When inspecting inbound state across a stream buffer and a session queue, ask whether the check
+  samples the upstream stream buffer *before* the downstream queue/epoch (preventing silent
+  monotonic `RX -> queue` transfer between checks); whether acquiring a command-queue gate
+  rechecks deadline, cancellation, and EOF before pushing (with all EOF grace budgets derived from
+  one snapshot under that gate while keeping ungraceful abort escalation open); whether graceful
+  shutdown discard latches shared sticky dirty-RX evidence *before* dropping non-empty or malformed
+  frames and treats unresolved partial headers/payloads across `Pending` as fail-closed at every
+  refusal and terminal exit (`EOF`, read error, completion, abort, `Drop`) while preserving
+  complete control frames; whether transient empty stream-cell contention on clean losing orphans
+  or reset barriers defers verification via a `SeqCst` Dekker release callback instead of falsely
+  retiring sibling transactions or stranding admission; whether completed-disposal and
+  deferred-finisher reset handoffs revalidate newly arrived bytes against recorded reconciled
+  epochs (retiring post-cache fatal data without over-retiring reconciled non-fatal errors); and
+  whether a stalled partial TDS packet holding a complete verified fatal `ERROR(>=20)` on `Pending`
+  retires and surfaces the SQL diagnostic instead of hanging. Require deterministic poll/hook tests
+  (never `sleep` + `!is_finished`) covering each axis and falsifying each guard.
 - **A configuration knob tested alone hides its interactions.** For each new or changed
   knob, list the other knobs acting on the same response or frame path and look for a
   cross-product test asserting both effects, or a documented exclusion that fails

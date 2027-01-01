@@ -500,6 +500,14 @@ impl Drop for SendCreditGuard {
     }
 }
 
+/// Reason [`SmpShared::try_send_cmd_checked`] refused a queued command under
+/// the leaf `cmd_gate` lock before pushing into `cmd_tx`.
+pub(crate) enum CmdSendError<T> {
+    Closed(T),
+    Cancelled(T),
+    TimedOut(T),
+}
+
 #[derive(Default)]
 pub(crate) struct SessionTable {
     entries: HashMap<u16, Arc<SmpSessionEntry>>,
@@ -596,6 +604,8 @@ pub(crate) struct SmpShared {
     before_data_enqueued_callback: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     before_see_arrived_epoch_check: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    before_cmd_tx_send: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// Bits of [`SmpShared::stream_state`] counting streaming sessions, more than
@@ -649,6 +659,8 @@ impl SmpShared {
             before_data_enqueued_callback: Mutex::new(None),
             #[cfg(test)]
             before_see_arrived_epoch_check: Mutex::new(None),
+            #[cfg(test)]
+            before_cmd_tx_send: Mutex::new(None),
         }
     }
 
@@ -692,10 +704,60 @@ impl SmpShared {
         }
     }
 
-    /// Atomically checks the leaf command gate and completes both phases of
-    /// Tokio's unbounded mpsc `send`, guaranteeing no sender can be mid-push
-    /// when `SmpDriver::drain_remaining_cmds` closes `cmd_rx`.
+    #[cfg(test)]
+    pub(crate) fn set_before_cmd_tx_send(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .before_cmd_tx_send
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    fn run_before_cmd_tx_send(&self) {
+        let hook = self
+            .before_cmd_tx_send
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lock_cmd_gate_for_test(&self) -> std::sync::MutexGuard<'_, bool> {
+        self.cmd_gate.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Atomically checks the leaf command gate and EOF cutoff, then completes
+    /// both phases of Tokio's unbounded mpsc `send`, guaranteeing no normal
+    /// command can be mid-push when `SmpDriver::drain_remaining_cmds` closes
+    /// `cmd_rx` or slip past `peer_eof_observed` into the pre-EOF grace budget.
     pub(crate) fn try_send_cmd<T>(
+        &self,
+        cmd_tx: &tokio::sync::mpsc::UnboundedSender<T>,
+        cmd: T,
+    ) -> Result<(), tokio::sync::mpsc::error::SendError<T>> {
+        let closed = self.cmd_gate.lock().unwrap_or_else(PoisonError::into_inner);
+        if *closed || self.peer_eof_observed() {
+            return Err(tokio::sync::mpsc::error::SendError(cmd));
+        }
+        #[cfg(test)]
+        self.run_before_cmd_tx_send();
+        self.cmd_queued();
+        match cmd_tx.send(cmd) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                self.cmd_taken();
+                Err(err)
+            }
+        }
+    }
+
+    /// Sends an ungraceful teardown command (`Shutdown { graceful: false }`)
+    /// under `cmd_gate`, bypassing the `peer_eof_observed` fence so explicit
+    /// abort escalation always preempts wedged post-EOF writes or flushes.
+    pub(crate) fn try_send_teardown_cmd<T>(
         &self,
         cmd_tx: &tokio::sync::mpsc::UnboundedSender<T>,
         cmd: T,
@@ -712,6 +774,53 @@ impl SmpShared {
                 Err(err)
             }
         }
+    }
+
+    /// As [`Self::try_send_cmd`], rechecking liveness, cancellation, and
+    /// deadline strictly under `cmd_gate` before pushing so contention on
+    /// `cmd_gate` can never push expired or cancelled bytes into `cmd_rx`.
+    pub(crate) fn try_send_cmd_checked<T>(
+        &self,
+        cmd_tx: &tokio::sync::mpsc::UnboundedSender<T>,
+        cmd: T,
+        deadline: Option<tokio::time::Instant>,
+        cancel: Option<&crate::core::CancelHandle>,
+    ) -> Result<(), CmdSendError<T>> {
+        let closed = self.cmd_gate.lock().unwrap_or_else(PoisonError::into_inner);
+        if *closed || self.is_stopping_or_dead() {
+            return Err(CmdSendError::Closed(cmd));
+        }
+        if cancel.is_some_and(|c| c.cancel_token.is_cancelled()) {
+            return Err(CmdSendError::Cancelled(cmd));
+        }
+        if deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl) {
+            return Err(CmdSendError::TimedOut(cmd));
+        }
+        #[cfg(test)]
+        self.run_before_cmd_tx_send();
+        self.cmd_queued();
+        match cmd_tx.send(cmd) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                self.cmd_taken();
+                Err(CmdSendError::Closed(err.0))
+            }
+        }
+    }
+
+    /// Serializes peer-EOF publication (`FLAG_PEER_EOF_OBSERVED`) with a single
+    /// `cmd_rx.len()` snapshot under `cmd_gate` so `eof_grace_cmds` and
+    /// `eof_uninspected_cmds` agree on one cutoff and no post-EOF `FIN` or
+    /// graceful `Shutdown(true)` can sneak in as pre-EOF work.
+    pub(crate) fn note_peer_eof_and_snapshot_cmd_rx(
+        &self,
+        truncated: bool,
+        snapshot_len: impl FnOnce() -> usize,
+    ) -> usize {
+        let _gate = self.cmd_gate.lock().unwrap_or_else(PoisonError::into_inner);
+        let rx_len = snapshot_len();
+        self.note_peer_eof_with_rx(truncated);
+        rx_len
     }
 
     /// Closes the leaf command gate and waits for every in-flight
@@ -1036,16 +1145,16 @@ impl SmpShared {
     /// runs on the driver task or on the releasing [`super::io::SmpReadCell`]
     /// holder if terminal publication is deferred across contention.
     pub(crate) fn request_retire(&self) {
+        let _ = self.request_retire_inner();
+    }
+
+    /// Shared lock-free retirement RMW used by production [`Self::request_retire`]
+    /// and directly observed by race tests (`true` iff `request_retire`
+    /// linearized before `LIFECYCLE_DEAD`).
+    pub(crate) fn request_retire_inner(&self) -> bool {
         // Lock-free (safe from any `Drop`): shares one `SeqCst` atomic with
         // `LIFECYCLE_DEAD` so `mark_dead_with_cell`'s `fetch_or(LIFECYCLE_DEAD)`
         // strictly linearizes every pre-publication retirement.
-        self.lifecycle_bits
-            .fetch_or(LIFECYCLE_RETIRE_REQUESTED, Ordering::SeqCst);
-        self.request_abort();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn request_retire_returning_pre_dead(&self) -> bool {
         let prev = self
             .lifecycle_bits
             .fetch_or(LIFECYCLE_RETIRE_REQUESTED, Ordering::SeqCst);

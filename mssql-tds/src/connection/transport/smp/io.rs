@@ -72,6 +72,13 @@ pub(crate) struct SmpReadCell {
     /// hook until the holder finishes its read, observes exact `!io.rx.is_empty()`,
     /// and releases the lock.
     terminal_hook_deferred: AtomicBool,
+    /// Deferred per-SID RX/epoch verifications registered when a clean losing
+    /// carrier orphan or transient reset-barrier revalidation encountered a
+    /// busy cell, resolved under `SmpIo` in monotonic (`io.rx` -> `entry.core`)
+    /// order right before `SmpIoGuard` unlocks and invoked strictly outside all
+    /// locks (never self-deadlocking even when the same thread holds `SmpIo`).
+    has_pending_rx_verifiers: AtomicBool,
+    pending_rx_verifiers: Mutex<Vec<DeferredRxVerifier>>,
     /// Back-reference to `SmpShared` so any `SmpIoGuard` holder (driver, inline
     /// reader/writer, or test) can publish a deferred terminal hook on drop.
     shared: Option<Weak<SmpShared>>,
@@ -87,31 +94,50 @@ pub(crate) struct SmpReadCell {
     before_stamp_cmd_core_lock: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
-/// Physical-failure hook whose execution was deferred so a caller that probed
-/// [`SmpReadCell`] while holding outer locks (such as `MarsConnection::lifecycle`
-/// or `session_cache`) can drop those locks first and fire the hook unlocked.
-/// Also fires on `Drop` so an unwinding panic never loses the deferred hook.
+type RxVerifierCallback = Box<dyn FnOnce(bool) + Send>;
+
+struct DeferredRxVerifier {
+    entry: Arc<SmpSessionEntry>,
+    observed_epochs: (u64, u64),
+    on_resolved: RxVerifierCallback,
+}
+
+/// Physical-failure hook and/or deferred RX-verifier callbacks whose execution
+/// was deferred so a caller that probed [`SmpReadCell`] while holding outer
+/// locks (such as `MarsConnection::lifecycle` or `session_cache`) can drop
+/// those locks first and fire callbacks unlocked. Also fires on `Drop` so an
+/// unwinding panic never loses deferred work.
 #[must_use]
-pub(crate) struct DeferredFailureHook(Option<Arc<SmpShared>>);
+pub(crate) struct DeferredFailureHook {
+    shared: Option<Arc<SmpShared>>,
+    rx_callbacks: Vec<(RxVerifierCallback, bool)>,
+}
 
 impl DeferredFailureHook {
     pub(crate) fn none() -> Self {
-        Self(None)
-    }
-
-    /// Deposits `other`'s deferred hook into `self` without firing either
-    /// (at most one physical-failure hook is ever deferred per `SmpShared`).
-    pub(crate) fn deposit(&mut self, mut other: Self) {
-        if let Some(shared) = other.0.take() {
-            debug_assert!(self.0.is_none());
-            self.0 = Some(shared);
+        Self {
+            shared: None,
+            rx_callbacks: Vec::new(),
         }
     }
 
+    /// Deposits `other`'s deferred hook and RX verifier callbacks into `self`
+    /// without firing either.
+    pub(crate) fn deposit(&mut self, mut other: Self) {
+        if let Some(shared) = other.shared.take() {
+            debug_assert!(self.shared.is_none());
+            self.shared = Some(shared);
+        }
+        self.rx_callbacks.append(&mut other.rx_callbacks);
+    }
+
     fn fire_inner(&mut self) {
-        if let Some(shared) = self.0.take() {
+        if let Some(shared) = self.shared.take() {
             shared.fire_physical_failure_hook();
             shared.wake_all_waiters();
+        }
+        for (cb, dirty) in self.rx_callbacks.drain(..) {
+            cb(dirty);
         }
     }
 
@@ -160,20 +186,22 @@ impl SmpIoGuard<'_> {
             return DeferredFailureHook::none();
         };
         let shared = self.cell.shared.as_ref().and_then(Weak::upgrade);
-        // Step 1: check and claim `terminal_hook_deferred` strictly UNDER
-        // exclusive `SmpIo` ownership so the snapshot of `!io.rx.is_empty()`
-        // is guaranteed current and no prior guard can steal a later reader's
-        // handoff.
+        let mut out = DeferredFailureHook::none();
+        // Step 1: drain deferred RX verifiers (monotonic `io.rx` -> `entry.core`)
+        // and claim `terminal_hook_deferred` strictly UNDER exclusive `SmpIo`
+        // ownership before unlocking.
+        self.cell.drain_rx_verifiers_under_lock(&io, &mut out);
         if let Some(shared) = shared.as_ref() {
             if shared.is_dead() {
                 io.stopped = true;
             }
             if let Some(hook) = self.cell.claim_under_lock(&mut io, shared) {
+                out.deposit(hook);
                 drop(io);
                 if self.wake_driver_on_drop {
                     self.cell.notify_driver_if_wanted(shared);
                 }
-                return hook;
+                return out;
             }
         }
         // Step 2: unlock `SmpIo` and notify any driver that set `task_wanted`.
@@ -185,25 +213,30 @@ impl SmpIoGuard<'_> {
         }
         #[cfg(test)]
         tests::run_after_io_guard_unlock();
-        // Step 3: SeqCst Dekker re-check after unlock. Never swap `deferred`
-        // while unlocked: re-acquire exclusive `SmpIo` ownership via `try_lock_io`
+        // Step 3: SeqCst Dekker re-check after unlock. Never claim while
+        // unlocked: re-acquire exclusive `SmpIo` ownership via `try_lock_io`
         // first. If `try_lock_io` fails, the current owner holds the cell and is
-        // guaranteed to observe `deferred` before or after it unlocks.
+        // guaranteed to observe the pending flag before or after it unlocks.
         fence(Ordering::SeqCst);
-        if self.cell.terminal_hook_deferred.load(Ordering::Acquire)
-            && let Some(shared) = shared
+        let need_terminal = self.cell.terminal_hook_deferred.load(Ordering::Acquire);
+        let need_verifiers = self.cell.has_pending_rx_verifiers.load(Ordering::Acquire);
+        if (need_terminal || need_verifiers)
             && let Some(mut io) = try_lock_io(&self.cell.io)
         {
-            let hook = self.cell.claim_under_lock(&mut io, &shared);
-            drop(io);
-            if self.wake_driver_on_drop {
-                self.cell.notify_driver_if_wanted(&shared);
+            self.cell.drain_rx_verifiers_under_lock(&io, &mut out);
+            if let Some(shared) = shared.as_ref()
+                && let Some(hook) = self.cell.claim_under_lock(&mut io, shared)
+            {
+                out.deposit(hook);
             }
-            if let Some(hook) = hook {
-                return hook;
+            drop(io);
+            if self.wake_driver_on_drop
+                && let Some(shared) = shared.as_ref()
+            {
+                self.cell.notify_driver_if_wanted(shared);
             }
         }
-        DeferredFailureHook::none()
+        out
     }
 }
 
@@ -311,6 +344,8 @@ impl SmpReadCell {
             }),
             task_wanted: AtomicBool::new(false),
             terminal_hook_deferred: AtomicBool::new(false),
+            has_pending_rx_verifiers: AtomicBool::new(false),
+            pending_rx_verifiers: Mutex::new(Vec::new()),
             shared,
             delimits_writes,
             #[cfg(test)]
@@ -382,6 +417,80 @@ impl SmpReadCell {
         }
     }
 
+    /// Evaluates every registered [`DeferredRxVerifier`] in monotonic
+    /// (`io.rx` -> `entry.core`) order while holding exclusive `SmpIo` ownership
+    /// and deposits their callbacks into `out` to fire strictly after unlock.
+    fn drain_rx_verifiers_under_lock(&self, io: &SmpIo, out: &mut DeferredFailureHook) {
+        if !self.has_pending_rx_verifiers.load(Ordering::Acquire) {
+            return;
+        }
+        let verifiers = {
+            let mut q = self
+                .pending_rx_verifiers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.has_pending_rx_verifiers
+                .store(false, Ordering::Release);
+            std::mem::take(&mut *q)
+        };
+        for v in verifiers {
+            // Monotonic tier order: check `io.rx` BEFORE `entry.core` so bytes
+            // moving `io.rx -> entry.core` can never slip unseen between tiers.
+            let dirty = holds_payload_for(io.rx(), v.entry.sid)
+                || v.entry.payload_epochs() != v.observed_epochs
+                || v.entry
+                    .core
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .has_queued_recv_bytes();
+            out.rx_callbacks.push((v.on_resolved, dirty));
+        }
+    }
+
+    /// Registers a one-shot RX/epoch verification on this cell using a `SeqCst`
+    /// Dekker handshake: if the cell is currently free, runs immediately under
+    /// `try_lock_io` and invokes `on_resolved(dirty)` after unlock; if contended
+    /// (even by the current thread!), the active [`SmpIoGuard::drop`] evaluates
+    /// `io.rx` -> `entry.core` upon release and fires `on_resolved(dirty)`
+    /// strictly outside all locks.
+    pub(crate) fn verify_rx_or_defer(
+        &self,
+        entry: Arc<SmpSessionEntry>,
+        observed_epochs: (u64, u64),
+        on_resolved: impl FnOnce(bool) + Send + 'static,
+    ) {
+        {
+            let mut q = self
+                .pending_rx_verifiers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            q.push(DeferredRxVerifier {
+                entry,
+                observed_epochs,
+                on_resolved: Box::new(on_resolved),
+            });
+            self.has_pending_rx_verifiers.store(true, Ordering::SeqCst);
+        }
+        fence(Ordering::SeqCst);
+        // Dekker re-check: if the cell just unlocked before seeing
+        // `has_pending_rx_verifiers`, acquire it now and drain immediately.
+        let mut out = DeferredFailureHook::none();
+        if let Some(mut io) = try_lock_io(&self.io) {
+            self.drain_rx_verifiers_under_lock(&io, &mut out);
+            let shared = self.shared.as_ref().and_then(Weak::upgrade);
+            if let Some(shared) = shared.as_ref()
+                && let Some(hook) = self.claim_under_lock(&mut io, shared)
+            {
+                out.deposit(hook);
+            }
+            drop(io);
+            if let Some(shared) = shared.as_ref() {
+                self.notify_driver_if_wanted(shared);
+            }
+        }
+        out.fire();
+    }
+
     /// Claims `terminal_hook_deferred` strictly under exclusive `SmpIo`
     /// ownership, stopping future reads and recording exact `!io.rx.is_empty()`.
     fn claim_under_lock(
@@ -392,7 +501,10 @@ impl SmpReadCell {
         if self.terminal_hook_deferred.swap(false, Ordering::AcqRel) {
             io.stopped = true;
             shared.finalize_terminal_rx(!io.rx.is_empty());
-            Some(DeferredFailureHook(Some(Arc::clone(shared))))
+            Some(DeferredFailureHook {
+                shared: Some(Arc::clone(shared)),
+                rx_callbacks: Vec::new(),
+            })
         } else {
             None
         }
@@ -1330,6 +1442,7 @@ pub(crate) struct ShutdownRxDiscardScanner {
     header: [u8; SMP_HEADER_SIZE],
     header_len: usize,
     payload_remaining: usize,
+    active_payload_sid: Option<u16>,
     prefix_reported: bool,
     saw_any_frame: bool,
     saw_nonempty_data: bool,
@@ -1339,18 +1452,63 @@ pub(crate) struct ShutdownRxDiscardScanner {
 }
 
 impl ShutdownRxDiscardScanner {
+    #[cfg(test)]
     pub(crate) fn is_malformed(&self) -> bool {
         self.malformed
     }
 
+    /// True iff `sid` cannot be certified clean against unresolved or malformed
+    /// shutdown-RX framing state (covering both `poll_teardown_cmds` and
+    /// `drain_remaining_cmds` across `Pending` and read-budget yields):
+    /// - malformed SMP framing (`self.malformed`) fails closed for all SIDs;
+    /// - uninspected residual bytes in `io.rx` (`!residual_rx.is_empty()`) fail
+    ///   closed for all SIDs in O(1) without re-walking an unbounded suffix;
+    /// - an active payload skip taints only its own SID (`active_payload_sid`);
+    /// - a partial header `< 4` bytes (SID unknown) fails closed for all SIDs;
+    ///   a partial header `>= 4` bytes identifies its SID (`header[2..4]`),
+    ///   failing closed only for matching-SID `DATA` (`< 8` bytes or length `> 16`)
+    ///   while keeping known other-SID and control-frame prefixes clean.
+    pub(crate) fn is_ambiguous_or_dirty_for_sid(&self, residual_rx: &[u8], sid: u16) -> bool {
+        if self.malformed || !residual_rx.is_empty() {
+            return true;
+        }
+        if self.payload_remaining > 0 && self.active_payload_sid == Some(sid) {
+            return true;
+        }
+        if self.header_len > 0 {
+            if self.header_len < 4 {
+                return true;
+            }
+            let flags = self.header[1];
+            let hdr_sid = u16::from_le_bytes([self.header[2], self.header[3]]);
+            if hdr_sid == sid && flags == SmpFlags::Data as u8 {
+                if self.header_len < 8 {
+                    return true;
+                }
+                let length = u32::from_le_bytes([
+                    self.header[4],
+                    self.header[5],
+                    self.header[6],
+                    self.header[7],
+                ]) as usize;
+                if length > SMP_HEADER_SIZE {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// True when the incremental shutdown-RX cursor is currently mid-frame or
-    /// still has uninspected residual bytes in `residual_rx` (fails closed in
-    /// O(1) without re-walking an unbounded or misaligned suffix).
-    pub(crate) fn has_uninspected_suffix(&self, residual_rx: &[u8]) -> bool {
-        self.malformed
+    /// still has uninspected residual bytes in `residual_rx` (used to decide
+    /// whether `drain_remaining_cmds` may fall back to aligned `holds_payload_for`
+    /// on non-shutdown aborts).
+    pub(crate) fn was_used(&self) -> bool {
+        self.saw_any_frame
+            || self.saw_nonempty_data
+            || self.malformed
             || self.header_len > 0
             || self.payload_remaining > 0
-            || ((self.saw_any_frame || self.saw_nonempty_data) && !residual_rx.is_empty())
     }
 
     /// True iff shutdown-read draining observed non-empty `DATA` payload bytes,
@@ -1390,6 +1548,9 @@ impl ShutdownRxDiscardScanner {
                 let skip = chunk.len().min(self.payload_remaining);
                 chunk = &chunk[skip..];
                 self.payload_remaining -= skip;
+                if self.payload_remaining == 0 {
+                    self.active_payload_sid = None;
+                }
                 continue;
             }
             if *frame_budget == 0 {
@@ -1403,6 +1564,7 @@ impl ShutdownRxDiscardScanner {
 
             if self.header_len >= 1 && self.header[0] != SMP_ID {
                 self.malformed = true;
+                shared.note_truncated_rx_on_failure();
                 return orig_len;
             }
             if self.header_len >= 8 && !self.prefix_reported {
@@ -1416,11 +1578,17 @@ impl ShutdownRxDiscardScanner {
                 ]) as usize;
                 if length < SMP_HEADER_SIZE {
                     self.malformed = true;
+                    shared.note_truncated_rx_on_failure();
                     return orig_len;
                 }
                 if flags == SmpFlags::Data as u8 && length > SMP_HEADER_SIZE {
                     self.prefix_reported = true;
                     self.saw_nonempty_data = true;
+                    // Publish sticky shared dirty-RX evidence BEFORE discarding
+                    // non-empty DATA bytes so a subsequent Pending -> shutdown
+                    // completion, read error, abort, or Drop cannot publish
+                    // BrokenIdle despite skipped response/state bytes (#5115587176).
+                    shared.note_truncated_rx_on_failure();
                     if let Some(entry) = shared.get_session(sid) {
                         let mut core = entry.core.lock().unwrap_or_else(PoisonError::into_inner);
                         core.note_post_death_rx_payload();
@@ -1437,11 +1605,13 @@ impl ShutdownRxDiscardScanner {
                 match SmpHeader::decode(&self.header) {
                     Ok(h) => {
                         self.payload_remaining = h.payload_len();
+                        self.active_payload_sid = (self.payload_remaining > 0).then_some(h.sid);
                         self.header_len = 0;
                         self.prefix_reported = false;
                     }
                     Err(_) => {
                         self.malformed = true;
+                        shared.note_truncated_rx_on_failure();
                         return orig_len;
                     }
                 }
