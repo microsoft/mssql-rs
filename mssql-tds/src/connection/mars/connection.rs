@@ -674,7 +674,9 @@ impl MarsConnection {
         match entry.smp_settlement() {
             SmpSettlement::Clean | SmpSettlement::Ended | SmpSettlement::Tail => drop(entry),
             SmpSettlement::Close
-                if entry.is_clean_peer_fin_without_payload_with_rx_probe(rx_probe) =>
+                if entry.is_clean_peer_fin_without_payload_with_rx_probe(rx_probe)
+                    || (entry.is_clean_physically_dead_without_payload()
+                        && !entry.rx_probe_is_unscannable(rx_probe)) =>
             {
                 drop(entry)
             }
@@ -698,44 +700,81 @@ impl MarsConnection {
     }
 
     /// Atomically finishes disposal under `lifecycle -> phase` (keeping `phase`
-    /// held across the `ResetPhase::InFlight -> Armed` write) and notifies
-    /// waiters if a deferred re-arm was released.
+    /// held across the `ResetPhase::InFlight -> Armed` write and retiring to
+    /// `BrokenUnrecoverable` if the multiplexer already died while `InFlight`)
+    /// and notifies waiters if a deferred re-arm or retirement was published.
     pub(super) fn finish_disposal_and_rearm(&self, disp: &super::MarsClientDisposition) {
-        let should_notify = {
+        let (should_notify, retired, detached) = {
             let mut lc = self.lifecycle.lock();
-            disp.with_finish_disposal(|mode| {
+            let mux_dead = self.multiplexer_is_dead_locked();
+            let mut retired = false;
+            let should_notify = disp.with_finish_disposal(|mode| {
                 if let ConnectionLifecycleState::Live {
                     reset: reset @ ResetPhase::InFlight(_),
                     ..
                 } = &mut *lc
                 {
-                    *reset = ResetPhase::Armed(mode);
+                    if mux_dead {
+                        *lc = ConnectionLifecycleState::BrokenUnrecoverable;
+                        retired = true;
+                    } else {
+                        *reset = ResetPhase::Armed(mode);
+                    }
                 }
-            })
+            });
+            let detached = if retired {
+                self.clear_session_cache_locked()
+            } else {
+                Vec::new()
+            };
+            (should_notify, retired, detached)
         };
-        if should_notify {
+        drop(detached);
+        if should_notify || retired {
             self.reset_notify.notify_waiters();
+        }
+        if retired {
+            self.idle_notify.notify_waiters();
         }
     }
 
     /// Atomically finishes invalidation under `lifecycle -> phase` (keeping
-    /// `phase` held across the `ResetPhase::InFlight -> Armed` write) and
-    /// notifies waiters if a deferred re-arm was released.
+    /// `phase` held across the `ResetPhase::InFlight -> Armed` write and
+    /// retiring to `BrokenUnrecoverable` if the multiplexer already died while
+    /// `InFlight`) and notifies waiters if a deferred re-arm or retirement was
+    /// published.
     pub(super) fn finish_invalidation_and_rearm(&self, disp: &super::MarsClientDisposition) {
-        let should_notify = {
+        let (should_notify, retired, detached) = {
             let mut lc = self.lifecycle.lock();
-            disp.with_finish_invalidation(|mode| {
+            let mux_dead = self.multiplexer_is_dead_locked();
+            let mut retired = false;
+            let should_notify = disp.with_finish_invalidation(|mode| {
                 if let ConnectionLifecycleState::Live {
                     reset: reset @ ResetPhase::InFlight(_),
                     ..
                 } = &mut *lc
                 {
-                    *reset = ResetPhase::Armed(mode);
+                    if mux_dead {
+                        *lc = ConnectionLifecycleState::BrokenUnrecoverable;
+                        retired = true;
+                    } else {
+                        *reset = ResetPhase::Armed(mode);
+                    }
                 }
-            })
+            });
+            let detached = if retired {
+                self.clear_session_cache_locked()
+            } else {
+                Vec::new()
+            };
+            (should_notify, retired, detached)
         };
-        if should_notify {
+        drop(detached);
+        if should_notify || retired {
             self.reset_notify.notify_waiters();
+        }
+        if retired {
+            self.idle_notify.notify_waiters();
         }
     }
 
@@ -939,10 +978,8 @@ impl MarsConnection {
         push: impl FnOnce(
             &mut MarsSessionCache,
             T,
-        ) -> (
-            CachePushOutcome,
-            crate::connection::transport::smp::DeferredFailureHook,
-        ),
+            &mut crate::connection::transport::smp::DeferredFailureHook,
+        ) -> CachePushOutcome,
         fallback_entry: impl FnOnce(T) -> CachePushOutcome,
     ) {
         enum DeferredAction {
@@ -958,9 +995,9 @@ impl MarsConnection {
             },
         }
 
-        // Declared BEFORE `lifecycle` / `session_cache` locks so both locks are
-        // guaranteed to drop before any deferred failure hook fires (normal exit
-        // or panic unwind).
+        // Declared BEFORE `lifecycle` / `session_cache` locks and passed by
+        // `&mut` into `SmpIoGuard` so even a panic unwind deposits the claimed
+        // hook here and fires it strictly AFTER both outer locks drop.
         let mut deferred_hook = crate::connection::transport::smp::DeferredFailureHook::none();
         let action = {
             let mut lc = self.lifecycle.lock();
@@ -971,9 +1008,7 @@ impl MarsConnection {
                     hook();
                 }
                 let mut cache = lock_unpoisoned(&self.session_cache);
-                let (outcome, hook) = push(&mut cache, item);
-                deferred_hook = hook;
-                match outcome {
+                match push(&mut cache, item, &mut deferred_hook) {
                     CachePushOutcome::Admitted => DeferredAction::None,
                     CachePushOutcome::Retire(entry) => {
                         *lc = ConnectionLifecycleState::BrokenUnrecoverable;
@@ -1002,15 +1037,16 @@ impl MarsConnection {
                 }
             }
         };
-        deferred_hook.fire();
-
         #[cfg(test)]
         if let Some(hook) = lock_unpoisoned(&self.after_cache_push_for_test).take() {
             hook();
         }
         match action {
-            DeferredAction::None => {}
+            DeferredAction::None => {
+                deferred_hook.fire();
+            }
             DeferredAction::Retire { entry, cached, mux } => {
+                deferred_hook.fire();
                 entry.retire_if_request_may_be_active(
                     "checked-in session holds fatal or confirmed inbound SMP prefix",
                 );
@@ -1021,7 +1057,12 @@ impl MarsConnection {
                 self.idle_notify.notify_waiters();
             }
             DeferredAction::Dispose { entry, rx_probe } => {
+                // Settle any real disqualifier (`invalidate_skipped_response` or
+                // `mark_unrecoverable`) BEFORE firing `deferred_hook` so
+                // `on_physical_transport_failure` never publishes `BrokenIdle`
+                // while `session_recovery_disabled()` is true!
                 self.dispose_rejected_cached_session_with_probe(entry, rx_probe);
+                deferred_hook.fire();
             }
         }
     }
@@ -1289,9 +1330,7 @@ impl MarsConnection {
                         } else if *active_requests == 0 && mux.idle_catch_up_pending() {
                             Step::CatchUp(mux)
                         } else if *active_requests == 0 {
-                            let (probe, hook) = mux.probe_arrived_deferring_hook();
-                            deferred_hook = hook;
-                            match probe {
+                            match mux.probe_arrived_into(&mut deferred_hook) {
                                 ReuseProbe::Clean => {
                                     // `probe_arrived()` may invoke `poll_read`, inspect
                                     // the socket, and take session locks; recheck bounds

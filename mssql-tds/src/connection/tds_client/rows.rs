@@ -723,8 +723,6 @@ impl TdsClient {
             pause_state.next_column_index = target + 1;
             if pause_state.next_column_index < column_count {
                 self.active_row_read_state = ActiveRowReadState::RowPaused(pause_state);
-            } else if let Some(net) = self.transport.as_network_mut() {
-                net.mark_smp_verified_token_boundary();
             }
             return Ok(CursorPoll::Ready(CursorColumn::Value {
                 value: ColumnValues::Null,
@@ -868,8 +866,6 @@ impl TdsClient {
         pause_state.next_column_index = target + 1;
         if pause_state.next_column_index < column_count {
             self.active_row_read_state = ActiveRowReadState::RowPaused(pause_state);
-        } else if let Some(net) = self.transport.as_network_mut() {
-            net.mark_smp_verified_token_boundary();
         }
         Ok(CursorPoll::Ready(result.map(
             |(read, known_total, total_read)| PlpChunk {

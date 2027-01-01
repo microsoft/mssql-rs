@@ -79,6 +79,10 @@ pub(crate) struct SmpReadCell {
     /// named-pipe messages), SQL Server reads each write on its own (`MC-SMP 2.1`),
     /// so queued frames are never coalesced across writes.
     delimits_writes: bool,
+    #[cfg(test)]
+    before_driver_cell_lock: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    after_driver_lock_failed: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// Physical-failure hook whose execution was deferred so a caller that probed
@@ -91,6 +95,15 @@ pub(crate) struct DeferredFailureHook(Option<Arc<SmpShared>>);
 impl DeferredFailureHook {
     pub(crate) fn none() -> Self {
         Self(None)
+    }
+
+    /// Deposits `other`'s deferred hook into `self` without firing either
+    /// (at most one physical-failure hook is ever deferred per `SmpShared`).
+    pub(crate) fn deposit(&mut self, mut other: Self) {
+        if let Some(shared) = other.0.take() {
+            debug_assert!(self.0.is_none());
+            self.0 = Some(shared);
+        }
     }
 
     fn fire_inner(&mut self) {
@@ -115,12 +128,14 @@ impl Drop for DeferredFailureHook {
 /// `terminal_hook_deferred` strictly under exclusive `SmpIo` ownership (never
 /// swapping `terminal_hook_deferred` while unlocked), records exact
 /// `!io.rx.is_empty()` and `io.stopped = true`, wakes the driver if
-/// `task_wanted` was set, and either fires or returns a [`DeferredFailureHook`]
-/// after unlocking.
+/// `task_wanted` was set, and either deposits a claimed [`DeferredFailureHook`]
+/// into `deferred_sink` (including during panic unwind while outer locks are
+/// still held!) or fires it immediately when no outer locks are held.
 pub(crate) struct SmpIoGuard<'a> {
     io: Option<MutexGuard<'a, SmpIo>>,
     cell: &'a SmpReadCell,
     wake_driver_on_drop: bool,
+    deferred_sink: Option<&'a mut DeferredFailureHook>,
 }
 
 impl std::ops::Deref for SmpIoGuard<'_> {
@@ -192,7 +207,12 @@ impl SmpIoGuard<'_> {
 
 impl Drop for SmpIoGuard<'_> {
     fn drop(&mut self) {
-        self.release_deferring_hook_inner().fire();
+        let hook = self.release_deferring_hook_inner();
+        if let Some(sink) = self.deferred_sink.take() {
+            sink.deposit(hook);
+        } else {
+            hook.fire();
+        }
     }
 }
 
@@ -291,6 +311,50 @@ impl SmpReadCell {
             terminal_hook_deferred: AtomicBool::new(false),
             shared,
             delimits_writes,
+            #[cfg(test)]
+            before_driver_cell_lock: Mutex::new(None),
+            #[cfg(test)]
+            after_driver_lock_failed: Mutex::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_before_driver_cell_lock(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .before_driver_cell_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_before_driver_cell_lock(&self) {
+        let hook = self
+            .before_driver_cell_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_after_driver_lock_failed(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .after_driver_lock_failed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    fn run_after_driver_lock_failed(&self) {
+        let hook = self
+            .after_driver_lock_failed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(hook) = hook {
+            hook();
         }
     }
 
@@ -370,6 +434,19 @@ impl SmpReadCell {
             io: Some(io),
             cell: self,
             wake_driver_on_drop: true,
+            deferred_sink: None,
+        })
+    }
+
+    fn try_lock_io_with_sink<'a>(
+        &'a self,
+        deferred_sink: Option<&'a mut DeferredFailureHook>,
+    ) -> Option<SmpIoGuard<'a>> {
+        try_lock_io(&self.io).map(|io| SmpIoGuard {
+            io: Some(io),
+            cell: self,
+            wake_driver_on_drop: true,
+            deferred_sink,
         })
     }
 
@@ -384,6 +461,7 @@ impl SmpReadCell {
                 io: Some(io),
                 cell: self,
                 wake_driver_on_drop: false,
+                deferred_sink: None,
             });
         }
         self.task_wanted.store(true, Ordering::Relaxed);
@@ -393,12 +471,17 @@ impl SmpReadCell {
         fence(Ordering::SeqCst);
         #[cfg(test)]
         tests::run_before_driver_retry();
-        let io = try_lock_io(&self.io)?;
+        let Some(io) = try_lock_io(&self.io) else {
+            #[cfg(test)]
+            self.run_after_driver_lock_failed();
+            return None;
+        };
         self.task_wanted.store(false, Ordering::Relaxed);
         Some(SmpIoGuard {
             io: Some(io),
             cell: self,
             wake_driver_on_drop: false,
+            deferred_sink: None,
         })
     }
 
@@ -422,6 +505,7 @@ impl SmpReadCell {
             io: Some(io),
             cell: self,
             wake_driver_on_drop: true,
+            deferred_sink: None,
         }
     }
 
@@ -439,10 +523,17 @@ impl SmpReadCell {
 /// A session reader's or writer's acquisition: none while the driver task wants
 /// the cell.
 fn lock_for_inline(cell: &SmpReadCell) -> Option<SmpIoGuard<'_>> {
+    lock_for_inline_with_sink(cell, None)
+}
+
+fn lock_for_inline_with_sink<'a>(
+    cell: &'a SmpReadCell,
+    deferred_sink: Option<&'a mut DeferredFailureHook>,
+) -> Option<SmpIoGuard<'a>> {
     if cell.task_wanted.load(Ordering::Relaxed) {
         return None;
     }
-    cell.try_lock_io()
+    cell.try_lock_io_with_sink(deferred_sink)
 }
 
 /// Wakes the driver task if it found the cell busy, once the holder released it.
@@ -461,19 +552,11 @@ impl Drop for ReleaseNotice<'_> {
 }
 
 /// The cell as held by a session reader or writer. Fields drop in declaration
-/// order, so the lock is released (and any deferred terminal hook runs) before
-/// the driver task is told.
+/// order, so the lock is released (and any deferred terminal hook is either
+/// deposited into `deferred_sink` or fired) before the driver task is told.
 struct InlineIo<'a> {
     io: SmpIoGuard<'a>,
     _notice: ReleaseNotice<'a>,
-}
-
-impl InlineIo<'_> {
-    /// Releases the I/O lock (and wakes the driver if wanted), returning any
-    /// claimed deferred physical-failure hook to be fired after outer locks drop.
-    fn release_deferring_hook(mut self) -> DeferredFailureHook {
-        self.io.release_deferring_hook_inner()
-    }
 }
 
 /// How a session reader's own read of the stream ended.
@@ -517,9 +600,7 @@ pub(crate) fn read_inline(
     own: Option<u16>,
     budget: &mut usize,
 ) -> InlineRead {
-    let (res, hook) = read_inline_inner(cell, shared, driver, own, budget, false);
-    hook.fire();
-    res
+    read_inline_inner(cell, shared, driver, own, budget, false, None)
 }
 
 /// Non-blocking check for whether the driver's inbound read buffer (`rx`)
@@ -535,25 +616,24 @@ pub(crate) fn probe_rx_holds_payload_for(
     shared: &SmpShared,
     sid: u16,
 ) -> Option<bool> {
-    let (probe, hook) = probe_rx_holds_payload_for_deferring_hook(cell, shared, sid);
+    let mut hook = DeferredFailureHook::none();
+    let probe = probe_rx_holds_payload_for_into(cell, shared, sid, &mut hook);
     hook.fire();
     probe
 }
 
-/// As [`probe_rx_holds_payload_for`], returning any deferred physical-failure
-/// hook instead of firing it synchronously so callers holding outer
-/// `MarsConnection` locks (`lifecycle`, `session_cache`) can drop them first.
-pub(crate) fn probe_rx_holds_payload_for_deferring_hook(
+/// As [`probe_rx_holds_payload_for`], depositing any deferred physical-failure
+/// hook into `deferred_sink` inside `SmpIoGuard::drop` (even on panic unwind!)
+/// so callers holding outer `MarsConnection` locks (`lifecycle`, `session_cache`)
+/// never self-deadlock while unwinding or returning.
+pub(crate) fn probe_rx_holds_payload_for_into(
     cell: &Weak<SmpReadCell>,
     shared: &SmpShared,
     sid: u16,
-) -> (Option<bool>, DeferredFailureHook) {
-    let Some(cell) = cell.upgrade() else {
-        return (None, DeferredFailureHook::none());
-    };
-    let Some(io) = lock_for_inline(&cell) else {
-        return (None, DeferredFailureHook::none());
-    };
+    deferred_sink: &mut DeferredFailureHook,
+) -> Option<bool> {
+    let cell = cell.upgrade()?;
+    let io = lock_for_inline_with_sink(&cell, Some(deferred_sink))?;
     let held = InlineIo {
         io,
         _notice: ReleaseNotice {
@@ -564,24 +644,34 @@ pub(crate) fn probe_rx_holds_payload_for_deferring_hook(
     let holds = holds_payload_for(held.io.rx(), sid);
     #[cfg(test)]
     tests::run_before_probe_rx_unlock();
-    let hook = held.release_deferring_hook();
-    (Some(holds), hook)
+    drop(held);
+    Some(holds)
 }
 
 /// Like [`read_inline`] with `own = None`, plus a non-destructive OS-level
 /// [`Stream::is_connection_dead`] check when `poll_read` returns `Pending` at
 /// a clean frame boundary so synchronous reuse checks (`saw_arrived`) reject
 /// dead sockets immediately even on a `current_thread` runtime whose I/O
-/// driver has not turned since peer EOF/RST, returning any deferred
-/// physical-failure hook so callers holding `MarsConnection::lifecycle` can
-/// drop it first.
-pub(crate) fn read_inline_for_reuse_deferring_hook(
+/// driver has not turned since peer EOF/RST, depositing any deferred
+/// physical-failure hook into `deferred_sink` inside `SmpIoGuard::drop` (even
+/// on panic unwind!) so callers holding `MarsConnection::lifecycle` can drop it
+/// first.
+pub(crate) fn read_inline_for_reuse_into(
     cell: &Weak<SmpReadCell>,
     shared: &SmpShared,
     driver: &Waker,
     budget: &mut usize,
-) -> (InlineRead, DeferredFailureHook) {
-    read_inline_inner(cell, shared, driver, None, budget, true)
+    deferred_sink: &mut DeferredFailureHook,
+) -> InlineRead {
+    read_inline_inner(
+        cell,
+        shared,
+        driver,
+        None,
+        budget,
+        true,
+        Some(deferred_sink),
+    )
 }
 
 fn read_inline_inner(
@@ -591,12 +681,13 @@ fn read_inline_inner(
     own: Option<u16>,
     budget: &mut usize,
     check_dead: bool,
-) -> (InlineRead, DeferredFailureHook) {
+    deferred_sink: Option<&mut DeferredFailureHook>,
+) -> InlineRead {
     let Some(cell) = cell.upgrade() else {
-        return (InlineRead::Stopped, DeferredFailureHook::none());
+        return InlineRead::Stopped;
     };
-    let Some(io) = lock_for_inline(&cell) else {
-        return (InlineRead::Busy, DeferredFailureHook::none());
+    let Some(io) = lock_for_inline_with_sink(&cell, deferred_sink) else {
+        return InlineRead::Busy;
     };
     let mut held = InlineIo {
         io,
@@ -610,11 +701,11 @@ fn read_inline_inner(
         next_buffered_frame(&held.io.rx),
         Ok(BufferedFrame::Complete(_))
     );
-    let hook = held.release_deferring_hook();
+    drop(held);
     if backlog || outcome == InlineRead::Stopped {
         shared.wake_driver();
     }
-    (outcome, hook)
+    outcome
 }
 
 fn read_held(

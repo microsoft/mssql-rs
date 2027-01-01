@@ -930,38 +930,45 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   no-skip provenance (`ended_cleanly`), clean withdrawal, and idle EOF recovery eligibility; and
   check that withdrawal's final exact deadline check sits *after* `smp_settlement()` immediately
   before disarming the guard (verified with deterministic pre-lock hooks, never `sleep`). Also
-  check that inner cache-push helpers return a typed outcome preserving any positive `Some(true)`
-  `io.rx` probe or transport fatal-scanner history straight to retirement — publishing
-  `BrokenUnrecoverable`, clearing the cache, and setting a lock-free/callback-free multiplexer
-  stop gate under the existing `lifecycle` lock before releasing it so neither concurrent admission
-  nor a pre-admitted sibling checkout can open a fresh `SYN` — and never discarding it into a later
-  re-probe; that terminal failure publication synchronizes directly with `SmpReadCell` ownership
-  (claiming `terminal_hook_deferred`, setting `io.stopped = true`, and snapshotting exact
-  `!io.rx().is_empty()` strictly *under exclusive `SmpIo` ownership* — never swapping `deferred`
-  unlocked on a stale pre-unlock snapshot and never bypassing `SmpIoGuard` with a raw guard in
-  `SmpDriver::drop` — running the `ReleaseNotice`/`task_wanted` driver-wake handshake after every
-  non-driver cell unlock including `publish_terminal_hook`, rechecking shared abort/death inside
-  `SmpDriver::poll_loop` *after* acquiring `SmpReadCell` before writes or shutdown drain, returning
-  a `#[must_use] DeferredFailureHook` from probes invoked under outer `MarsConnection` locks so
-  `on_physical_transport_failure` runs strictly *after* outer locks drop without self-deadlock, and
-  preserving failure-time disqualifiers when `mux.is_dead()` is already true under `Live`) across
-  polled EOF, inline EOF, `Terminal::ShutDown` errors, driver shutdown `Drop`, and direct `abort`
-  without treating true empty-cell contention or post-shutdown-discard empty `io.rx` as truncated;
-  that unparsed `ATTENTION` drains enforce the continuous fatal scanner on entry, partial-packet
-  stall, and complete packets without read-ahead tail reseeding; that low-level `checkin_session`
-  and post-`ENVCHANGE 18` `settle_carrier_guard` check fatal evidence before caching or waking
-  siblings; that incremental token-prefix scanners respect `MS-TDS 2.2.7.9` `ENVCHANGE 0x0F`
-  external `L_VARBYTE` framing, skip `RETURNSTATUS` (`0x79`) and catch non-terminal
-  `DONE_SRVERROR`, and pair with a monotonic `TdsReadBuffer::consumed_bytes()` verified
-  token-boundary stamp folded directly into `unread_has_fatal_error()` (stamped at every proven
-  sync and async complete-token/whole-row exit including `receive_token`, `consume_buffered_token`,
-  `receive_data_classification`, `NBCROW` trailing NULLs, and buffered/async last-column PLP
-  `reached_end`, preserving exact non-EOM packet drains and zero-progress dropped waits while
-  automatically invalidating on any `>= 1`-byte raw `try_read_*`/async/partial read and covering
-  `Drop`, `close`, `abort`, and `settle_smp_session` uniformly, stopping on `ROW`/`NBCROW`); that
-  validated parsed and unparsed withdrawals detach `carrier_disposition` in parity with `ENVCHANGE
-  18` ACK; and that race/eviction tests use deterministic hooks (never `sleep`) and pause Tokio
-  time asserting positive growth.
+  check that inner cache-push helpers (including grown-session evictions) return a typed outcome
+  preserving any positive `Some(true)` `io.rx` probe or transport fatal-scanner history straight
+  to retirement — publishing `BrokenUnrecoverable`, clearing the cache, and setting a
+  lock-free/callback-free multiplexer stop gate under the existing `lifecycle` lock before
+  releasing it so neither concurrent admission nor a pre-admitted sibling checkout can open a
+  fresh `SYN` — while never disabling session recovery for a clean physically-dead transport with
+  zero unread/active payload and always settling real disposal disqualifiers before firing a
+  deferred failure hook; that terminal failure publication synchronizes directly with `SmpReadCell`
+  ownership (publishing the callback-free `request_abort()` stop gate before `io.stream.abort()`
+  in both `poll_loop` and `SmpDriver::drop`, claiming `terminal_hook_deferred`, setting
+  `io.stopped = true`, and snapshotting exact `!io.rx().is_empty()` strictly *under exclusive
+  `SmpIo` ownership* — never swapping `deferred` unlocked on a stale pre-unlock snapshot and never
+  bypassing `SmpIoGuard` with a raw guard in `SmpDriver::drop` — running the
+  `ReleaseNotice`/`task_wanted` driver-wake handshake after every non-driver cell unlock including
+  `publish_terminal_hook`, rechecking shared abort/death inside `SmpDriver::poll_loop` *after*
+  acquiring `SmpReadCell` and before dequeuing/stamping each new write frame in
+  `poll_writes`/`start_batch`, passing a caller-owned `&mut DeferredFailureHook` sink declared
+  *before* outer `MarsConnection` locks straight into `SmpIoGuard` so even a panic unwind before
+  probe return deposits the claimed hook and fires `on_physical_transport_failure` strictly *after*
+  outer locks drop without self-deadlock, and preserving failure-time disqualifiers including
+  deferred `finish_disposal_and_rearm`/`finish_invalidation_and_rearm` while keeping `phase` a
+  strict leaf lock) across polled EOF, inline EOF, `Terminal::ShutDown` errors, driver shutdown
+  `Drop`, and direct `abort` without treating true empty-cell contention or post-shutdown-discard
+  empty `io.rx` as truncated; that unparsed `ATTENTION` drains enforce the continuous fatal
+  scanner on entry, partial-packet stall, and complete packets without read-ahead tail reseeding;
+  that low-level `checkin_session` and post-`ENVCHANGE 18` `settle_carrier_guard` check fatal
+  evidence before caching or waking siblings; that incremental token-prefix scanners (zero
+  instructions on non-MARS row decode) respect `MS-TDS 2.2.7.9` `ENVCHANGE 0x0F` external
+  `L_VARBYTE` framing, skip `RETURNSTATUS` (`0x79`) and catch non-terminal `DONE_SRVERROR`, latch
+  parsed fatal tokens via `note_smp_parsed_token()`, and re-arm `inbound_fatal_scanner.prefix`
+  directly at every proven sync and async complete-token and wire-row-end exit (`receive_token`,
+  `consume_buffered_token`, `receive_data_classification`, `RowWritten`, all-NULL `NBCROW`
+  positioning and trailing bitmap-NULL wire-row end via `wire_row_complete()`, and buffered/async
+  last-column PLP `reached_end`) so late/split post-`ATTENTION` continuations, 1-byte (`0xAA`) /
+  post-severity dropped reads, raw `receive_token` consumed `ERROR(20)`s, and
+  `Drop`/`close`/`abort`/`settle_smp_session` exits all retire while stopping in O(1) on
+  `ROW`/`NBCROW`; that validated parsed and unparsed withdrawals detach `carrier_disposition` in
+  parity with `ENVCHANGE 18` ACK; and that race/eviction tests use per-instance deterministic hooks
+  (never `sleep` or process-global hooks) and pause Tokio time asserting positive growth.
 - **A configuration knob tested alone hides its interactions.** For each new or changed
   knob, list the other knobs acting on the same response or frame path and look for a
   cross-product test asserting both effects, or a documented exclusion that fails

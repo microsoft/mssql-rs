@@ -160,6 +160,25 @@ impl RowPauseState {
     pub(crate) fn columns(&self) -> &[ColumnMetadata] {
         &self.metadata.columns
     }
+
+    /// True when zero non-NULL wire columns remain from `next_col` through the
+    /// end of this row (0-column row, all-NULL `NBCROW` right at cursor
+    /// positioning, or after decoding the last non-NULL column when all
+    /// remaining columns are bitmap-NULL).
+    pub(crate) fn wire_row_complete_from(&self, next_col: usize) -> bool {
+        let cols = self.metadata.columns.len();
+        if next_col >= cols {
+            return true;
+        }
+        self.nbc_null_bitmap.as_ref().is_some_and(|bitmap| {
+            (next_col..cols).all(|col| bitmap[col / 8] & (1 << (col % 8)) != 0)
+        })
+    }
+
+    /// As [`Self::wire_row_complete_from`] starting at `self.next_column_index`.
+    pub(crate) fn wire_row_complete(&self) -> bool {
+        self.wire_row_complete_from(self.next_column_index)
+    }
 }
 
 /// Active PLP stream state captured when row decoding is paused at a PLP column.

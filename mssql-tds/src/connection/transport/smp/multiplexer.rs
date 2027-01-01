@@ -181,35 +181,37 @@ impl SmpMultiplexer {
     /// surface peer `FIN` frames that arrived while outside `block_on` should
     /// await [`Self::see_arrived`].
     pub(crate) fn probe_arrived(&self) -> ReuseProbe {
-        let (probe, hook) = self.probe_arrived_deferring_hook();
+        let mut hook = super::io::DeferredFailureHook::none();
+        let probe = self.probe_arrived_into(&mut hook);
         hook.fire();
         probe
     }
 
-    /// As [`Self::probe_arrived`], returning any deferred physical-failure hook
-    /// so callers holding outer `MarsConnection` locks can release them first.
-    pub(crate) fn probe_arrived_deferring_hook(
+    /// As [`Self::probe_arrived`], depositing any deferred physical-failure hook
+    /// into `deferred_sink` inside `SmpIoGuard::drop` (unwind-safe) so callers
+    /// holding outer `MarsConnection` locks release them before firing.
+    pub(crate) fn probe_arrived_into(
         &self,
-    ) -> (ReuseProbe, super::io::DeferredFailureHook) {
+        deferred_sink: &mut super::io::DeferredFailureHook,
+    ) -> ReuseProbe {
         if self.is_dead() {
-            return (ReuseProbe::Stopped, super::io::DeferredFailureHook::none());
+            return ReuseProbe::Stopped;
         }
         let mut budget = MAX_INLINE_FRAMES;
-        let (res, hook) = super::io::read_inline_for_reuse_deferring_hook(
+        match super::io::read_inline_for_reuse_into(
             &self.io,
             &self.shared,
             &self.driver_waker,
             &mut budget,
-        );
-        let probe = match res {
+            deferred_sink,
+        ) {
             InlineRead::WouldBlock => ReuseProbe::Clean,
             InlineRead::Stopped => ReuseProbe::Stopped,
             InlineRead::Busy
             | InlineRead::Budget
             | InlineRead::Incomplete
             | InlineRead::OwnData => ReuseProbe::Busy,
-        };
-        (probe, hook)
+        }
     }
 
     /// Returns `true` only when [`Self::probe_arrived`] finds the stream alive
@@ -286,9 +288,10 @@ impl SmpMultiplexer {
         sent
     }
 
-    /// Registers a one-shot callback fired atomically on the first physical
-    /// transport failure (before waking sessions); see
-    /// [`SmpShared::set_on_physical_failure`].
+    /// Registers a one-shot callback fired on the first physical transport
+    /// failure (synchronously when [`super::io::SmpReadCell`] is uncontended,
+    /// or deferred until the active cell holder releases it and any outer locks);
+    /// see [`SmpShared::set_on_physical_failure`].
     pub(crate) fn set_on_physical_failure(
         &self,
         hook: impl Fn(&dyn Fn() -> bool) + Send + Sync + 'static,
@@ -558,15 +561,18 @@ impl SmpSession {
         super::io::probe_rx_holds_payload_for(&self.mux.io, &self.mux.shared, self.entry.sid)
     }
 
-    /// As [`Self::mux_rx_holds_payload`], returning any deferred failure hook
-    /// so callers holding `MarsConnection` locks can release them first.
-    pub(crate) fn mux_rx_holds_payload_deferring_hook(
+    /// As [`Self::mux_rx_holds_payload`], depositing any deferred failure hook
+    /// into `deferred_sink` inside `SmpIoGuard::drop` (unwind-safe) so callers
+    /// holding `MarsConnection` locks can release them first.
+    pub(crate) fn mux_rx_holds_payload_into(
         &self,
-    ) -> (Option<bool>, super::io::DeferredFailureHook) {
-        super::io::probe_rx_holds_payload_for_deferring_hook(
+        deferred_sink: &mut super::io::DeferredFailureHook,
+    ) -> Option<bool> {
+        super::io::probe_rx_holds_payload_for_into(
             &self.mux.io,
             &self.mux.shared,
             self.entry.sid,
+            deferred_sink,
         )
     }
 

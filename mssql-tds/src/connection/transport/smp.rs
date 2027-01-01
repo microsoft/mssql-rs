@@ -12,8 +12,6 @@ pub(crate) mod multiplexer;
 pub(crate) mod session;
 pub(crate) mod shared;
 
-#[cfg(test)]
-pub(crate) use driver::set_before_driver_cell_lock;
 #[allow(unused_imports)]
 pub(crate) use header::{
     INITIAL_SMP_WINDOW, MAX_SMP_FRAME_LENGTH, SMP_HEADER_SIZE, SMP_ID, SmpFlags, SmpHeader,
