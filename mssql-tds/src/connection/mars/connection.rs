@@ -191,19 +191,16 @@ impl MarsConnection {
                         && self.is_recovery_eligible_locked();
                     if can_recover_idle {
                         *lc = ConnectionLifecycleState::BrokenIdle { generation };
-                        Vec::new()
                     } else {
                         lc.publish_unrecoverable();
-                        lock_unpoisoned(&self.session_cache).clear()
                     }
+                    lock_unpoisoned(&self.session_cache).clear()
                 }
                 ConnectionLifecycleState::BrokenIdle { .. } => {
                     if retired() || mux.is_retired() || mux.had_truncated_rx_on_failure() {
                         lc.publish_unrecoverable();
-                        lock_unpoisoned(&self.session_cache).clear()
-                    } else {
-                        Vec::new()
                     }
+                    lock_unpoisoned(&self.session_cache).clear()
                 }
                 ConnectionLifecycleState::Recovering { .. }
                 | ConnectionLifecycleState::BrokenUnrecoverable => Vec::new(),
@@ -357,8 +354,9 @@ impl MarsConnection {
         )
     }
 
-    /// Revokes an `Armed` reset if the connection is idle (`active_requests == 0`),
-    /// returning the current generation, or errors if active/in-flight/dead.
+    /// Atomically verifies quiescence (`active_requests == 0` and no reset in
+    /// flight), then bumps `generation` to revoke all idle stale request
+    /// handles while preserving any already-armed reset (`ResetPhase::Armed`).
     pub(crate) fn try_revoke_if_idle(&self) -> TdsResult<u64> {
         let mut lc = self.lifecycle.lock();
         match &mut *lc {
@@ -367,17 +365,27 @@ impl MarsConnection {
                 active_requests,
                 reset,
             } => {
-                if *active_requests > 0 || matches!(reset, ResetPhase::InFlight(_)) {
+                if *active_requests > 0 {
+                    return Err(Error::UsageError(format!(
+                        "Cannot recycle/revoke MARS connection while {} request(s) or cleanup task(s) are active",
+                        *active_requests
+                    )));
+                }
+                if matches!(reset, ResetPhase::InFlight(_)) {
                     return Err(Error::UsageError(
-                        "Cannot revoke pending MARS reset while requests are active".to_string(),
+                        "Cannot recycle/revoke MARS connection while a connection reset is in flight"
+                            .to_string(),
                     ));
                 }
-                *reset = ResetPhase::Idle;
+                *generation = generation.wrapping_add(1).max(1);
                 Ok(*generation)
             }
-            ConnectionLifecycleState::BrokenIdle { generation } => Ok(*generation),
+            ConnectionLifecycleState::BrokenIdle { generation } => {
+                *generation = generation.wrapping_add(1).max(1);
+                Ok(*generation)
+            }
             ConnectionLifecycleState::Recovering { .. } => Err(Error::UsageError(
-                "Cannot revoke pending MARS reset while recovering".to_string(),
+                "Cannot revoke MARS requests while connection recovery is in progress".to_string(),
             )),
             ConnectionLifecycleState::BrokenUnrecoverable => Err(Error::ConnectionClosed(
                 "MARS connection is closed or broken".to_string(),
@@ -385,39 +393,87 @@ impl MarsConnection {
         }
     }
 
-    /// Arms `RESETCONNECTION` (or `RESETCONNECTIONSKIPTRAN` when
-    /// `preserve_transaction` is true) on an idle `Live` connection.
+    /// Atomically verifies quiescence (`active_requests == 0`), bumps
+    /// `generation` to revoke prior handles, arms `RESETCONNECTION` (or
+    /// `RESETCONNECTIONSKIPTRAN` without downgrading an already-armed full
+    /// `Reset`), and clears `txn_state` (full reset only), `shared_recovery`
+    /// session-state deltas, `shared_prepared`, and `shared_env` under
+    /// `lifecycle` strictly *before* dropping the guard and publishing the new
+    /// generation.
     pub(crate) fn try_prepare_reset(&self, preserve_transaction: bool) -> TdsResult<u64> {
+        let requested_mode = if preserve_transaction {
+            ResetConnectionMode::ResetSkipTran
+        } else {
+            ResetConnectionMode::Reset
+        };
+
         let mut lc = self.lifecycle.lock();
-        match &mut *lc {
+        let (new_gen, clear_txn) = match &mut *lc {
             ConnectionLifecycleState::Live {
                 generation,
                 active_requests,
                 reset,
             } => {
-                if *active_requests > 0 || matches!(reset, ResetPhase::InFlight(_)) {
+                if *active_requests > 0 {
+                    return Err(Error::UsageError(format!(
+                        "Cannot prepare RESETCONNECTION on MARS connection while {} request(s) or cleanup task(s) are active",
+                        *active_requests
+                    )));
+                }
+                if matches!(reset, ResetPhase::InFlight(_)) {
                     return Err(Error::UsageError(
-                        "Cannot prepare MARS reset while requests are active".to_string(),
+                        "Cannot prepare RESETCONNECTION while another reset is in flight"
+                            .to_string(),
                     ));
                 }
                 if self.multiplexer_is_dead_locked() {
                     return Err(Error::ConnectionClosed(
-                        "MARS connection is closed or broken".to_string(),
+                        "Cannot prepare RESETCONNECTION on a closed or broken MARS connection"
+                            .to_string(),
                     ));
                 }
-                *reset = ResetPhase::Armed(if preserve_transaction {
-                    ResetConnectionMode::ResetSkipTran
-                } else {
-                    ResetConnectionMode::Reset
-                });
-                Ok(*generation)
+                let effective_mode = match (*reset, requested_mode) {
+                    (
+                        ResetPhase::Armed(ResetConnectionMode::Reset),
+                        ResetConnectionMode::ResetSkipTran,
+                    ) => ResetConnectionMode::Reset,
+                    (_, m) => m,
+                };
+                *generation = generation.wrapping_add(1).max(1);
+                *reset = ResetPhase::Armed(effective_mode);
+                (*generation, effective_mode == ResetConnectionMode::Reset)
             }
-            ConnectionLifecycleState::BrokenIdle { .. }
-            | ConnectionLifecycleState::Recovering { .. }
-            | ConnectionLifecycleState::BrokenUnrecoverable => Err(Error::ConnectionClosed(
-                "MARS connection is closed or broken".to_string(),
-            )),
+            ConnectionLifecycleState::BrokenIdle { generation } => {
+                *generation = generation.wrapping_add(1).max(1);
+                (*generation, !preserve_transaction)
+            }
+            ConnectionLifecycleState::Recovering { .. } => {
+                return Err(Error::UsageError(
+                    "Cannot prepare RESETCONNECTION while MARS connection recovery is in progress"
+                        .to_string(),
+                ));
+            }
+            ConnectionLifecycleState::BrokenUnrecoverable => {
+                return Err(Error::ConnectionClosed(
+                    "Cannot prepare RESETCONNECTION on a closed or broken MARS connection"
+                        .to_string(),
+                ));
+            }
+        };
+
+        if clear_txn {
+            lock_unpoisoned(&self.txn_state).reset();
         }
+        lock_unpoisoned(&self.shared_recovery)
+            .session_state_table
+            .reset();
+        lock_unpoisoned(&self.shared_prepared).clear_for_reset_or_reconnect();
+        lock_unpoisoned(&self.shared_env).restore_login_defaults();
+        // Dropping `lc` publishes `new_gen` to lock-free `current_generation()`
+        // strictly AFTER all session-bound invalidations completed.
+        drop(lc);
+        self.reset_notify.notify_waiters();
+        Ok(new_gen)
     }
 
     fn check_bounds(
@@ -442,9 +498,10 @@ impl MarsConnection {
         if let Some(expected) = caller_generation
             && expected != current_generation
         {
-            return Err(Error::ConnectionClosed(format!(
-                "MARS connection recovered to generation {current_generation} (caller pinned to {expected})"
-            )));
+            return Err(Error::UsageError(
+                "MARS request handle was revoked after connection reset, recycle, or reconnect"
+                    .to_string(),
+            ));
         }
         Ok(())
     }
@@ -855,6 +912,9 @@ impl MarsConnection {
     }
 
     pub(crate) fn recycle_session_settings(&self, settings: NegotiatedSettings) {
+        if self.is_dead() {
+            return;
+        }
         let mut spare = lock_unpoisoned(&self.spare_settings);
         if spare.len() < DEFAULT_MARS_SESSION_CACHE_CAPACITY {
             spare.push(settings);
@@ -962,6 +1022,9 @@ impl MarsConnection {
                         Self::check_bounds(deadline, cancel_handle, WHAT)?;
                         if !allow_recovery || lock_unpoisoned(&self.multiplexer).is_retired() {
                             lc.publish_unrecoverable();
+                            drop(lc);
+                            self.reset_notify.notify_waiters();
+                            self.idle_notify.notify_waiters();
                             return Err(Error::ConnectionClosed(
                                 "MARS connection closed and operation does not permit recovery"
                                     .to_string(),

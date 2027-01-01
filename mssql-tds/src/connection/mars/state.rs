@@ -382,6 +382,12 @@ impl Drop for ResetCarrierGuard {
             self.rearm_or_retire();
         } else if self.gate.try_seal_released() {
             self.rearm_or_retire();
+        } else if self.gate.was_refused_unstamped() {
+            // Confirmed zero-byte refusal at `SmpDriver::stamp_cmd` or peer FIN
+            // (`thread:5119397868`): safe to re-arm while keeping `Pending` and
+            // stamped-without-ACK strictly fail-closed.
+            self.gate.force_released();
+            self.rearm_or_retire();
         } else {
             warn!(
                 "MARS RESETCONNECTION carrier dropped after wire dispatch before acknowledgement; retiring physical connection"

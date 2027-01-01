@@ -778,9 +778,6 @@ impl TdsClient {
         if carried_reset == ResetConnectionMode::None {
             return;
         }
-        if let Some(state) = self.mars_state.as_mut() {
-            state.reset_withdrawn = true;
-        }
         // Also clears the dispatch record packet 1 left behind.
         self.transport.as_writer().set_reset_mode(carried_reset);
     }

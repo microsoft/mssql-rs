@@ -412,9 +412,6 @@ fn read_held(
                 }
                 Ok(BufferedFrame::Incomplete { needed }) => break needed,
                 Err(err) => {
-                    if !io.rx.is_empty() {
-                        shared.note_truncated_rx_on_failure();
-                    }
                     io.fatal = Some(FatalSmpError::protocol(err));
                     return InlineRead::Stopped;
                 }
@@ -433,9 +430,6 @@ fn read_held(
         reserve_rx(io, needed);
         match poll_read_rx(io, &mut cx) {
             Poll::Ready(Ok(0)) => {
-                if !io.rx.is_empty() {
-                    shared.note_truncated_rx_on_failure();
-                }
                 io.fatal = Some(closed_while_reading(&io.rx));
                 return InlineRead::Stopped;
             }
@@ -446,9 +440,6 @@ fn read_held(
                 *budget = budget.saturating_sub(1);
             }
             Poll::Ready(Err(err)) => {
-                if !io.rx.is_empty() {
-                    shared.note_truncated_rx_on_failure();
-                }
                 io.fatal = Some(FatalSmpError::io("SMP read failed", err));
                 return InlineRead::Stopped;
             }

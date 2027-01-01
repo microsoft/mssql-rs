@@ -55,6 +55,38 @@ async fn read_peer_frame(server: &mut tokio::io::DuplexStream) -> (SmpHeader, Ve
     (hdr, payload)
 }
 
+/// Drains `server` all the way to bounded EOF (`Ok(0)`) after an abort,
+/// rejecting read errors/timeouts and truncated headers/payloads, and asserts
+/// zero `SMUX_FIN` frames for `sid` ever reached the wire (`thread:5119397930`).
+async fn assert_no_fin_until_eof(server: &mut tokio::io::DuplexStream, sid: u16, case: &str) {
+    let mut wire = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), server.read_to_end(&mut wire))
+        .await
+        .unwrap_or_else(|_| panic!("{case}: timed out waiting for server EOF after abort"))
+        .unwrap_or_else(|e| panic!("{case}: read error draining server wire: {e:?}"));
+    let mut pos = 0;
+    while pos < wire.len() {
+        assert!(
+            pos + SMP_HEADER_SIZE <= wire.len(),
+            "{case}: truncated SMP header tail ({} bytes) on wire",
+            wire.len() - pos
+        );
+        let hdr = SmpHeader::decode(wire[pos..pos + SMP_HEADER_SIZE].try_into().unwrap())
+            .unwrap_or_else(|e| panic!("{case}: invalid SMP header on wire: {e:?}"));
+        let end = pos + SMP_HEADER_SIZE + hdr.payload_len();
+        assert!(
+            end <= wire.len(),
+            "{case}: truncated SMP payload on wire (need {end}, have {})",
+            wire.len()
+        );
+        assert!(
+            !(hdr.flags == SmpFlags::Fin && hdr.sid == sid),
+            "{case}: retired session {sid} MUST NOT emit SMUX_FIN on wire"
+        );
+        pos = end;
+    }
+}
+
 #[tokio::test]
 async fn mars_lifecycle_physical_failure_and_w1_4_w1_5_seam() {
     // 1. Clean idle EOF on a recovery-eligible connection enters `BrokenIdle`;
@@ -215,7 +247,7 @@ async fn admit_request_until_gates_cancel_deadline_stale_gen_and_idle_catchup() 
         assert!(!op2.token.interval().admitted_alone());
 
         let stale = mars.admit_request(Some(99), true, None, None).await;
-        assert!(matches!(stale, Err(Error::ConnectionClosed(_))));
+        assert!(matches!(stale, Err(Error::UsageError(_))));
 
         drop(op1);
         drop(op2);
@@ -302,13 +334,23 @@ async fn admit_request_until_gates_cancel_deadline_stale_gen_and_idle_catchup() 
 async fn wait_until_idle_reset_prepare_revoke_and_internal_transaction() {
     let (_mux, mars, _server) = make_mars();
 
-    // Prepare & revoke reset while idle vs active.
-    assert_eq!(mars.try_prepare_reset(true).unwrap(), 1);
+    // Prepare & revoke advance generation while preserving armed reset.
+    assert_eq!(mars.try_prepare_reset(true).unwrap(), 2);
+    assert_eq!(mars.current_generation(), 2);
     assert!(mars.reset_pending());
-    assert_eq!(mars.try_revoke_if_idle().unwrap(), 1);
-    assert!(!mars.reset_pending());
+    assert_eq!(mars.try_revoke_if_idle().unwrap(), 3);
+    assert_eq!(mars.current_generation(), 3);
+    assert!(
+        mars.reset_pending(),
+        "try_revoke_if_idle must preserve an already-armed reset"
+    );
 
-    let op = mars.admit_request(None, true, None, None).await.unwrap();
+    let mut op = mars.admit_request(Some(3), true, None, None).await.unwrap();
+    assert_eq!(
+        op.reset_guard.as_ref().map(|g| g.mode()),
+        Some(ResetConnectionMode::ResetSkipTran)
+    );
+    op.reset_guard.as_mut().unwrap().mark_acknowledged();
     assert!(matches!(
         mars.try_prepare_reset(false),
         Err(Error::UsageError(_))
@@ -383,13 +425,26 @@ async fn session_cache_checkout_checkin_client_reuse_settings_and_arena_release(
     assert_eq!(reused.smp_recv_arena_capacity(), Some(0));
     mars.checkin_session(reused);
 
-    // 2. Client reuse + `prepare_for_mars_cache` + `shared_env` resync.
+    // 2. Client reuse + `prepare_for_mars_cache` (`thread:5119397952`: local
+    //    `negotiated_settings` mutation without bumping `shared_env` MUST be
+    //    overwritten on re-checkout because `synced_env_version` was cleared!)
+    //    + `shared_env` resync.
     let op = mars.admit_request(None, true, None, None).await.unwrap();
     let mut cli = mars.build_admitted_client(&op).unwrap();
-    cli.negotiated_settings.database = "tempdb".to_string();
+    cli.negotiated_settings.database = "local_unshared_db".to_string();
     cli.set_mars_dirty_clause_for_test("last_rows_affected");
     mars.checkin_client(cli);
     assert_eq!(mars.cached_session_count(), 1);
+
+    // Without mutating `shared_env`, re-checkout MUST restore login `"master"`!
+    let mut cli_resynced = mars.build_admitted_client(&op).unwrap();
+    assert_eq!(
+        cli_resynced.negotiated_settings.database, "master",
+        "prepare_for_mars_cache must clear synced_env_version so stale local settings are overwritten"
+    );
+    assert_eq!(cli_resynced.last_rows_affected(), -1);
+    assert!(cli_resynced.take_dml_result_counts().is_empty());
+    mars.checkin_client(cli_resynced);
 
     // Mutate shared env -> next cached client checkout syncs updated database!
     {
@@ -401,10 +456,8 @@ async fn session_cache_checkout_checkin_client_reuse_settings_and_arena_release(
         fields.mark(EnvChangeTokenSubType::Database);
         env.commit_batch_mutation(fields, &updated_ns, false);
     }
-    let mut cli2 = mars.build_admitted_client(&op).unwrap();
+    let cli2 = mars.build_admitted_client(&op).unwrap();
     assert_eq!(cli2.negotiated_settings.database, "SalesDB");
-    assert_eq!(cli2.last_rows_affected(), -1);
-    assert!(cli2.take_dml_result_counts().is_empty());
     mars.checkin_client(cli2);
     drop(op);
 
@@ -520,20 +573,8 @@ async fn unified_disposal_dispositions_and_zero_fin_on_retire() {
         );
         if with_txn {
             assert!(mars.is_dead());
-            // Verify ZERO `SMUX_FIN` emitted on wire.
-            let mut buf = [0u8; 256];
-            if let Ok(Ok(n)) =
-                tokio::time::timeout(Duration::from_millis(30), server.read(&mut buf)).await
-            {
-                let mut pos = 0;
-                while pos + SMP_HEADER_SIZE <= n {
-                    let hdr =
-                        SmpHeader::decode(buf[pos..pos + SMP_HEADER_SIZE].try_into().unwrap())
-                            .unwrap();
-                    assert!(!(hdr.flags == SmpFlags::Fin && hdr.sid == sid));
-                    pos += SMP_HEADER_SIZE + hdr.payload_len();
-                }
-            }
+            driver_ended(&mux).await;
+            assert_no_fin_until_eof(&mut server, sid, "discard_with_txn").await;
         } else {
             assert!(!mars.is_dead());
             let hdr = next_fin_or_data(&mut server).await;
@@ -549,7 +590,7 @@ async fn unified_disposal_dispositions_and_zero_fin_on_retire() {
         "parked_fatal_error",
         "parked_done_srverror",
     ] {
-        let (_mux, mars, mut server) = make_mars();
+        let (mux, mars, mut server) = make_mars();
         let op = mars.admit_request(None, true, None, None).await.unwrap();
         let mut client = mars.build_admitted_client(&op).unwrap();
         let sid = client
@@ -586,22 +627,8 @@ async fn unified_disposal_dispositions_and_zero_fin_on_retire() {
         }
         drop(op);
         assert!(mars.is_dead(), "{kind}: must retire BrokenUnrecoverable");
-
-        let mut buf = [0u8; 256];
-        if let Ok(Ok(n)) =
-            tokio::time::timeout(Duration::from_millis(30), server.read(&mut buf)).await
-        {
-            let mut pos = 0;
-            while pos + SMP_HEADER_SIZE <= n {
-                let hdr =
-                    SmpHeader::decode(buf[pos..pos + SMP_HEADER_SIZE].try_into().unwrap()).unwrap();
-                assert!(
-                    !(hdr.flags == SmpFlags::Fin && hdr.sid == sid),
-                    "{kind}: retired session must NOT emit SMUX_FIN"
-                );
-                pos += SMP_HEADER_SIZE + hdr.payload_len();
-            }
-        }
+        driver_ended(&mux).await;
+        assert_no_fin_until_eof(&mut server, sid, kind).await;
     }
 }
 
@@ -1142,5 +1169,650 @@ fn rejected_nonempty_data_frame_disqualifies_broken_idle_on_driver_and_inline_pa
             drop(mux);
             drop(rt);
         }
+    }
+}
+
+/// Regression (Round-31 Blocker 1 + golden audit):
+/// 1. `try_prepare_reset(false)` advances generation, fences prior handles
+///    (`UsageError`), clears `txn_state` / `shared_recovery` deltas /
+///    `shared_prepared` / `shared_env` back to login defaults, and emits wire
+///    `RESETCONNECTION` (`0x08`) with transaction descriptor `0`.
+/// 2. `try_prepare_reset(false)` followed by `try_prepare_reset(true)` never
+///    downgrades `Reset` (`0x08`) to `ResetSkipTran` (`0x10`).
+/// 3. `try_prepare_reset(true)` preserves active txn descriptor while clearing
+///    env/prepared/recovery deltas and advancing generation.
+/// 4. `try_prepare_reset(false)` followed by `try_revoke_if_idle()` advances
+///    generation again, revokes prior handle, AND preserves armed `0x08` on wire.
+/// 5. `try_prepare_reset` publishes the new generation strictly *after* its
+///    invalidations complete under `lifecycle`.
+/// 6. `BrokenIdle` clears `session_cache` on failure and supports both
+///    `try_revoke_if_idle` and `try_prepare_reset`; `recycle_session_settings`
+///    is a no-op once dead.
+#[tokio::test]
+async fn try_prepare_reset_and_try_revoke_enforce_pool_isolation_generation_and_invalidation_order()
+{
+    // 1. Full pool-borrower isolation: Borrower A dirties txn, env, prepared,
+    //    and session-state table -> `try_prepare_reset(false)` -> Borrower B
+    //    observes clean login defaults and sends wire `0x08` with txn_desc = 0!
+    {
+        let (_mux, mars, mut server) = make_mars();
+        // Seed Borrower A state.
+        let _ = mars.txn_state.lock().unwrap().apply_envchange(
+            EnvChangeTokenSubType::BeginTransaction,
+            0,
+            0xAAAA_BBBB,
+            true,
+        );
+        {
+            let mut env = mars.shared_env.lock().unwrap();
+            env.begin_batch_mutation();
+            let mut dirty_ns = create_test_negotiated_settings_internal();
+            dirty_ns.database = "borrower_a_db".to_string();
+            let mut fields = EnvFields::default();
+            fields.mark(EnvChangeTokenSubType::Database);
+            env.commit_batch_mutation(fields, &dirty_ns, false);
+        }
+        {
+            let mut prep = mars.shared_prepared.lock().unwrap();
+            prep.prepared_handles
+                .insert(StatementId::from_raw_for_test(1), 77);
+        }
+        {
+            let mut rec = mars.shared_recovery.lock().unwrap();
+            rec.session_state_table
+                .update_state(1, 1, true, vec![0x01, 0x02]);
+        }
+
+        let new_gen = mars.try_prepare_reset(false).unwrap();
+        assert_eq!(new_gen, 2);
+        assert_eq!(mars.current_generation(), 2);
+
+        // Borrower A's generation-1 handle is revoked!
+        let old_res = mars.admit_request(Some(1), true, None, None).await;
+        assert!(matches!(old_res, Err(Error::UsageError(_))));
+
+        // All connection-scoped state was reset!
+        assert_eq!(mars.current_transaction_descriptor(), 0);
+        assert_eq!(mars.with_env(|e| e.database().to_string()), "master");
+        assert!(
+            mars.shared_prepared
+                .lock()
+                .unwrap()
+                .prepared_handles
+                .is_empty()
+        );
+        assert!(
+            mars.shared_recovery
+                .lock()
+                .unwrap()
+                .session_state_table
+                .delta
+                .iter()
+                .all(Option::is_none)
+        );
+
+        // Borrower B (generation 2) receives login default database, txn_desc 0,
+        // and sends wire `RESETCONNECTION` (0x08) with zero txn descriptor!
+        let op_b = mars.admit_request(Some(2), true, None, None).await.unwrap();
+        assert_eq!(
+            op_b.reset_guard.as_ref().map(|g| g.mode()),
+            Some(ResetConnectionMode::Reset)
+        );
+        let mut cli_b = mars.build_admitted_client(&op_b).unwrap();
+        assert_eq!(cli_b.negotiated_settings.database, "master");
+        assert_eq!(cli_b.execution_context.get_transaction_descriptor(), 0);
+
+        let send_task = tokio::spawn(async move {
+            let _ = cli_b.execute("SELECT 1".to_string(), ()).await;
+            cli_b
+        });
+        let mut syn = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut syn).await.unwrap();
+        let (hdr, payload) = read_peer_frame(&mut server).await;
+        assert_eq!(hdr.flags, SmpFlags::Data);
+        assert_eq!(payload[0], PacketType::SqlBatch as u8);
+        assert_ne!(
+            payload[1] & (PacketStatusFlags::ResetConnection as u8),
+            0,
+            "Borrower B first wire packet must carry RESETCONNECTION (0x08)"
+        );
+        // ALL_HEADERS (starts at byte 8): total_len(4) + hdr_len(4) + hdr_type(2) + txn_desc(8)
+        let txn_desc = u64::from_le_bytes(payload[18..26].try_into().unwrap());
+        assert_eq!(
+            txn_desc, 0,
+            "Borrower B wire packet must carry transaction descriptor 0, not Borrower A's"
+        );
+        // Reply with ENVCHANGE(18) + DONE so send_task finishes cleanly.
+        let mut resp = tds_envchange_reset().to_vec();
+        resp.extend_from_slice(&tds_done_token(0x0000, 0));
+        let pkt = tds_tabular_packet(&resp);
+        let mut rh = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::data(hdr.sid, pkt.len(), 1, INITIAL_SMP_WINDOW)
+            .unwrap()
+            .encode(&mut rh);
+        server.write_all(&rh).await.unwrap();
+        server.write_all(&pkt).await.unwrap();
+        let mut cli_b = send_task.await.unwrap();
+        let mut guard_b = op_b.reset_guard;
+        settle_carrier_guard(&mut cli_b, &mut guard_b);
+        mars.checkin_client(cli_b);
+        drop(guard_b);
+        drop(op_b.token);
+    }
+
+    // 2. `try_prepare_reset(false)` then `try_prepare_reset(true)` MUST NOT
+    //    downgrade `Reset` to `ResetSkipTran`, and `try_prepare_reset(false)`
+    //    then `try_revoke_if_idle()` MUST bump generation AND preserve `0x08`!
+    {
+        let (_mux, mars, mut server) = make_mars();
+        let g2 = mars.try_prepare_reset(false).unwrap();
+        assert_eq!(g2, 2);
+        let g3 = mars.try_prepare_reset(true).unwrap();
+        assert_eq!(g3, 3);
+        let g4 = mars.try_revoke_if_idle().unwrap();
+        assert_eq!(g4, 4);
+        assert_eq!(mars.current_generation(), 4);
+        assert!(mars.reset_pending());
+
+        // Revoked g3 handle MUST fail with UsageError!
+        assert!(matches!(
+            mars.admit_request(Some(3), true, None, None).await,
+            Err(Error::UsageError(_))
+        ));
+
+        let op = mars.admit_request(Some(4), true, None, None).await.unwrap();
+        assert_eq!(
+            op.reset_guard.as_ref().map(|g| g.mode()),
+            Some(ResetConnectionMode::Reset),
+            "neither ResetSkipTran nor try_revoke_if_idle may downgrade or clear armed Reset"
+        );
+        let mut cli = mars.build_admitted_client(&op).unwrap();
+        let send_task = tokio::spawn(async move {
+            let _ = cli.execute("SELECT 1".to_string(), ()).await;
+            cli
+        });
+        let mut syn = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut syn).await.unwrap();
+        let (hdr, payload) = read_peer_frame(&mut server).await;
+        assert_eq!(hdr.flags, SmpFlags::Data);
+        assert_ne!(
+            payload[1] & (PacketStatusFlags::ResetConnection as u8),
+            0,
+            "wire packet after try_revoke_if_idle must still carry RESETCONNECTION (0x08)"
+        );
+        assert_eq!(
+            payload[1] & (PacketStatusFlags::ResetConnectionSkipTran as u8),
+            0,
+            "must NOT be downgraded to ResetConnectionSkipTran (0x10)"
+        );
+        let mut resp = tds_envchange_reset().to_vec();
+        resp.extend_from_slice(&tds_done_token(0x0000, 0));
+        let pkt = tds_tabular_packet(&resp);
+        let mut rh = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::data(hdr.sid, pkt.len(), 1, INITIAL_SMP_WINDOW)
+            .unwrap()
+            .encode(&mut rh);
+        server.write_all(&rh).await.unwrap();
+        server.write_all(&pkt).await.unwrap();
+        let mut cli = send_task.await.unwrap();
+        let mut guard = op.reset_guard;
+        settle_carrier_guard(&mut cli, &mut guard);
+        mars.checkin_client(cli);
+        drop(guard);
+        drop(op.token);
+    }
+
+    // 3. Fresh `try_prepare_reset(true)` preserves active txn descriptor while
+    //    advancing generation and clearing env/prepared/recovery state.
+    {
+        let (_mux, mars, _server) = make_mars();
+        let _ = mars.txn_state.lock().unwrap().apply_envchange(
+            EnvChangeTokenSubType::BeginTransaction,
+            0,
+            0xCCCC_DDDD,
+            true,
+        );
+        let g2 = mars.try_prepare_reset(true).unwrap();
+        assert_eq!(g2, 2);
+        assert_eq!(mars.current_transaction_descriptor(), 0xCCCC_DDDD);
+        let op = mars.admit_request(Some(2), true, None, None).await.unwrap();
+        assert_eq!(
+            op.reset_guard.as_ref().map(|g| g.mode()),
+            Some(ResetConnectionMode::ResetSkipTran)
+        );
+        op.reset_guard.unwrap().mark_acknowledged();
+        drop(op.token);
+    }
+
+    // 4. `try_prepare_reset` publishes new generation strictly AFTER all
+    //    invalidations finish under `lifecycle`!
+    {
+        let (_mux, mars, _server) = make_mars();
+        mars.shared_prepared
+            .lock()
+            .unwrap()
+            .prepared_handles
+            .insert(StatementId::from_raw_for_test(9), 99);
+        let env_guard = mars.shared_env.lock().unwrap();
+        let mars_w = Arc::clone(&mars);
+        let worker = std::thread::spawn(move || mars_w.try_prepare_reset(false));
+
+        // Wait until worker entered `try_prepare_reset`, cleared `shared_prepared`,
+        // and blocked on `shared_env.lock()` while holding `lifecycle`!
+        let dl = std::time::Instant::now() + Duration::from_secs(5);
+        while !mars
+            .shared_prepared
+            .lock()
+            .unwrap()
+            .prepared_handles
+            .is_empty()
+        {
+            assert!(std::time::Instant::now() < dl);
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            mars.current_generation(),
+            1,
+            "generation must NOT be published before shared_env invalidation completes!"
+        );
+        drop(env_guard);
+        assert_eq!(worker.join().unwrap().unwrap(), 2);
+        assert_eq!(mars.current_generation(), 2);
+    }
+
+    // 5. `BrokenIdle` clears `session_cache` on physical failure, supports both
+    //    `try_revoke_if_idle` and `try_prepare_reset`, and `recycle_session_settings`
+    //    is a no-op once dead.
+    {
+        let (mars, mut server) = recoverable_mars();
+        let mux = Arc::clone(&mars.multiplexer.lock().unwrap());
+        let net = mars.checkout_session().unwrap();
+        let mut syn = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut syn).await.unwrap();
+        mars.checkin_session(net);
+        assert_eq!(mars.cached_session_count(), 1);
+
+        drop(server);
+        driver_ended(&mux).await;
+        assert!(mars.awaits_recovery());
+        assert_eq!(
+            mars.cached_session_count(),
+            0,
+            "BrokenIdle must clear cached sessions from the dead physical transport"
+        );
+        assert_eq!(mars.try_revoke_if_idle().unwrap(), 2);
+        assert_eq!(mars.current_generation(), 2);
+        assert_eq!(mars.try_prepare_reset(false).unwrap(), 3);
+        assert_eq!(mars.current_generation(), 3);
+
+        mars.mark_unrecoverable();
+        mars.recycle_session_settings(create_test_negotiated_settings_internal());
+        assert!(mars.spare_settings.lock().unwrap().is_empty());
+    }
+}
+
+/// Regressions for Copilot Round-31 High threads:
+/// 1. `thread:5119397804`: outbound write/flush failure while an 8-byte partial
+///    frame sits in `io.rx` MUST latch `had_truncated_rx_on_failure()` in
+///    `SmpDriver::poll_loop` and produce `BrokenUnrecoverable` (never `BrokenIdle`).
+/// 2. `thread:5119397868`: queued `RESETCONNECTION` refused at `SmpDriver::stamp_cmd`
+///    with zero wire bytes (`was_refused_unstamped()`) re-arms `Reset` cleanly
+///    on `ResetCarrierGuard::drop` without killing healthy siblings, while a
+///    still-`Pending` queued reset remains fail-closed.
+/// 3. `thread:5119397913`: dropping `send(&reset_pkt)` while parked waiting for
+///    SMP send-window credit rolls back `CarrierDispatchGate` via RAII so
+///    dropping `ResetCarrierGuard` re-arms `Reset` cleanly instead of retiring.
+/// 4. `thread:5119397885`: `rearm_withdrawn_reset` on a MARS child never
+///    publishes `reset_withdrawn` ahead of a validated withdrawal drain.
+#[tokio::test]
+async fn reset_gate_refusal_credit_drop_withdrawal_and_write_failure_rx_latch() {
+    // 1. `thread:5119397804`: outbound write error with 8-byte partial frame in
+    //    `io.rx` -> `BrokenUnrecoverable` (NOT `BrokenIdle`)!
+    {
+        use std::io;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+        struct FailWriteWithPartialRx {
+            rx_prefix: Option<Vec<u8>>,
+            fail_writes: Arc<AtomicBool>,
+        }
+        impl AsyncRead for FailWriteWithPartialRx {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                if let Some(bytes) = self.rx_prefix.take() {
+                    buf.put_slice(&bytes);
+                    Poll::Ready(Ok(()))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+        impl AsyncWrite for FailWriteWithPartialRx {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                if self.fail_writes.load(Ordering::Acquire) {
+                    Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "injected outbound write error",
+                    )))
+                } else {
+                    Poll::Ready(Ok(buf.len()))
+                }
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl crate::connection::transport::network_transport::Stream for FailWriteWithPartialRx {
+            fn tls_handshake_starting(&mut self) {}
+            fn tls_handshake_completed(&mut self) {}
+            fn delimits_writes(&self) -> bool {
+                false
+            }
+        }
+
+        let mut h = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::data(0, 16, 1, INITIAL_SMP_WINDOW)
+            .unwrap()
+            .encode(&mut h);
+        for with_partial_rx in [true, false] {
+            let fail_writes = Arc::new(AtomicBool::new(false));
+            let stream = FailWriteWithPartialRx {
+                rx_prefix: with_partial_rx.then(|| h[..8].to_vec()),
+                fail_writes: Arc::clone(&fail_writes),
+            };
+            let mux = SmpMultiplexer::start(Box::new(stream), INITIAL_SMP_WINDOW);
+            let mut rec = RecoveryContext::new();
+            rec.session_recovery_negotiated = true;
+            rec.client_context = Some(Box::new(ClientContext {
+                connect_retry_count: 1,
+                ..Default::default()
+            }));
+            let mars = MarsConnection::new(
+                Arc::clone(&mux),
+                test_template(),
+                &create_test_negotiated_settings_internal(),
+                rec,
+            );
+
+            if with_partial_rx {
+                let dl = std::time::Instant::now() + Duration::from_secs(5);
+                while mux.read_cell().unwrap().lock_io().rx().len() < 8 {
+                    assert!(std::time::Instant::now() < dl);
+                    tokio::task::yield_now().await;
+                }
+            }
+            fail_writes.store(true, Ordering::Release);
+            let _ = mux.open_session();
+            driver_ended(&mux).await;
+
+            if with_partial_rx {
+                assert!(
+                    mux.had_truncated_rx_on_failure(),
+                    "outbound write failure with non-empty io.rx must latch truncated_rx"
+                );
+                assert!(
+                    mars.is_dead() && !mars.awaits_recovery(),
+                    "outbound write failure with partial frame in io.rx MUST NOT enter BrokenIdle"
+                );
+            } else {
+                assert!(
+                    !mux.had_truncated_rx_on_failure() && mars.awaits_recovery() && !mars.is_dead(),
+                    "clean write failure with empty io.rx must stay recoverable BrokenIdle"
+                );
+            }
+        }
+
+        // Rejected payloadless `ACK` coalesced with `DATA(ERROR 20)` in the
+        // same read MUST produce `BrokenUnrecoverable` on BOTH driver and
+        // inline paths (control: rejected `ACK` alone stays `BrokenIdle`).
+        for path in ["driver", "inline"] {
+            for with_trailing_data in [true, false] {
+                let (mars, mut server) = recoverable_mars();
+                let mux = Arc::clone(&mars.multiplexer.lock().unwrap());
+                let net = mars.checkout_session().unwrap();
+                let sid = net.smp_session_for_test().sid();
+                let mut syn = [0u8; SMP_HEADER_SIZE];
+                server.read_exact(&mut syn).await.unwrap();
+                mars.checkin_session(net);
+
+                let mut wire = Vec::new();
+                let mut ack = [0u8; SMP_HEADER_SIZE];
+                SmpHeader::ack(sid, 0, INITIAL_SMP_WINDOW - 1).encode(&mut ack);
+                wire.extend_from_slice(&ack);
+                if with_trailing_data {
+                    let mut body20 = build_error_token(20);
+                    body20.extend_from_slice(&tds_done_token(0x0002, 0));
+                    let p20 = tds_tabular_packet(&body20);
+                    let mut dh = [0u8; SMP_HEADER_SIZE];
+                    SmpHeader::data(sid, p20.len(), 1, INITIAL_SMP_WINDOW)
+                        .unwrap()
+                        .encode(&mut dh);
+                    wire.extend_from_slice(&dh);
+                    wire.extend_from_slice(&p20);
+                }
+
+                if path == "driver" {
+                    server.write_all(&wire).await.unwrap();
+                    drop(server);
+                    driver_ended(&mux).await;
+                } else {
+                    let cell = mux.read_cell().unwrap();
+                    let held = cell.try_lock_io().unwrap();
+                    // Non-blocking write into 64 KiB duplex while cell is held
+                    // (keep guard out of `.await` by using `try_write` or a thread).
+                    let (w_tx, w_rx) = std::sync::mpsc::channel();
+                    let handle = tokio::runtime::Handle::current();
+                    let wr_thread = std::thread::spawn(move || {
+                        handle.block_on(async {
+                            server.write_all(&wire).await.unwrap();
+                        });
+                        let _ = w_tx.send(server);
+                    });
+                    let server = w_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    wr_thread.join().unwrap();
+                    drop(held);
+                    drop(cell);
+                    assert_eq!(mux.probe_arrived(), ReuseProbe::Stopped);
+                    driver_ended(&mux).await;
+                    drop(server);
+                }
+
+                if with_trailing_data {
+                    assert!(
+                        mars.is_dead() && !mars.awaits_recovery(),
+                        "{path}: rejected ACK + coalesced DATA(ERROR 20) must produce BrokenUnrecoverable"
+                    );
+                    assert!(mux.had_truncated_rx_on_failure(), "{path}");
+                } else {
+                    assert!(
+                        mars.awaits_recovery() && !mars.is_dead(),
+                        "{path}: rejected payloadless ACK alone must stay recoverable BrokenIdle"
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. `thread:5119397868`: queued `RESETCONNECTION` refused unstamped on
+    //    peer `FIN` re-arms `Reset` cleanly without killing siblings, while a
+    //    still-`Pending` queued reset remains fail-closed!
+    for settle_refusal_before_drop in [true, false] {
+        let (client_stream, mut server) = duplex(256);
+        let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+        let mars = MarsConnection::new(
+            Arc::clone(&mux),
+            test_template(),
+            &create_test_negotiated_settings_internal(),
+            RecoveryContext::new(),
+        );
+        let blocker = mux.open_session().unwrap();
+        let mut syn = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut syn).await.unwrap();
+
+        mars.try_prepare_reset(false).unwrap();
+        let op = mars.admit_request(None, true, None, None).await.unwrap();
+        let mut client = mars.build_admitted_client(&op).unwrap();
+        let carrier_sid = client
+            .transport
+            .as_network()
+            .unwrap()
+            .smp_session_for_test()
+            .sid();
+        server.read_exact(&mut syn).await.unwrap();
+
+        // Wedge driver write on `blocker` so the carrier's reset packet queues unstamped.
+        let busy = vec![0xB7; 1024];
+        blocker
+            .send_data_with_hook(&busy, None, None, false, false, || {})
+            .await
+            .unwrap();
+        let mut bh = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut bh).await.unwrap();
+
+        let mut req = tds_tabular_packet(b"q");
+        req[0] = PacketType::SqlBatch as u8;
+        req[1] |= PacketStatusFlags::ResetConnection as u8;
+        {
+            let fut = client.transport.as_writer().send(&req);
+            tokio::pin!(fut);
+            assert!(futures::poll!(&mut fut).is_pending());
+        }
+
+        if settle_refusal_before_drop {
+            // Deliver clean peer `FIN` so `stamp_cmd` refuses the queued reset with 0 bytes!
+            let mut fin = [0u8; SMP_HEADER_SIZE];
+            SmpHeader::fin(carrier_sid, 0, INITIAL_SMP_WINDOW).encode(&mut fin);
+            server.write_all(&fin).await.unwrap();
+
+            let mut d = vec![0u8; busy.len()];
+            server.read_exact(&mut d).await.unwrap();
+            let (sync_res, ()) = tokio::join!(blocker.send_data(b"sync", None, None), async {
+                loop {
+                    let (hdr, payload) = read_peer_frame(&mut server).await;
+                    if hdr.flags == SmpFlags::Data && hdr.sid == blocker.sid() {
+                        assert_eq!(payload, b"sync");
+                        break;
+                    }
+                }
+            });
+            sync_res.unwrap();
+
+            drop(client);
+            drop(op);
+            assert!(
+                !mars.is_dead(),
+                "confirmed zero-byte stamp refusal must re-arm Reset without killing siblings"
+            );
+            let next = mars.admit_request(None, true, None, None).await.unwrap();
+            assert_eq!(
+                next.reset_guard.as_ref().map(|g| g.mode()),
+                Some(ResetConnectionMode::Reset)
+            );
+            next.reset_guard.unwrap().mark_acknowledged();
+            drop(next.token);
+        } else {
+            // Queued send is still `Pending` (neither stamped nor refused): MUST fail closed!
+            drop(op);
+            assert!(
+                mars.is_dead(),
+                "Pending queued reset guard drop must fail closed to BrokenUnrecoverable"
+            );
+            drop(client);
+        }
+    }
+
+    // 3. `thread:5119397913`: dropping `send(&reset_pkt)` while awaiting SMP
+    //    send-window credit rolls back `CarrierDispatchGate` via RAII!
+    {
+        let (mux, mars, mut server) = make_mars();
+        let net = mars.checkout_session().unwrap();
+        let sid = net.smp_session_for_test().sid();
+        let mut syn = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut syn).await.unwrap();
+
+        // Exhaust all 4 packets of initial SMP send credit (`INITIAL_SMP_WINDOW = 4`),
+        // replying with a clean EOM DONE for each so `net` caches cleanly with 0 send credit!
+        let done_pkt = tds_tabular_packet(&tds_done_token(0x0000, 0));
+        let mut req_norm = tds_tabular_packet(b"q");
+        req_norm[0] = PacketType::SqlBatch as u8;
+        let sess = net.smp_session_for_test();
+        for seq in 1..=INITIAL_SMP_WINDOW {
+            sess.send_data(&req_norm, None, None).await.unwrap();
+            let (hdr, _) = read_peer_frame(&mut server).await;
+            assert_eq!(hdr.flags, SmpFlags::Data);
+            assert_eq!(hdr.seqnum, seq);
+        }
+        let _ = done_pkt;
+        assert!(net.is_smp_clean());
+        mars.checkin_session(net);
+
+        mars.try_prepare_reset(false).unwrap();
+        let op = mars.admit_request(None, true, None, None).await.unwrap();
+        let mut client = mars.build_admitted_client(&op).unwrap();
+        assert_eq!(
+            client
+                .transport
+                .as_network()
+                .unwrap()
+                .smp_session_for_test()
+                .sid(),
+            sid
+        );
+
+        let mut req_reset = tds_tabular_packet(b"r");
+        req_reset[0] = PacketType::SqlBatch as u8;
+        req_reset[1] |= PacketStatusFlags::ResetConnection as u8;
+        {
+            // Parks waiting for send credit (0 credit left); dropping the future
+            // MUST roll back `CarrierDispatchGate` via `GateRollbackGuard`!
+            let fut = client.transport.as_writer().send(&req_reset);
+            tokio::pin!(fut);
+            assert!(futures::poll!(&mut fut).is_pending());
+        }
+
+        mars.checkin_client(client);
+        drop(op);
+        assert!(
+            !mars.is_dead(),
+            "dropping reset send while waiting for send credit must roll back gate and keep mux alive"
+        );
+        let next = mars.admit_request(None, true, None, None).await.unwrap();
+        assert_eq!(
+            next.reset_guard.as_ref().map(|g| g.mode()),
+            Some(ResetConnectionMode::Reset)
+        );
+        next.reset_guard.unwrap().mark_acknowledged();
+        drop(next.token);
+        let _ = mux;
+    }
+
+    // 4. `thread:5119397885`: unvalidated reset carrier without explicit
+    //    withdrawal flag keeps `take_mars_reset_withdrawn() == false` and fails closed.
+    {
+        let (_mux, mars, mut server) = make_mars();
+        mars.try_prepare_reset(false).unwrap();
+        let op = mars.admit_request(None, true, None, None).await.unwrap();
+        let mut client = mars.build_admitted_client(&op).unwrap();
+        let mut syn = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut syn).await.unwrap();
+
+        assert!(
+            !client.take_mars_reset_withdrawn(),
+            "MARS child must not report reset_withdrawn without validated withdrawal"
+        );
+        mars.checkin_client(client);
+        drop(op);
     }
 }

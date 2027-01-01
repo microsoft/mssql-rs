@@ -236,6 +236,9 @@ impl SmpDriver {
         };
         let need_self_wake = self.poll_io(cx, &mut io, abort);
         if let Some(terminal) = &mut self.terminal {
+            if !io.rx().is_empty() {
+                self.shared.note_truncated_rx_on_failure();
+            }
             io.stopped = true;
             if let Terminal::Failed { .. } = terminal {
                 // Any graceful shutdown under way when the task failed hears why,
@@ -988,9 +991,6 @@ impl SmpDriver {
                 }
                 Ok(BufferedFrame::Incomplete { needed }) => needed,
                 Err(err) => {
-                    if !io.rx().is_empty() {
-                        self.shared.note_truncated_rx_on_failure();
-                    }
                     self.fail_and_abort(FatalSmpError::protocol(err));
                     return LoopStep::Done;
                 }
@@ -1002,9 +1002,6 @@ impl SmpDriver {
                 // peer EOF as half-close without letting new traffic starve EOF.
                 if self.eof_grace_cmds > 0 && !self.cmd_rx.is_empty() {
                     return LoopStep::BudgetReached;
-                }
-                if !io.rx().is_empty() {
-                    self.shared.note_truncated_rx_on_failure();
                 }
                 self.fail_and_abort(closed_while_reading(io.rx()));
                 return LoopStep::Done;
@@ -1030,9 +1027,6 @@ impl SmpDriver {
                     if self.eof_grace_cmds > 0 {
                         return LoopStep::BudgetReached;
                     }
-                    if !io.rx().is_empty() {
-                        self.shared.note_truncated_rx_on_failure();
-                    }
                     self.fail_and_abort(closed_while_reading(io.rx()));
                     return LoopStep::Done;
                 }
@@ -1043,9 +1037,6 @@ impl SmpDriver {
                     read_ops += 1;
                 }
                 Poll::Ready(Err(err)) => {
-                    if !io.rx().is_empty() {
-                        self.shared.note_truncated_rx_on_failure();
-                    }
                     self.fail_and_abort(FatalSmpError::io("SMP read failed", err));
                     return LoopStep::Done;
                 }

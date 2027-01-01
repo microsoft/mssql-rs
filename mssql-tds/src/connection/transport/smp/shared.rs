@@ -287,10 +287,13 @@ impl SessionTable {
 
 /// Lock-free single-use gate synchronizing outbound `RESETCONNECTION` packet
 /// commitment (`Open -> Dispatched`) against `ResetCarrierGuard::drop`
-/// (`Open -> Released`). Touched ONLY on reset-carrying sends; zero overhead on
-/// normal requests.
+/// (`Open -> Released`), plus the optional [`TrackedSendHandle`] for a queued
+/// reset frame so confirmed zero-byte stamp/peer-FIN refusal can re-arm while
+/// `Pending` and stamped outcomes remain fail-closed. Touched ONLY on
+/// reset-carrying sends; zero overhead on normal requests.
 pub(crate) struct CarrierDispatchGate {
     state: std::sync::atomic::AtomicU8,
+    stamp_track: Mutex<Option<TrackedSendHandle>>,
 }
 
 const CARRIER_OPEN: u8 = 0;
@@ -301,6 +304,7 @@ impl CarrierDispatchGate {
     pub(crate) fn new() -> Self {
         Self {
             state: std::sync::atomic::AtomicU8::new(CARRIER_OPEN),
+            stamp_track: Mutex::new(None),
         }
     }
 
@@ -321,7 +325,7 @@ impl CarrierDispatchGate {
             .is_ok()
     }
 
-    /// Reopens a claimed dispatch after a pre-commit send failure.
+    /// Reopens a claimed dispatch after a pre-commit failure or cancelled credit wait.
     pub(crate) fn rollback_dispatch(&self) {
         let _ = self.state.compare_exchange(
             CARRIER_DISPATCHED,
@@ -329,6 +333,26 @@ impl CarrierDispatchGate {
             Ordering::AcqRel,
             Ordering::Acquire,
         );
+    }
+
+    /// Records the [`TrackedSendHandle`] for a queued reset packet once
+    /// enqueued; `None` for an inline write that already went to the stream.
+    pub(crate) fn set_stamp_track(&self, handle: Option<TrackedSendHandle>) {
+        *self
+            .stamp_track
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = handle;
+    }
+
+    /// True ONLY when a queued reset frame was explicitly refused with zero
+    /// wire bytes written (`SmpDriver::stamp_cmd` or peer `FIN`); `Pending` and
+    /// `Stamped` both return `false`.
+    pub(crate) fn was_refused_unstamped(&self) -> bool {
+        self.stamp_track
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(TrackedSendHandle::was_refused)
     }
 
     /// Atomically seals an undispatched carrier (`Open -> Released`) so no late
@@ -344,7 +368,8 @@ impl CarrierDispatchGate {
             .is_ok()
     }
 
-    /// Marks the carrier released after a validated `EOM | IGNORE` withdrawal.
+    /// Marks the carrier released after a validated withdrawal or confirmed
+    /// zero-byte stamp refusal.
     pub(crate) fn force_released(&self) {
         self.state.store(CARRIER_RELEASED, Ordering::Release);
     }

@@ -694,6 +694,20 @@ impl NetworkTransport {
         } else {
             None
         };
+        // RAII rollback guard: if `send_data_gated` returns an error OR is
+        // dropped by an outer timeout/cancellation while awaiting send credit
+        // before `on_enqueued` commits the packet, `Drop` reopens the gate.
+        struct GateRollbackGuard {
+            gate: Option<Arc<crate::connection::transport::smp::shared::CarrierDispatchGate>>,
+        }
+        impl Drop for GateRollbackGuard {
+            fn drop(&mut self) {
+                if let Some(gate) = self.gate.take() {
+                    gate.rollback_dispatch();
+                }
+            }
+        }
+        let mut gate_guard = GateRollbackGuard { gate: claimed_gate };
         let hook = if packet.carries_reset {
             on_reset_enqueued.clone()
         } else {
@@ -712,7 +726,6 @@ impl NetworkTransport {
         let reset_dispatched = &mut self.reset_dispatched;
         let reset_stamp_track = &mut self.reset_stamp_track;
         let request = &mut self.smp_request;
-        let mut committed_reset = false;
         let res = session
             .send_data_gated(
                 data,
@@ -730,7 +743,11 @@ impl NetworkTransport {
                     track_stamp_refusal: packet.carries_reset,
                 },
                 |stamp_track| {
-                    committed_reset = packet.carries_reset;
+                    if packet.carries_reset
+                        && let Some(gate) = gate_guard.gate.take()
+                    {
+                        gate.set_stamp_track(stamp_track.clone());
+                    }
                     request.record_packet_committed(
                         packet,
                         reset_dispatched,
@@ -748,9 +765,6 @@ impl NetworkTransport {
                 Ok(())
             }
             Err(err) => {
-                if !committed_reset && let Some(gate) = claimed_gate.as_ref() {
-                    gate.rollback_dispatch();
-                }
                 // A refused request start is rolled back while the shared
                 // connection is alive (a shared failure reports the same error
                 // kinds but keeps its facts); the reset hook's call is not
