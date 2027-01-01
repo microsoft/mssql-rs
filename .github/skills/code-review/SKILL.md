@@ -635,8 +635,8 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   pairs a lock-free fast-path pre-check or try-lock with an under-lock recheck or post-fence
   retry, ask whether deleting the recheck or retry still leaves every test passing; require a
   deterministic hook exercising the pre-lock/pre-retry race window and falsifying the recheck.
-- **A budgeted poll driver or inline stream helper can bypass fairness, lose a graceful shutdown to
-  peer EOF, or wedge in teardown** (full rules and test shapes in
+- **An I/O driver or inline stream helper can bypass fairness, lose a graceful shutdown to peer EOF,
+  or wedge in teardown** (full rules and test shapes in
   [`mssql-tds.instructions.md`](../../instructions/mssql-tds.instructions.md)):
   - *Per-poll budget:* when a driver or inline stream-borrowing helper enforces a per-poll frame
     budget and coalescing byte cap on normal commands, do graceful-shutdown fan-out, driver and
@@ -646,29 +646,30 @@ places a careful pass never examined. Each entry names the spot, not the PR.
     Does the write-stall watchdog run only on genuine `Poll::Pending` stalls, not on fairness
     `BudgetReached` yields during immediately-ready partial writes? Is any staged-queue predicate
     queried per poll under the stream lock `O(1)` via an incremental counter, not a linear scan?
-  - *Peer EOF:* can peer EOF abort a graceful shutdown queued in `cmd_rx` behind commands the poll
-    budget has not reached, or one staged behind a pending write or flush (such as when staged
-    shutdowns stay in normal read mode)? Does recording deferred EOF also stop inline I/O, so an
-    intervening inline read cannot turn persistent EOF into a fatal error before shutdown runs? Is
-    the deferral bounded to the command-channel length snapshot at EOF, so continuous post-EOF
+  - *Peer EOF past that budget:* can peer EOF abort a graceful shutdown queued in `cmd_rx` behind
+    commands the poll budget has not reached? Does recording deferred EOF also stop inline I/O, so
+    an intervening inline read cannot turn persistent EOF into a fatal error before shutdown runs?
+    Is the deferral bounded to the command-channel length snapshot at EOF, so continuous post-EOF
     traffic cannot starve EOF?
-  - *Deadlock and escalation:* when the driver stops reading on graceful shutdown, stages commands
-    during active writes, or skips `cmd_rx` during pending writes or graceful teardown (polling it
-    only in `Idle`), can a peer blocked writing its response deadlock shutdown? Can dropping the
-    last command sender during a pending no-deadline write or flush wedge the task forever? Can an
-    explicit ungraceful shutdown preempt a wedged teardown write, flush, or `poll_shutdown` (failing
-    both shutdown waiters without treating sender drop as fatal)?
-  - *Require tests for:* multi-poll teardown (> 2× cap); driver and inline single- and multi-frame
-    partial reads/writes plus repeated `Interrupted` against the budget (checking handoff/self-wake,
-    cancellation fairness, and unmodified catch-up state, under
+  - *Budget tests:* require multi-poll teardown (> 2× cap); driver and inline single- and
+    multi-frame partial reads/writes plus repeated `Interrupted` against the budget (checking
+    handoff/self-wake, cancellation fairness, and unmodified catch-up state, under
     `#[tokio::test(start_paused = true)]` + `tokio::time::advance` for any synchronous
-    `Sleep`/watchdog poll rather than real-clock `Instant::now() - 1ms`); past-budget graceful
+    `Sleep`/watchdog poll rather than real-clock `Instant::now() - 1ms`); and past-budget graceful
     shutdown with a half-closed peer, including an intervening inline read, paired with both a
-    drained non-shutdown control and a continuous-enqueue post-EOF control; a small-duplex
-    backpressured peer at shutdown; peer half-close with shutdown staged behind both pending
-    `Writing` and `Flushing` (checking FIFO order); last-sender drop during wedged `Writing` and
-    `Flushing`; and ungraceful escalation during wedged teardown `Writing`, `Flushing`, and
-    `ShuttingDown`.
+    drained non-shutdown control and a continuous-enqueue post-EOF control.
+  - *Teardown, with or without a budget:* when a background I/O driver stops reading on graceful
+    shutdown, stages commands during active writes, or skips `cmd_rx` during pending writes or
+    graceful teardown (such as by polling it only in `Idle`), can a peer blocked writing its
+    response deadlock shutdown? Can peer EOF abort outbound teardown while graceful shutdown is
+    staged behind a pending write or flush (such as when staged shutdowns stay in normal read
+    mode)? Can dropping the last command sender during a pending no-deadline write or flush wedge
+    the task forever? Can an explicit ungraceful shutdown preempt a wedged teardown write, flush, or
+    `poll_shutdown` (failing both shutdown waiters without treating sender drop as fatal)?
+  - *Teardown tests:* for any such driver, require a small-duplex backpressured peer at shutdown;
+    peer half-close with shutdown staged behind both pending `Writing` and `Flushing` (checking FIFO
+    order); last-sender drop during wedged `Writing` and `Flushing`; and ungraceful escalation
+    during wedged teardown `Writing`, `Flushing`, and `ShuttingDown`.
 - **Teardown sweeps over a shared session table can emit follow-up frames before open commits.**
   When sessions are registered in a shared table before their opening handshake frame reaches the
   wire, ask whether a graceful-shutdown sweep or direct control/data command can emit a teardown

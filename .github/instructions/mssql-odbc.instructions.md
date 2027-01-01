@@ -356,7 +356,9 @@ on the `master` branch.
   null check guards expensive work that should be elided on null
   (e.g., looking up a value before writing it).
 - Treat every pointer received from C as potentially null, invalid, or
-  misaligned, and never dereference one without validating it.
+  misaligned. Validate it before dereferencing it or performing any operation
+  that assumes validity, bounds, provenance, or alignment, such as `ptr.add`,
+  `slice::from_raw_parts`, or creating a reference.
 - **Never assume an application buffer is aligned.** ODBC does not require the
   application to align `ParameterValuePtr`, `TargetValuePtr`, or
   `StrLen_or_IndPtr` for the type being transferred — an app may point at an
@@ -490,7 +492,7 @@ on; these guarantees were verified against msodbcsql's behavior.
   updates and final diagnostics; a copied child-pointer list does not keep
   independently freed statements alive.
 - **Lock ordering**: Always lock parent before child (ENV before DBC, DBC before
-  STMT) to prevent deadlocks.
+  STMT or DESC) to prevent deadlocks.
 - **DESC is a sibling of STMT, not a child**: a descriptor's parent is the DBC
   (`DescHandle::parent_dbc`), not the statement it happens to be associated
   with — an explicit descriptor can be reassociated across statements, or

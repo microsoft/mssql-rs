@@ -53,8 +53,8 @@ as an unthreaded finding.
     the concern to either prove the behavior or uncover and fix a real defect. Record the probe
     (command or fixture, and result) and, for each verification route you could not use, the
     failed invocation or confirmed absence.
-- **Decision** (for an unthreaded **"Needs a closer look"** concern, choose `track` or `decline`
-  only after meeting the step 1 empirical bar):
+- **Decision**, one per row. For an unthreaded **"Needs a closer look"** concern, choose `track` or
+  `decline` only after meeting the step 1 empirical bar.
   - `fix` (follow steps 2–5 for both inline threads and verified unthreaded summary defects);
   - `dedupe` (the same class or concern as another finding — including a **"Needs a closer look"**
     verdict rationale that restates an open inline thread — so link that thread or review);
