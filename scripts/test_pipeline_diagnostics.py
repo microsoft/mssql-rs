@@ -35,6 +35,98 @@ def _find_step(node, name):
 
 
 @pytest.mark.skipif(_BASH is None, reason="Bash is required")
+@pytest.mark.parametrize("fetch_exit,probe_exit", [(0, 0), (47, 0), (47, 42)])
+def test_pycore_cargo_fetch_failure_reports_toolchain_without_repair(tmp_path, fetch_exit, probe_exit):
+    script_path = _ROOT / ".pipeline" / "scripts" / "containerized-pycore-rust-test.sh"
+    script = script_path.read_text(encoding="utf-8").replace("/tmp/pycore-rust-venv", "$PWD/venv")
+    script = script.replace("/workspace", "$HOME")
+    (tmp_path / ".cargo").mkdir()
+    (tmp_path / ".cargo" / "env").touch()
+    (tmp_path / "mssql-py-core").mkdir()
+    stubs = r"""
+export HOME="$PWD"
+export RUSTUP_AUTO_INSTALL=1
+python3() {
+    test "$*" = "-m venv $HOME/venv" || return 99
+    mkdir -p "$HOME/venv/bin"
+    cat > "$HOME/venv/bin/python" <<'PYTHON'
+#!/bin/bash
+case "$*" in
+    "-m pip "*) exit 0 ;;
+    "-c "*) echo "$HOME/venv/lib"; exit 0 ;;
+    *) echo "python:$*" >> "$HOME/trace" ;;
+esac
+PYTHON
+    chmod +x "$HOME/venv/bin/python"
+}
+cargo() {
+    echo "cargo:$*" >> "$HOME/trace"
+    case "$*" in
+        fetch) return "$FETCH_EXIT" ;;
+        "llvm-cov report "*) return 0 ;;
+        "llvm-cov clean "*|"llvm-cov nextest "*) return 0 ;;
+        *) return 98 ;;
+    esac
+}
+timeout() {
+    echo "probe:$RUSTUP_AUTO_INSTALL:$*" >> "$HOME/trace"
+    if [ "$PROBE_EXIT" != 0 ]; then
+        return "$PROBE_EXIT"
+    fi
+    case "$*" in
+        "--kill-after=2s 8s rustup show profile") echo "default" ;;
+        "--kill-after=2s 8s rustup show active-toolchain") echo "1.99-x86_64-unknown-linux-gnu" ;;
+        "--kill-after=2s 8s rustup component list --installed") echo "rustc-x86_64-unknown-linux-gnu" ;;
+        *) return 97 ;;
+    esac
+}
+"""
+    result = subprocess.run(
+        [_BASH, "-c", stubs + script], cwd=tmp_path,
+        env={**os.environ, "FETCH_EXIT": str(fetch_exit), "PROBE_EXIT": str(probe_exit)},
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == fetch_exit, result.stdout + result.stderr
+    trace = ["cargo:fetch"]
+    if fetch_exit:
+        trace.extend([
+            "probe:0:--kill-after=2s 8s rustup show profile",
+            "probe:0:--kill-after=2s 8s rustup show active-toolchain",
+            "probe:0:--kill-after=2s 8s rustup component list --installed",
+        ])
+        output = [
+            "==> Preparing Python consumers for embedded Python tests...",
+            "==> Running mssql-py-core Rust unit tests with coverage...",
+        ]
+        messages = ["##[warning]cargo fetch failed (exit 47); checking the installed Rust toolchain."]
+        if probe_exit:
+            messages.extend([
+                "Could not read the Rustup profile.",
+                "Could not identify the active Rust toolchain.",
+                "Could not list installed Rust components.",
+            ])
+        else:
+            output.extend(["default", "1.99-x86_64-unknown-linux-gnu", "rustc-x86_64-unknown-linux-gnu"])
+        assert result.stdout.splitlines() == output
+        assert result.stderr.splitlines() == messages
+    else:
+        trace.extend([
+            "cargo:llvm-cov clean --workspace",
+            "cargo:llvm-cov nextest --frozen --profile ci --no-fail-fast --no-report",
+            "cargo:llvm-cov nextest --frozen --test pool_sql -E test(live_) "
+            "--run-ignored only --profile pool-sql --no-fail-fast --no-report",
+            f"python:{tmp_path.as_posix()}/.pipeline/scripts/run-sql-pool-keys.py --llvm-cov --parser-only",
+            "cargo:llvm-cov report --ignore-filename-regex (^|/)mssql-tds/ "
+            f"--cobertura --output-path {tmp_path.as_posix()}/target/pycore-rust-cobertura.xml",
+        ])
+        assert not result.stderr
+    observed = (tmp_path / "trace").read_text().splitlines()
+    if os.name == "nt":
+        observed = [line.replace(f"/{tmp_path.drive[0].lower()}/", f"{tmp_path.drive}/") for line in observed]
+    assert observed == trace
+
+
+@pytest.mark.skipif(_BASH is None, reason="Bash is required")
 @pytest.mark.parametrize("download_exit", [0, 6])
 def test_macos_js_setup_stops_at_failed_installer_download(tmp_path, download_exit):
     template = yaml.safe_load((_TEMPLATES / "install-dependencies.yml").read_text(encoding="utf-8"))
