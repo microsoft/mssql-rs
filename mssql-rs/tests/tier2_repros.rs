@@ -244,6 +244,23 @@ async fn test_476_for_json_surrogate_pair_split_across_rows_is_lossless() {
         rows.len()
     );
 
+    // Positive control: the server's fragments, joined before decoding, form
+    // the expected document, so any loss below is per-row decoding.
+    let raw: Vec<u16> = rows
+        .iter()
+        .filter_map(|row| match row.raw_value(0) {
+            Some(ColumnValues::String(value)) => Some(value.bytes.as_chunks::<2>().0),
+            _ => None,
+        })
+        .flatten()
+        .map(|unit| u16::from_le_bytes(*unit))
+        .collect();
+    assert_eq!(
+        String::from_utf16(&raw).ok().as_deref(),
+        Some(expected.as_str()),
+        "joined wire fragments must form the expected document"
+    );
+
     let document: String = rows
         .iter()
         .map(|row| row.get::<String, _>(0usize).expect("fragment text"))
