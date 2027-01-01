@@ -94,12 +94,6 @@ pub(super) struct SmpTransportIo {
     /// currently positioned row (`None` when outside a row or already re-armed),
     /// computed once per row on SMP so every subsequent column exit is O(1).
     active_row_wire_end_col: Option<usize>,
-    /// Byte offset in the current framed `working_buffer` packet up to which
-    /// [`NetworkTransport::rearm_smp_fatal_scanner_at_token_boundary`] already
-    /// walked non-fatal prefix tokens before hitting `Inactive` (reset to `0`
-    /// on every new packet / reader reset), keeping packed `DONE + COLMETADATA`
-    /// runs O(N) rather than `O(N^2)`.
-    rearm_frontier_pos: usize,
     #[cfg(test)]
     rearm_scan_bytes_for_test: usize,
     #[cfg(test)]
@@ -137,7 +131,6 @@ impl SmpTransportIo {
         self.message_pre_stamp |= packet_pre_stamp;
         let response_pre_stamp = self.message_pre_stamp;
         self.framed_pre_stamp = response_pre_stamp;
-        self.rearm_frontier_pos = 0;
         self.working_pre_stamp = if has_extra_bytes {
             self.last_read_pre_stamp
         } else {
@@ -178,7 +171,6 @@ impl SmpTransportIo {
             refused_start_clean: _,
             inbound_fatal_scanner: _,
             active_row_wire_end_col,
-            rearm_frontier_pos,
             #[cfg(test)]
                 rearm_scan_bytes_for_test: _,
             #[cfg(test)]
@@ -186,7 +178,6 @@ impl SmpTransportIo {
             unended_packets: _,
         } = self;
         *active_row_wire_end_col = None;
-        *rearm_frontier_pos = 0;
         if !has_pending_bytes {
             *working_pre_stamp = false;
             *last_read_pre_stamp = false;
@@ -211,7 +202,6 @@ impl SmpTransportIo {
             refused_start_clean: _,
             inbound_fatal_scanner: _,
             active_row_wire_end_col: _,
-            rearm_frontier_pos: _,
             #[cfg(test)]
                 rearm_scan_bytes_for_test: _,
             #[cfg(test)]
@@ -1423,7 +1413,6 @@ impl NetworkTransport {
                 refused_start_clean: false,
                 inbound_fatal_scanner: UnframedTdsServerErrorScanner::default(),
                 active_row_wire_end_col: None,
-                rearm_frontier_pos: 0,
                 #[cfg(test)]
                 rearm_scan_bytes_for_test: 0,
                 #[cfg(test)]
@@ -1805,6 +1794,40 @@ impl NetworkTransport {
     /// `DONE`/`DONEPROC`/`DONEINPROC` with `DONE_SRVERROR`), so even raw
     /// `NetworkTransport::receive_token` callers that consume every token
     /// cannot later cache a fatal transport as `Clean`.
+    /// True when `UnframedTdsServerErrorScanner::feed_prefix` already walks this
+    /// token natively without dropping to `Inactive`, so completing it never
+    /// requires re-arming `inbound_fatal_scanner.prefix` (keeping multi-packet
+    /// `DONE(MORE) + COLMETADATA` runs strictly O(1) per token).
+    fn token_is_scanner_walked(token: &crate::token::tokens::Tokens) -> bool {
+        use crate::token::tokens::{EnvChangeTokenSubType, Tokens};
+        match token {
+            Tokens::Done(_)
+            | Tokens::DoneInProc(_)
+            | Tokens::DoneProc(_)
+            | Tokens::Error(_)
+            | Tokens::Info(_)
+            | Tokens::ReturnStatus(_)
+            | Tokens::Order(_)
+            | Tokens::LoginAck(_)
+            | Tokens::Sspi(_)
+            | Tokens::SessionState(_)
+            | Tokens::TabName
+            | Tokens::ColInfo => true,
+            Tokens::EnvChange(env) => env.sub_type != EnvChangeTokenSubType::PromoteTransaction,
+            Tokens::ColMetadata(_)
+            | Tokens::DataClassification(_)
+            | Tokens::Row(_)
+            | Tokens::ReturnValue(_)
+            | Tokens::FeatureExtAck(_)
+            | Tokens::FedAuthInfo(_) => false,
+        }
+    }
+
+    /// Latches `inbound_fatal_scanner.found`, retires the shared `[MC-SMP]`
+    /// connection immediately on parsed fatal tokens (`ERROR(>=20)` /
+    /// `DONE_SRVERROR`), and re-arms `inbound_fatal_scanner.prefix` ONLY when
+    /// `token` is a non-scanner-walked token (such as `COLMETADATA`, `ROW`,
+    /// `DATACLASSIFICATION`, `RETURNVALUE`, or `ENVCHANGE 0x0F`).
     pub(super) fn note_smp_parsed_token(&mut self, token: &crate::token::tokens::Tokens) {
         let fatal = match token {
             crate::token::tokens::Tokens::Error(err) => {
@@ -1827,6 +1850,12 @@ impl NetworkTransport {
             // fatal ERROR(>=20) or DONE_SRVERROR so siblings cannot keep sending
             // onto a doomed pipe before check-in or drop (matching TdsClient).
             self.mark_connection_broken();
+            return;
+        }
+        if !Self::token_is_scanner_walked(token) {
+            self.rearm_smp_fatal_scanner_at_token_boundary();
+        } else if let Some(TransportIo::Smp(smp)) = self.stream.as_mut() {
+            smp.active_row_wire_end_col = None;
         }
     }
 
@@ -1958,25 +1987,20 @@ impl NetworkTransport {
             }
             return;
         }
-        if rem_start == rem_end {
-            smp.rearm_frontier_pos = 0;
-        } else if rem_start < smp.rearm_frontier_pos {
-            return;
-        }
         let mut probe = UnframedTdsServerErrorScanner::default();
         if rem_start < rem_end {
             let rem = &self.tds_read_buffer.working_buffer[rem_start..rem_end];
-            let consumed = probe.feed_prefix(rem);
+            let _consumed = probe.feed_prefix(rem);
             #[cfg(test)]
             {
-                smp.rearm_scan_bytes_for_test += consumed;
+                smp.rearm_scan_bytes_for_test += _consumed;
             }
-            smp.rearm_frontier_pos = rem_start + consumed;
             if probe.found {
                 smp.inbound_fatal_scanner.found = true;
                 if let Some(disp) = smp.carrier_disposition.as_ref() {
                     disp.mark_fatal_inbound();
                 }
+                self.mark_connection_broken();
                 return;
             }
             if probe.is_inactive() {
@@ -1995,12 +2019,18 @@ impl NetworkTransport {
         if self.tds_read_buffer.pending_bytes > 0 {
             let start = self.tds_read_buffer.pending_bytes_offset;
             let end = start + self.tds_read_buffer.pending_bytes;
-            probe.feed(&self.tds_read_buffer.working_buffer[start..end]);
+            let pending_slice = &self.tds_read_buffer.working_buffer[start..end];
+            #[cfg(test)]
+            {
+                smp.rearm_scan_bytes_for_test += pending_slice.len();
+            }
+            probe.feed(pending_slice);
             if probe.found {
                 smp.inbound_fatal_scanner.found = true;
                 if let Some(disp) = smp.carrier_disposition.as_ref() {
                     disp.mark_fatal_inbound();
                 }
+                self.mark_connection_broken();
                 return;
             }
             if probe.is_inactive() {
@@ -2008,12 +2038,18 @@ impl NetworkTransport {
             }
         }
         if smp.pending_offset < smp.pending.len() {
-            probe.feed(&smp.pending[smp.pending_offset..]);
+            let tail = &smp.pending[smp.pending_offset..];
+            #[cfg(test)]
+            {
+                smp.rearm_scan_bytes_for_test += tail.len();
+            }
+            probe.feed(tail);
             if probe.found {
                 smp.inbound_fatal_scanner.found = true;
                 if let Some(disp) = smp.carrier_disposition.as_ref() {
                     disp.mark_fatal_inbound();
                 }
+                self.mark_connection_broken();
                 return;
             }
         }
@@ -2036,7 +2072,6 @@ impl NetworkTransport {
         if let Some(TransportIo::Smp(smp)) = self.stream.as_mut() {
             smp.inbound_fatal_scanner = UnframedTdsServerErrorScanner::default();
             smp.active_row_wire_end_col = None;
-            smp.rearm_frontier_pos = 0;
         }
     }
 

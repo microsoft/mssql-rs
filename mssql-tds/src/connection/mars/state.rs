@@ -69,7 +69,7 @@ pub(crate) enum ConnectionLifecycleState {
 
 impl ConnectionLifecycleState {
     /// The checkout generation, or 0 once the connection is unrecoverable.
-    fn generation(&self) -> u64 {
+    pub(super) fn generation(&self) -> u64 {
         match *self {
             Self::Live { generation, .. }
             | Self::BrokenIdle { generation }
@@ -312,6 +312,11 @@ struct DispositionPhase {
     disposal: DisposalStage,
     invalidation: DisposalStage,
     deferred_rearm: Option<ResetConnectionMode>,
+    /// Monotonic counter bumped on every `feed_inbound_chunk`, `sync_fatal_scanner`,
+    /// and `mark_fatal_inbound` update under `phase`, so `with_rearm_allowed`
+    /// detects any late mirror/re-arm advance made by the child between
+    /// `inspect_queue_and_epoch` and `lifecycle` acquisition.
+    scanner_sync_gen: u64,
     /// Incremental scanner across dequeued SMP chunks so a `DONE_SRVERROR`
     /// split across two `DATA` frames (e.g. header split at byte 4 or split
     /// `DONE` token) is detected even when chunks are partially or fully
@@ -373,6 +378,8 @@ pub(crate) struct MarsClientDisposition {
     pause_after_rearm_phase_check: Mutex<PauseHook>,
     #[cfg(test)]
     pause_before_mirror: Mutex<PauseHook>,
+    #[cfg(test)]
+    pause_before_defer: Mutex<PauseHook>,
     #[cfg(test)]
     panic_in_disposal: AtomicBool,
 }
@@ -466,27 +473,38 @@ impl MarsClientDisposition {
     }
 
     /// Atomically decides whether `ResetCarrierGuard::drop` may release
-    /// `ResetPhase::InFlight -> Armed(mode)` now and runs `on_allowed` *while
-    /// keeping `phase` locked* (caller holds `lifecycle` — strict
-    /// `lifecycle -> phase` order), so no concurrent `claim_disposal` or
-    /// `claim_invalidation` can slip between the check and the `Armed` write.
-    /// If either `disposal` or `invalidation` is `InProgress`, hands off `mode`
-    /// in `deferred_rearm` and returns `false`.
+    /// `ResetPhase::InFlight -> Armed(mode)` now and runs `on_allowed(fatal)`
+    /// *while keeping `phase` locked* (caller holds `lifecycle` — strict
+    /// `lifecycle -> phase` order), so no concurrent `claim_disposal`,
+    /// `claim_invalidation`, or late fatal mirror (`mark_fatal_inbound` /
+    /// `sync_fatal_scanner`) can slip between the check and the `Armed` write:
+    /// - If `fatal_inbound` or `fatal_scanner.found` is set, calls `on_allowed(true)`
+    ///   so the caller retires to `BrokenUnrecoverable` under `lifecycle`.
+    /// - If `disposal` or `invalidation` is `InProgress`, or if `disposal == Open`
+    ///   and `scanner_sync_gen` advanced since `observed_sync_gen` (child just
+    ///   consumed `COLMETADATA` or dequeued a new chunk while waiting on
+    ///   `lifecycle`), hands off `mode` in `deferred_rearm` and returns `false`.
     pub(super) fn with_rearm_allowed(
         &self,
         mode: ResetConnectionMode,
-        on_allowed: impl FnOnce() -> bool,
+        observed_sync_gen: Option<u64>,
+        on_allowed: impl FnOnce(bool) -> bool,
     ) -> bool {
         let mut phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.fatal_inbound.load(Ordering::Acquire) || phase.fatal_scanner.found {
+            return on_allowed(true);
+        }
         if phase.disposal == DisposalStage::InProgress
             || phase.invalidation == DisposalStage::InProgress
+            || (phase.disposal == DisposalStage::Open
+                && observed_sync_gen.is_some_and(|g| phase.scanner_sync_gen != g))
         {
             phase.deferred_rearm = Some(mode);
             false
         } else {
             #[cfg(test)]
             self.maybe_pause_after_rearm_phase_check_for_test();
-            on_allowed()
+            on_allowed(false)
         }
     }
 
@@ -698,11 +716,37 @@ impl MarsClientDisposition {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn arm_pause_before_defer_for_test(
+        &self,
+        entered: std::sync::mpsc::Sender<()>,
+        resume: std::sync::mpsc::Receiver<()>,
+    ) {
+        *self
+            .pause_before_defer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((entered, resume));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn maybe_pause_before_defer_for_test(&self) {
+        let hook = self
+            .pause_before_defer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some((entered, resume)) = hook {
+            let _ = entered.send(());
+            let _ = resume.recv();
+        }
+    }
+
     pub(crate) fn feed_inbound_chunk(&self, bytes: &[u8], recv_epoch: u64) {
         self.dirty_inbound.store(true, Ordering::Release);
         let found = {
             let mut phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
             phase.fatal_scanner.feed(bytes);
+            phase.scanner_sync_gen = phase.scanner_sync_gen.wrapping_add(1);
             self.synced_dequeue_epoch
                 .store(recv_epoch, Ordering::Release);
             phase.fatal_scanner.found
@@ -714,7 +758,7 @@ impl MarsClientDisposition {
 
     /// Atomically compares `synced_dequeue_epoch` against `session`'s
     /// `(recv_payload_epoch, recv_queue)` snapshot under `entry.core`:
-    /// - Returns `(in_flight_dequeue, has_queued_bytes, fatal)`:
+    /// - Returns `(in_flight_dequeue, has_queued_bytes, fatal, scanner_sync_gen)`:
     ///   when `in_flight_dequeue` is `true`, a non-empty chunk was dequeued by
     ///   the child and has not yet finished mirroring into `phase.fatal_scanner`,
     ///   so reverse-order `ResetCarrierGuard::drop` defers re-arm to child
@@ -722,25 +766,26 @@ impl MarsClientDisposition {
     pub(super) fn inspect_queue_and_epoch(
         &self,
         session: Option<&crate::connection::transport::smp::SmpSession>,
-    ) -> (bool, bool, bool) {
-        let (synced_before, mut scanner, already_fatal) = {
+    ) -> (bool, bool, bool, u64) {
+        let (synced_before, mut scanner, already_fatal, sync_gen) = {
             let phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
             (
                 self.synced_dequeue_epoch.load(Ordering::Acquire),
                 phase.fatal_scanner.clone(),
                 self.fatal_inbound.load(Ordering::Acquire) || phase.fatal_scanner.found,
+                phase.scanner_sync_gen,
             )
         };
         let Some(session) = session else {
-            return (false, false, already_fatal);
+            return (false, false, already_fatal, sync_gen);
         };
         session.inspect_recv_queue_with_epoch(|epoch, recv_queue| {
             let has_queued = recv_queue.iter().any(|f| !f.is_empty());
             if already_fatal {
-                return (false, has_queued, true);
+                return (false, has_queued, true, sync_gen);
             }
             if epoch != synced_before {
-                return (true, has_queued, false);
+                return (true, has_queued, false, sync_gen);
             }
             for frame in recv_queue {
                 scanner.feed(frame);
@@ -748,7 +793,7 @@ impl MarsClientDisposition {
                     break;
                 }
             }
-            (false, has_queued, scanner.found)
+            (false, has_queued, scanner.found, sync_gen)
         })
     }
 
@@ -780,11 +825,9 @@ impl MarsClientDisposition {
     pub(crate) fn mark_fatal_inbound(&self) {
         self.dirty_inbound.store(true, Ordering::Release);
         self.fatal_inbound.store(true, Ordering::Release);
-        self.phase
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .fatal_scanner
-            .found = true;
+        let mut phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
+        phase.fatal_scanner.found = true;
+        phase.scanner_sync_gen = phase.scanner_sync_gen.wrapping_add(1);
     }
 
     /// Mirrors a verified boundary re-arm from `SmpTransportIo::inbound_fatal_scanner`
@@ -798,6 +841,7 @@ impl MarsClientDisposition {
         let found = {
             let mut phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
             phase.fatal_scanner = scanner.clone();
+            phase.scanner_sync_gen = phase.scanner_sync_gen.wrapping_add(1);
             phase.fatal_scanner.found
         };
         if found {
@@ -870,6 +914,11 @@ impl ResetCarrierGuard {
             *track.lock().unwrap_or_else(PoisonError::into_inner) = handle;
             flag.store(true, Ordering::Release);
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_dispatched_for_test(&self) -> bool {
+        self.dispatched.load(Ordering::Acquire)
     }
 
     /// True iff this carrier's reset frame was queued to `SmpDriver` and then
@@ -960,6 +1009,7 @@ impl Drop for ResetCarrierGuard {
         let refused_unstamped = self.was_refused_unstamped();
         if !self.dispatched.load(Ordering::Acquire) || refused_unstamped {
             let mut disp_for_rearm: Option<Arc<MarsClientDisposition>> = None;
+            let mut observed_sync_gen: Option<u64> = None;
             if !self.settled_for_rearm {
                 let attached = self
                     .attached
@@ -986,86 +1036,107 @@ impl Drop for ResetCarrierGuard {
                             );
                             let confirmed_rx = rx_probe == Some(Some(true));
                             let refused_dirty = self.was_refused_dirty();
-                            let (in_flight_dequeue, has_queued_bytes, fatal_in_mirror_or_queue) =
-                                disp.inspect_queue_and_epoch(session.as_deref());
-                            if in_flight_dequeue && disp.defer_rearm_until_disposal(self.mode) {
-                                // A non-empty chunk was dequeued on the child and
-                                // has not yet mirrored into `carrier_disposition`:
-                                // hold `ResetPhase::InFlight` until child disposal
-                                // inspects it (avoiding early sibling admission).
+                            let (
+                                in_flight_dequeue,
+                                has_queued_bytes,
+                                fatal_in_mirror_or_queue,
+                                sync_gen,
+                            ) = disp.inspect_queue_and_epoch(session.as_deref());
+                            // Confirmed positive terminal evidence (same-SID
+                            // `io.rx` prefix or fatal scanner match) ALWAYS
+                            // retires immediately rather than deferring to child
+                            // disposal (where a later re-probe after the frame
+                            // completes could lose the prefix!).
+                            if confirmed_rx || fatal_in_mirror_or_queue {
+                                self.mars.mark_unrecoverable();
                                 return;
                             }
-                            let dirty = disp.is_dirty_inbound()
-                                || refused_dirty
-                                || confirmed_rx
-                                || has_queued_bytes
-                                || in_flight_dequeue;
-                            if dirty {
-                                // Reverse drop order (`drop(op)` before `drop(client)`) on a
-                                // dirty carrier: fail closed on any confirmed or contended
-                                // open-SID `io.rx` prefix (reusing `rx_probe` with zero
-                                // double probing) or on a fatal `DONE_SRVERROR` across
-                                // dequeued + queued chunks; otherwise run once-only shared
-                                // invalidation while `InFlight` still holds the reset barrier.
-                                let rx_unscannable = rx_probe.is_some_and(|probe| {
-                                    session
-                                        .as_deref()
-                                        .is_some_and(|s| s.rx_probe_is_unscannable(probe))
-                                });
-                                if rx_unscannable || fatal_in_mirror_or_queue || in_flight_dequeue {
-                                    self.mars.mark_unrecoverable();
+                            if in_flight_dequeue {
+                                #[cfg(test)]
+                                disp.maybe_pause_before_defer_for_test();
+                                if disp.defer_rearm_until_disposal(self.mode) {
+                                    // A non-empty chunk was dequeued on the child and
+                                    // has not yet mirrored into `carrier_disposition`:
+                                    // hold `ResetPhase::InFlight` until child disposal
+                                    // inspects it (avoiding early sibling admission).
                                     return;
                                 }
-                                if disp.claim_invalidation() {
-                                    struct FinishInv<'a> {
-                                        mars: &'a MarsConnection,
-                                        disp: &'a MarsClientDisposition,
-                                        completed: bool,
+                                // `defer_rearm_until_disposal` returned `false` strictly
+                                // because `disposal == DisposalStage::Done`: child
+                                // disposal already ran full classification / invalidation
+                                // or retirement, so honor `DisposalFinished` instead of
+                                // spuriously retiring a healthy nonfatal class-16 mux.
+                                disp_for_rearm = Some(disp);
+                            } else {
+                                let dirty =
+                                    disp.is_dirty_inbound() || refused_dirty || has_queued_bytes;
+                                if dirty {
+                                    // Reverse drop order (`drop(op)` before `drop(client)`) on a
+                                    // dirty carrier: fail closed on any contended open-SID
+                                    // `io.rx` prefix (reusing `rx_probe` with zero double
+                                    // probing); otherwise run once-only shared invalidation
+                                    // while `InFlight` still holds the reset barrier.
+                                    let rx_unscannable = rx_probe.is_some_and(|probe| {
+                                        session
+                                            .as_deref()
+                                            .is_some_and(|s| s.rx_probe_is_unscannable(probe))
+                                    });
+                                    if rx_unscannable {
+                                        self.mars.mark_unrecoverable();
+                                        return;
                                     }
-                                    impl Drop for FinishInv<'_> {
-                                        fn drop(&mut self) {
-                                            if !self.completed {
-                                                self.mars.mark_unrecoverable();
-                                                let _ = self.disp.finish_invalidation();
-                                                return;
-                                            }
-                                            self.mars.finish_invalidation_and_rearm(self.disp);
+                                    if disp.claim_invalidation() {
+                                        struct FinishInv<'a> {
+                                            mars: &'a MarsConnection,
+                                            disp: &'a MarsClientDisposition,
+                                            completed: bool,
                                         }
+                                        impl Drop for FinishInv<'_> {
+                                            fn drop(&mut self) {
+                                                if !self.completed {
+                                                    self.mars.mark_unrecoverable();
+                                                    let _ = self.disp.finish_invalidation();
+                                                    return;
+                                                }
+                                                self.mars.finish_invalidation_and_rearm(self.disp);
+                                            }
+                                        }
+                                        let mut finish_inv = FinishInv {
+                                            mars: &self.mars,
+                                            disp: &disp,
+                                            completed: false,
+                                        };
+                                        self.mars.invalidate_skipped_response();
+                                        finish_inv.completed = true;
                                     }
-                                    let mut finish_inv = FinishInv {
-                                        mars: &self.mars,
-                                        disp: &disp,
-                                        completed: false,
-                                    };
-                                    self.mars.invalidate_skipped_response();
-                                    finish_inv.completed = true;
+                                    if self.mars.is_dead() {
+                                        return;
+                                    }
                                 }
-                                if self.mars.is_dead() {
-                                    return;
-                                }
+                                #[cfg(test)]
+                                disp.maybe_pause_before_rearm_lifecycle_for_test();
+                                observed_sync_gen = Some(sync_gen);
+                                disp_for_rearm = Some(disp);
                             }
-                            #[cfg(test)]
-                            disp.maybe_pause_before_rearm_lifecycle_for_test();
-                            disp_for_rearm = Some(disp);
                         }
                     }
                 }
             }
             // Acquire `lifecycle` BEFORE leaf lock `phase` (`lifecycle -> phase`)
             // and keep `phase` locked across the `ResetPhase::InFlight -> Armed`
-            // write so no concurrent `claim_disposal` / `claim_invalidation` can
-            // slip between the phase check and publishing `Armed`.
-            let (rearmed, retired, detached) = {
+            // write so no concurrent `claim_disposal`, `claim_invalidation`, or
+            // late fatal mirror can slip between the phase check and `Armed`.
+            let (rearmed, retired, detached, abort_mux) = {
                 let mut lc = self.mars.lifecycle.lock();
                 let mux_dead = self.mars.multiplexer_is_dead_locked();
                 let mut retired = false;
-                let mut apply_rearm = || {
+                let mut apply_rearm = |late_fatal: bool| {
                     if let ConnectionLifecycleState::Live {
                         reset: reset @ ResetPhase::InFlight(_),
                         ..
                     } = &mut *lc
                     {
-                        if mux_dead {
+                        if mux_dead || late_fatal {
                             *lc = ConnectionLifecycleState::BrokenUnrecoverable;
                             retired = true;
                             true
@@ -1078,18 +1149,26 @@ impl Drop for ResetCarrierGuard {
                     }
                 };
                 let rearmed = match disp_for_rearm.as_deref() {
-                    Some(disp) => disp.with_rearm_allowed(self.mode, apply_rearm),
-                    None => apply_rearm(),
+                    Some(disp) => {
+                        disp.with_rearm_allowed(self.mode, observed_sync_gen, apply_rearm)
+                    }
+                    None => apply_rearm(false),
                 };
-                // Keep `phase` a strict leaf lock: clear `session_cache` after
-                // `with_rearm_allowed` releases `phase` (still under `lifecycle`).
-                let detached = if retired {
-                    self.mars.clear_session_cache_locked()
+                // Keep `phase` a strict leaf lock: clear `session_cache` and
+                // publish the lock-free mux stop gate after `with_rearm_allowed`
+                // releases `phase` (still under `lifecycle`).
+                let (detached, abort_mux) = if retired {
+                    let cached = self.mars.clear_session_cache_locked();
+                    let mux = self.mars.clone_multiplexer_and_request_abort_locked();
+                    (cached, Some(mux))
                 } else {
-                    Vec::new()
+                    (Vec::new(), None)
                 };
-                (rearmed, retired, detached)
+                (rearmed, retired, detached, abort_mux)
             };
+            if let Some(mux) = abort_mux {
+                mux.abort();
+            }
             drop(detached);
             if rearmed {
                 self.mars.reset_notify.notify_waiters();
@@ -2112,6 +2191,19 @@ impl MarsSessionCache {
             capacity: _,
         } = self;
         std::mem::take(sessions)
+    }
+
+    #[cfg(test)]
+    pub(super) fn iter_sids_for_test(&self) -> impl Iterator<Item = u16> + '_ {
+        self.sessions.iter().map(|entry| match entry {
+            CachedMarsSession::Client(c) => c
+                .transport
+                .as_network()
+                .unwrap()
+                .smp_session_for_test()
+                .sid(),
+            CachedMarsSession::Transport(t) => t.smp_session_for_test().sid(),
+        })
     }
 
     pub(super) fn len(&self) -> usize {

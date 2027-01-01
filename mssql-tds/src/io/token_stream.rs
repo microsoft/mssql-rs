@@ -161,7 +161,6 @@ impl RowPauseState {
         &self.metadata.columns
     }
 
-    /// True when zero non-NULL wire columns remain from `next_col` through the
     /// Returns the smallest column index from which zero wire payload bytes
     /// remain for this row: `columns.len()` for ordinary `ROW`, or for `NBCROW`
     /// the index just past the last non-NULL column in the bitmap (`0` for a

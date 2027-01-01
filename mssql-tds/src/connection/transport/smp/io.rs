@@ -609,6 +609,15 @@ pub(crate) enum InlineRead {
 }
 
 fn record_inline_fatal(io: &mut SmpIo, shared: &SmpShared, failure: FatalSmpError) {
+    // We already own `SmpIo` exclusively: stop further inline reads/dispatch
+    // and finalize `!io.rx.is_empty()` immediately so a bare transport or child
+    // checked in after clean inline EOF (before the driver polls) observes
+    // `terminal_rx_finalized_clean() == true` and preserves `BrokenIdle`.
+    io.stopped = true;
+    if !io.rx.is_empty() {
+        shared.note_truncated_rx_on_failure();
+    }
+    shared.note_terminal_rx_finalized();
     shared.stage_fatal_failure(failure.clone());
     io.fatal.get_or_insert(failure);
 }
@@ -977,6 +986,7 @@ pub(crate) struct WriteGate<'a> {
 /// With `gate.require_drained`, a session holding received payload bytes,
 /// queued or still in the read buffer, is not written before any credit is
 /// reserved (see [`holds_payload_for`] for what passes unseen).
+#[cfg(test)]
 pub(crate) fn write_inline(
     cell: &Weak<SmpReadCell>,
     shared: &SmpShared,
@@ -984,6 +994,22 @@ pub(crate) fn write_inline(
     entry: &SmpSessionEntry,
     payload: &[u8],
     gate: WriteGate<'_>,
+) -> InlineWrite {
+    write_inline_with_commit(cell, shared, driver, entry, payload, gate, || {})
+}
+
+/// As [`write_inline`], invoking `on_committed` once `core.stamp_data` commits
+/// the frame and strictly *before* [`write_frame_held`] submits any byte to
+/// the physical stream, so a concurrent `ResetCarrierGuard::drop` during a
+/// paused inline write/flush always observes `dispatched == true`.
+pub(crate) fn write_inline_with_commit(
+    cell: &Weak<SmpReadCell>,
+    shared: &SmpShared,
+    driver: &Waker,
+    entry: &SmpSessionEntry,
+    payload: &[u8],
+    gate: WriteGate<'_>,
+    mut on_committed: impl FnMut(),
 ) -> InlineWrite {
     let WriteGate {
         deadline,
@@ -1033,6 +1059,10 @@ pub(crate) fn write_inline(
             Err(_) => return InlineWrite::NotNow,
         }
     };
+    // Publish dispatch commitment strictly BEFORE any byte reaches `poll_write`
+    // or `poll_flush` so concurrent reverse `ResetCarrierGuard::drop` cannot
+    // observe `dispatched == false` and hand out a duplicate reset!
+    on_committed();
     trace!(
         sid = header.sid,
         seq = header.seqnum,
@@ -1296,6 +1326,10 @@ impl FramePayload<'_> {
             Self::Taken(bytes) => bytes.len(),
         }
     }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 /// Hands one inbound frame to its session. Returns whether it was a `DATA`
@@ -1333,8 +1367,22 @@ pub(crate) fn dispatch_frame(
         ))
     })?;
 
+    #[cfg(test)]
+    entry.run_before_dispatch_core_lock();
     let outcome = {
         let mut core = entry.core.lock().unwrap_or_else(PoisonError::into_inner);
+        if shared.is_dead() {
+            // Physical abort/death landed after `io.rx` advanced/split this
+            // frame: never push post-death `DATA` into `recv_queue` (preventing
+            // payload delivery after a terminal error!), and preserve non-empty
+            // payload evidence via `truncated_rx_on_failure` + bumped payload
+            // epoch so `BrokenIdle` and clean-refusal tracking cannot lose it.
+            if header.flags == SmpFlags::Data && !payload.is_empty() {
+                shared.note_truncated_rx_on_failure();
+                core.note_post_death_rx_payload();
+            }
+            return Ok(false);
+        }
         let outcome = match header.flags {
             SmpFlags::Data => match payload {
                 FramePayload::Buffered(bytes) => core.on_recv_data(&header, bytes)?,

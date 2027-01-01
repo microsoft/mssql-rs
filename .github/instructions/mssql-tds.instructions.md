@@ -428,40 +428,59 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   and late `request_retire` on `BrokenIdle` immediately invalidates `awaits_recovery()` /
   promotes `BrokenIdle -> BrokenUnrecoverable`) and flip a callback-free `failure_pending`
   stop gate *before* `io.stream.abort()`, before cell unlock on every terminal arm (`Failed`,
-  `ShutDown`, `SmpDriver::drop`), and immediately when inline read/write sets `io.fatal` (keeping
-  `io.fatal` ahead of `abort` in `poll_io` and gating external `open_session`, `send`/enqueue/
-  inline write-and-flush loops, `probe_arrived`, `see_arrived`, and `SmpSession::is_dead` on
-  `is_stopping_or_dead()` so staged errors reject new operations immediately while already-queued
-  frames stay consumable and empty-queue readers await driver publication so `mux.is_dead()` and
-  `on_physical_failure` hold once `recv_data` returns `Err`), claim `terminal_hook_deferred`, set `io.stopped = true`,
-  snapshot `!io.rx().is_empty()`, and set `terminal_rx_finalized` strictly *under exclusive `SmpIo`
-  ownership* (never swapping `deferred` unlocked on a stale pre-unlock snapshot and never
-  bypassing `SmpIoGuard` with a raw guard in `SmpDriver::drop`), run the `ReleaseNotice` /
-  `task_wanted` driver-wake handshake after *every* non-driver cell unlock (including
-  `publish_terminal_hook`), recheck shared abort/death inside `SmpDriver::poll_loop` *after*
-  acquiring `SmpReadCell`, at the top of `WriteState::Idle` (before graceful FIN fan-out,
-  `poll_shutdown`, or command dequeue), inside FIN fan-out and every `stamp_cmd` arm
-  (`SYN`/`DATA`/`ACK`/`FIN`) *under `entry.core.lock()`* (preserving `dirty_refusal` /
-  `was_refused_dirty()` on aborted tracked starts), unconditionally in `start_batch` (even when
-  `coalesce_writes()` is false), and before every `poll_write`, `poll_flush`, and `poll_shutdown`
-  (both driver and inline `write_frame_held`), pass a caller-owned `&mut DeferredFailureHook` sink
-  declared *before* outer `MarsConnection` locks (`lifecycle`, `session_cache`) directly into
-  `SmpIoGuard` so even a panic unwind inside `poll_read` or inner cache probes deposits the
-  claimed hook and fires `on_physical_transport_failure` strictly *after* outer locks drop without
-  self-deadlock, track `synced_dequeue_epoch` on `MarsClientDisposition` against atomic
-  `(recv_payload_epoch, recv_queue)` snapshots under `entry.core` so reverse-order
-  `ResetCarrierGuard::drop` defers re-arm to child disposal across any dequeue-to-mirror gap, and
-  preserve failure-time disqualifiers (`active_requests > 0`, `ResetPhase::InFlight` including
-  deferred `finish_disposal_and_rearm` / `finish_invalidation_and_rearm` while keeping `phase` a
-  strict leaf lock, active `txn_state`, non-recoverable `shared_recovery`) whenever
-  `mux.is_stopping_or_dead() || mux.peer_eof_observed()` is already true while
+  `ShutDown`, `SmpDriver::drop`), and immediately when inline read/write sets `io.fatal`
+  (finalizing `io.stopped = true`, `!io.rx.is_empty()`, and `terminal_rx_finalized` right inside
+  `record_inline_fatal` under held `SmpIo`, keeping `io.fatal` ahead of `abort` in `poll_io`,
+  setting `peer_eof_observed` at both polled EOF and shutdown-drain EOF and folding it into
+  `is_stopping_or_dead()` while stopping `poll_next_cmd`/`try_next_cmd` at `eof_grace_cmds == 0`
+  and still draining all commands in `drain_remaining_cmds`, gating external `open_session`,
+  `send`/enqueue/inline write-and-flush loops, `probe_arrived`, `see_arrived`, and
+  `SmpSession::is_dead` on `is_stopping_or_dead()` so staged errors and peer EOF reject new
+  operations immediately while already-queued frames stay consumable and empty-queue readers on
+  inline `io.fatal` await `SmpDriver`'s publication turn — noting that `request_abort` in driver
+  teardown makes `mux.is_dead()` true ahead of `publish` — keeping `request_retire()` lock-free
+  for `Drop` while linearizing `stage_fatal_failure`, `mark_dead_with_cell`, and `dead_error`
+  under `fatal_error`'s mutex + `SeqCst` `dead`/`retire_requested`, publishing reset dispatch
+  commitment `on_enqueued` strictly before `write_frame_held` and before unlocking `entry.core`,
+  and rechecking `shared.is_dead()` under `entry.core` in `dispatch_frame` so post-death frames
+  never enter `recv_queue` and always preserve `truncated_rx_on_failure` + `recv_payload_epoch`),
+  claim `terminal_hook_deferred`, set `io.stopped = true`, snapshot `!io.rx().is_empty()`, and
+  set `terminal_rx_finalized` strictly *under exclusive `SmpIo` ownership* (never swapping
+  `deferred` unlocked on a stale pre-unlock snapshot and never bypassing `SmpIoGuard` with a raw
+  guard in `SmpDriver::drop`), run the `ReleaseNotice` / `task_wanted` driver-wake handshake after
+  *every* non-driver cell unlock (including `publish_terminal_hook`), recheck shared abort/death
+  inside `SmpDriver::poll_loop` *after* acquiring `SmpReadCell`, at the top of `WriteState::Idle`
+  (before graceful FIN fan-out, `poll_shutdown`, or command dequeue), inside FIN fan-out and every
+  `stamp_cmd` arm (`SYN`/`DATA`/`ACK`/`FIN`) *under `entry.core.lock()`* (preserving
+  `dirty_refusal` / `was_refused_dirty()` including same-SID `io.rx` prefix parity across
+  `stamp_cmd`, `poll_teardown_cmds`, and `drain_remaining_cmds` via `terminal_rx`), unconditionally
+  in `start_batch` (even when `coalesce_writes()` is false), and before every `poll_write`,
+  `poll_flush`, and `poll_shutdown` (both driver and inline `write_frame_held`), pass a
+  caller-owned `&mut DeferredFailureHook` sink declared *before* outer `MarsConnection` locks
+  (`lifecycle`, `session_cache`) directly into `SmpIoGuard` (and into shared under-`lifecycle`
+  reconciliation for both `finish_cache_push` and `checkout_cached_or_open` stale pops) so even a
+  panic unwind inside `poll_read` or inner cache probes deposits the claimed hook and fires
+  `on_physical_transport_failure` strictly *after* outer locks drop without self-deadlock, route
+  every `MarsConnection` lifecycle reader through one `effective_lifecycle_locked` helper for late
+  `request_retire`, track `synced_dequeue_epoch` + `scanner_sync_gen` on `MarsClientDisposition`
+  against atomic `(recv_payload_epoch, recv_queue)` snapshots under `entry.core` so reverse-order
+  `ResetCarrierGuard::drop` checks confirmed fatal/positive `io.rx` first, defers re-arm to child
+  disposal across dequeue-to-mirror gaps (honoring `DisposalStage::Done` when child finishes first),
+  and revalidates `fatal_inbound` + `scanner_sync_gen` inside `with_rearm_allowed` under
+  `lifecycle -> phase`, and preserve failure-time disqualifiers (`active_requests > 0`,
+  `ResetPhase::InFlight` including deferred `finish_disposal_and_rearm` /
+  `finish_invalidation_and_rearm` while keeping `phase` a strict leaf lock, active `txn_state`,
+  non-recoverable `shared_recovery`) whenever `mux.is_stopping_or_dead()` is already true while
   `lifecycle == Live`); maintain one continuous byte-0-aligned incremental fatal scanner gated on
   `TransportIo::Smp` (checking `TransportIo::Smp` first before touching `RowPauseState` or
   `NBCROW` bitmaps so non-MARS transports avoid row-end scanning, caching `active_row_wire_end_col`
-  once per row — including `RowReadResult::PlpPaused` fresh-row starts — and `rearm_frontier_pos`
-  per packet plus preserving `prefix_dropped` across coalesced EOM read-ahead packets on
-  `SmpTransportIo` so mixed streams such as leading-NULL `NBCROW`s and packed `DONE + COLMETADATA`
-  runs stay O(N) alongside homogeneous controls without `O(N^2)` rescanning, recognizing EOM `DONE_SRVERROR`, non-terminal `DONE_SRVERROR`, and
+  once per row — including `RowReadResult::PlpPaused` fresh-row starts — preserving
+  `prefix_dropped` across coalesced EOM read-ahead packets, calling `mark_connection_broken()`
+  immediately on every fatal `rearm` match as well as parsed fatal tokens, and re-arming strictly
+  after non-scanner-walked tokens and row completions — never after scanner-walked control tokens
+  like `DONE`/`INFO`/`ERROR` — so buffer compaction never stales offsets and mixed streams such as
+  leading-NULL `NBCROW`s and single- or multi-packet packed `DONE + COLMETADATA` runs stay O(N)
+  alongside homogeneous controls without `O(N^2)` rescanning, recognizing EOM `DONE_SRVERROR`, non-terminal `DONE_SRVERROR`, and
   structurally valid message-prefix class-20+ `ERROR` per `MS-TDS 2.2.7.10` across chunk splits,
   multi-RPC prefixes such as `RETURNSTATUS` `0x79`, `ENVCHANGE 0x0F` `PromoteTransaction` external
   `L_VARBYTE` framing per `MS-TDS 2.2.7.9`, buffer compactions, `ENVCHANGE 18` acknowledgements,

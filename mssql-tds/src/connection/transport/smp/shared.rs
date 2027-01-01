@@ -169,6 +169,8 @@ pub(crate) struct SmpSessionEntry {
     tracked_send: Arc<AtomicU64>,
     #[cfg(test)]
     before_state_lock: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    before_dispatch_core_lock: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl std::fmt::Debug for SmpSessionEntry {
@@ -195,6 +197,28 @@ impl SmpSessionEntry {
             tracked_send: Arc::new(AtomicU64::new(TRACKED_SEND_NONE)),
             #[cfg(test)]
             before_state_lock: Mutex::new(None),
+            #[cfg(test)]
+            before_dispatch_core_lock: Mutex::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_before_dispatch_core_lock(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .before_dispatch_core_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_before_dispatch_core_lock(&self) {
+        let hook = self
+            .before_dispatch_core_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(hook) = hook {
+            hook();
         }
     }
 
@@ -790,19 +814,11 @@ impl SmpShared {
     /// runs on the driver task or on the releasing [`super::io::SmpReadCell`]
     /// holder if terminal publication is deferred across contention.
     pub(crate) fn request_retire(&self) {
-        self.retire_requested.store(true, Ordering::Release);
-        // Upgrade a merely-staged (`!dead`) physical error to `Retired` so
-        // waiters observe `Retired` in parity with publication while leaving
-        // an already-published (`dead`) error untouched for late retirement.
-        if !self.dead.load(Ordering::Acquire) {
-            let mut slot = self
-                .fatal_error
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if !self.dead.load(Ordering::Acquire) && slot.is_some() {
-                *slot = Some(FatalSmpError::Retired(RETIRED_MESSAGE.to_string()));
-            }
-        }
+        // Lock-free (safe from any `Drop`): `stage_fatal_failure`,
+        // `mark_dead_with_cell`, and `dead_error` all synchronize `fatal_error`
+        // and `dead` under `fatal_error`'s mutex while rechecking `SeqCst`
+        // `retire_requested` so pre-publication retirement always wins.
+        self.retire_requested.store(true, Ordering::SeqCst);
         self.request_abort();
     }
 
@@ -817,22 +833,26 @@ impl SmpShared {
         self.retire_requested.load(Ordering::Acquire)
     }
 
-    /// Stages the original physical failure error (first writer wins, preserving
-    /// `Io(ErrorKind)` / `Protocol` over any later generic `Closed` from a
-    /// concurrent `mux.abort()`) and flips the callback-free `failure_pending`
-    /// stop gate immediately — before `io.stream.abort()`, before cell unlock,
-    /// and before driver publication — so `MarsConnection` never clears active
-    /// disqualifiers and concurrent session reads observe the original error.
+    /// Stages the original physical failure error (first writer wins for plain
+    /// abort, preserving `Io(ErrorKind)` / `Protocol` over generic `Closed`,
+    /// while pre-publication `request_retire` always wins under the same
+    /// `fatal_error` mutex) and flips the callback-free `failure_pending` stop
+    /// gate immediately — before `io.stream.abort()`, before cell unlock, and
+    /// before driver publication.
     pub(crate) fn stage_fatal_failure(&self, error: FatalSmpError) {
-        let error = if self.retire_requested() {
-            FatalSmpError::Retired(RETIRED_MESSAGE.to_string())
-        } else {
-            error
-        };
-        self.fatal_error
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get_or_insert(error);
+        {
+            let mut slot = self
+                .fatal_error
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !self.dead.load(Ordering::SeqCst) {
+                if self.retire_requested.load(Ordering::SeqCst) {
+                    *slot = Some(FatalSmpError::Retired(RETIRED_MESSAGE.to_string()));
+                } else {
+                    slot.get_or_insert(error);
+                }
+            }
+        }
         self.failure_pending.store(true, Ordering::Release);
     }
 
@@ -874,17 +894,24 @@ impl SmpShared {
         self.dead.load(Ordering::Acquire) || self.abort_requested.load(Ordering::Acquire)
     }
 
-    /// True once the multiplexer is dead, aborting, or has an unpublished inline
-    /// `io.fatal` waiting for the driver to publish it.
+    /// True once the multiplexer is dead, aborting, has an unpublished inline
+    /// `io.fatal` waiting for driver publication, or observed peer EOF (`Ok(0)`).
     pub(crate) fn is_stopping_or_dead(&self) -> bool {
-        self.is_dead() || self.is_failure_pending()
+        self.is_dead() || self.is_failure_pending() || self.peer_eof_observed()
     }
 
     pub(crate) fn dead_error(&self) -> Error {
-        self.fatal_error
+        let slot = self
+            .fatal_error
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
+            .unwrap_or_else(PoisonError::into_inner);
+        // Before publication (`!dead`), an explicit lock-free `request_retire`
+        // takes precedence over any staged physical error. Once published
+        // (`dead == true`), `slot` holds the immutable published error.
+        if !self.dead.load(Ordering::SeqCst) && self.retire_requested.load(Ordering::SeqCst) {
+            return FatalSmpError::Retired(RETIRED_MESSAGE.to_string()).to_tds_error();
+        }
+        slot.as_ref()
             .map(FatalSmpError::to_tds_error)
             .unwrap_or_else(|| {
                 Error::ConnectionClosed("SMP transport connection is closed".to_string())
@@ -947,24 +974,22 @@ impl SmpShared {
         error: FatalSmpError,
         cell: Option<&crate::connection::transport::smp::io::SmpReadCell>,
     ) {
-        let error = if self.retire_requested() {
-            FatalSmpError::Retired(RETIRED_MESSAGE.to_string())
-        } else {
-            error
-        };
-        {
+        let was_dead = {
             let mut slot = self
                 .fatal_error
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if matches!(error, FatalSmpError::Retired(_)) && !self.dead.load(Ordering::Acquire) {
-                *slot = Some(error);
-            } else {
-                slot.get_or_insert(error);
+            let was_dead = self.dead.load(Ordering::SeqCst);
+            if !was_dead {
+                if self.retire_requested.load(Ordering::SeqCst) {
+                    *slot = Some(FatalSmpError::Retired(RETIRED_MESSAGE.to_string()));
+                } else {
+                    slot.get_or_insert(error);
+                }
+                self.dead.store(true, Ordering::SeqCst);
             }
-        }
-
-        let was_dead = self.dead.swap(true, Ordering::AcqRel);
+            was_dead
+        };
         if !was_dead {
             match cell {
                 None => self.fire_physical_failure_hook(),

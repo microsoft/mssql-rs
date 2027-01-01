@@ -189,6 +189,10 @@ pub(crate) struct SmpDriver {
     /// publishes why.
     orphaned_done: Vec<oneshot::Sender<TdsResult<()>>>,
     /// How the task ended was published; see `Drop`.
+    /// Residual undispatched bytes captured from `io.rx` at terminal failure
+    /// finalization (empty in the common case) so `drain_remaining_cmds`
+    /// preserves same-SID `io.rx` prefix dirty-refusal parity with `stamp_cmd`.
+    terminal_rx: Vec<u8>,
     published: bool,
 }
 
@@ -212,6 +216,7 @@ impl SmpDriver {
             armed_deadline: None,
             terminal: None,
             orphaned_done: Vec::new(),
+            terminal_rx: Vec::new(),
             published: false,
         }
     }
@@ -244,6 +249,7 @@ impl SmpDriver {
         if let Some(terminal) = &mut self.terminal {
             io.stopped = true;
             if !io.rx().is_empty() {
+                self.terminal_rx = io.rx().to_vec();
                 self.shared.note_truncated_rx_on_failure();
             }
             self.shared.note_terminal_rx_finalized();
@@ -328,7 +334,7 @@ impl SmpDriver {
         // closure so graceful teardown completes if all senders drop).
         if in_graceful_teardown {
             io.stopped = true;
-            match self.poll_teardown_cmds(cx) {
+            match self.poll_teardown_cmds(cx, io.rx()) {
                 LoopStep::Done => return false,
                 LoopStep::Pending => {}
                 LoopStep::BudgetReached => need_self_wake = true,
@@ -726,6 +732,12 @@ impl SmpDriver {
         if let Some(cmd) = self.pop_staged_cmd() {
             return Poll::Ready(Some(cmd));
         }
+        // Once peer EOF has been observed and the pre-EOF grace snapshot has
+        // been drained, stop dequeuing any further commands so post-EOF work
+        // never hits the wire before `poll_reads` publishes EOF.
+        if self.peer_read_eof && self.eof_grace_cmds == 0 {
+            return Poll::Pending;
+        }
         let polled = self.cmd_rx.poll_recv(cx);
         if matches!(polled, Poll::Ready(Some(_))) {
             self.eof_grace_cmds = self.eof_grace_cmds.saturating_sub(1);
@@ -736,6 +748,9 @@ impl SmpDriver {
     fn try_next_cmd(&mut self) -> Option<SmpDriverCmd> {
         if let Some(cmd) = self.pop_staged_cmd() {
             return Some(cmd);
+        }
+        if self.peer_read_eof && self.eof_grace_cmds == 0 {
+            return None;
         }
         let cmd = self.cmd_rx.try_recv().ok()?;
         self.eof_grace_cmds = self.eof_grace_cmds.saturating_sub(1);
@@ -795,7 +810,7 @@ impl SmpDriver {
     /// waiters, any other trailing command is rejected as closed (releasing its
     /// [`SendCreditGuard`]), and channel closure (`None`) is ignored so graceful
     /// teardown completes even after all senders drop.
-    fn poll_teardown_cmds(&mut self, cx: &mut Context<'_>) -> LoopStep {
+    fn poll_teardown_cmds(&mut self, cx: &mut Context<'_>, rx: &[u8]) -> LoopStep {
         let mut drained = 0usize;
         while drained < MAX_FRAMES_PER_POLL {
             let cmd = match self.poll_next_cmd(cx) {
@@ -822,7 +837,7 @@ impl SmpDriver {
                 } => {
                     if let Some(generation) = stamp_track {
                         let core = entry.core.lock().unwrap_or_else(PoisonError::into_inner);
-                        if core.tracked_send_saw_payload() {
+                        if core.tracked_send_saw_payload() || holds_payload_for(rx, entry.sid) {
                             entry.finish_tracked_send_dirty(generation);
                         } else {
                             entry.finish_tracked_send(generation, true);
@@ -1106,6 +1121,7 @@ impl SmpDriver {
             match poll_read_rx(io, cx) {
                 Poll::Ready(Ok(0)) => {
                     self.peer_read_eof = true;
+                    self.shared.note_peer_eof_observed();
                     return LoopStep::Pending;
                 }
                 Poll::Ready(Ok(_)) => {
@@ -1336,7 +1352,10 @@ impl SmpDriver {
     /// unstamped `SYN` registrations, and waiters fail cleanly immediately
     /// rather than lingering until receiver drop.
     fn drain_remaining_cmds(&mut self) {
-        while let Some(cmd) = self.try_next_cmd() {
+        while let Some(cmd) = self
+            .pop_staged_cmd()
+            .or_else(|| self.cmd_rx.try_recv().ok())
+        {
             self.shared.cmd_taken();
             match cmd {
                 SmpDriverCmd::Data {
@@ -1347,7 +1366,9 @@ impl SmpDriver {
                 } => {
                     if let Some(generation) = stamp_track {
                         let core = entry.core.lock().unwrap_or_else(PoisonError::into_inner);
-                        if core.tracked_send_saw_payload() {
+                        if core.tracked_send_saw_payload()
+                            || holds_payload_for(&self.terminal_rx, entry.sid)
+                        {
                             entry.finish_tracked_send_dirty(generation);
                         } else {
                             entry.finish_tracked_send(generation, true);
@@ -1395,6 +1416,7 @@ impl Drop for SmpDriver {
             if let Some(mut io) = self.cell.try_lock_io() {
                 io.stopped = true;
                 if !io.rx().is_empty() {
+                    self.terminal_rx = io.rx().to_vec();
                     self.shared.note_truncated_rx_on_failure();
                 }
                 self.shared.note_terminal_rx_finalized();
@@ -5056,15 +5078,39 @@ mod tests {
         assert!(drv3.poll_loop(&mut cx).is_pending());
         assert_eq!(l3.lock().unwrap().abort_calls, 0);
 
-        // Producer keeps queuing 10 MORE SYNs after EOF arrived!
-        let _after_eof: Vec<_> = (0..10)
-            .map(|_| open_session(&sh3, &tx3, INITIAL_SMP_WINDOW))
-            .collect();
+        // Producer keeps queuing 10 MORE raw FIN commands (simulating an in-flight
+        // sender already past `open_session_entry`'s `peer_eof_observed` gate)
+        // after EOF arrived!
+        for entry in &_initial {
+            assert!(send_cmd(
+                &sh3,
+                &tx3,
+                SmpDriverCmd::Fin {
+                    entry: Arc::clone(entry),
+                    done_tx: oneshot::channel().0,
+                }
+            ));
+        }
+        // Public `open_session_entry` itself refuses new opens immediately!
+        assert!(
+            sh3.open_session_entry(
+                SmpRecvWindow::from(INITIAL_SMP_WINDOW),
+                Arc::new(SmpRecvGrowthPool::new(0)),
+                |_| true,
+            )
+            .is_err()
+        );
 
-        // Poll 2 drains 8 commands (>= eof_grace_cmds = 2), leaving `cmd_rx` STILL
-        // non-empty (4 commands left) -> must abort on EOF immediately anyway!
+        // Poll 2 drains ONLY the 2 pre-EOF SYNs (`eof_grace_cmds = 2`) and
+        // stops dequeuing before any post-EOF DATA hits the wire -> aborts on
+        // EOF with strictly 10 SYNs written (zero `"post-eof"` bytes)!
         assert!(drv3.poll_loop(&mut cx).is_ready());
         assert_eq!(l3.lock().unwrap().abort_calls, 1);
+        assert_eq!(
+            l3.lock().unwrap().written.len(),
+            10 * SMP_HEADER_SIZE,
+            "post-EOF DATA commands must never be dequeued or written to the wire"
+        );
         assert!(matches!(
             sh3.dead_error(),
             Error::ConnectionClosed(m) if m == "Connection closed by server while reading SMP header"

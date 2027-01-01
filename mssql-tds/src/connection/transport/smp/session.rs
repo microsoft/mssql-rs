@@ -349,6 +349,14 @@ impl SmpSessionCore {
         self.recv_payload_epoch
     }
 
+    /// Bumps `recv_payload_epoch` when a non-empty inbound `DATA` frame is
+    /// discarded under `entry.core` because physical transport death arrived
+    /// mid-dispatch, keeping `tracked_send_saw_payload()` dirty for any queued
+    /// tracked start.
+    pub(crate) fn note_post_death_rx_payload(&mut self) {
+        self.recv_payload_epoch = self.recv_payload_epoch.wrapping_add(1);
+    }
+
     /// Captures the current [`Self::recv_payload_epoch`] for a newly queued
     /// tracked request start.
     pub(crate) fn note_tracked_send_epoch(&mut self) {

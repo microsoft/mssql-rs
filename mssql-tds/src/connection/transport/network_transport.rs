@@ -3611,7 +3611,15 @@ impl NetworkTransport {
         if length >= 3 {
             self.note_smp_buffered_control_token(&head);
         }
-        self.rearm_smp_fatal_scanner_at_token_boundary();
+        // Only non-scanner-walked tokens can sit at an `Inactive` boundary;
+        // buffered DONE/control tokens are already walked natively by
+        // `UnframedTdsServerErrorScanner::feed_prefix`.
+        if !matches!(
+            token_type_byte,
+            0xFD..=0xFF | 0xAA | 0xAB | 0x79 | 0xA9 | 0xAD | 0xED | 0xE4 | 0xA4 | 0xA5 | 0x78
+        ) {
+            self.rearm_smp_fatal_scanner_at_token_boundary();
+        }
         Ok(())
     }
 
@@ -3962,7 +3970,6 @@ impl NetworkTransport {
                 self.note_response_done();
             }
             self.note_smp_parsed_token(&token);
-            self.rearm_smp_fatal_scanner_at_token_boundary();
             return Ok(token);
         }
         let attention_stream = self.attention_sender();
@@ -3982,7 +3989,6 @@ impl NetworkTransport {
             InterruptibleRead::Completed(result) => {
                 if let Ok(ref token) = result {
                     self.note_smp_parsed_token(token);
-                    self.rearm_smp_fatal_scanner_at_token_boundary();
                 }
                 return result;
             }
@@ -4143,7 +4149,6 @@ impl NetworkTransport {
                 match &result {
                     Ok(RowReadResult::Token(token)) => {
                         self.note_smp_parsed_token(token);
-                        self.rearm_smp_fatal_scanner_at_token_boundary();
                     }
                     Ok(RowReadResult::RowWritten) => {
                         self.rearm_smp_fatal_scanner_at_token_boundary();
@@ -4220,7 +4225,6 @@ impl NetworkTransport {
                 match &result {
                     Ok(RowHeader::Token(token)) => {
                         self.note_smp_parsed_token(token);
-                        self.rearm_smp_fatal_scanner_at_token_boundary();
                     }
                     Ok(RowHeader::Positioned(pause_state)) => {
                         self.note_smp_row_started(pause_state);
@@ -4295,7 +4299,6 @@ impl NetworkTransport {
                 match &result {
                     Ok(RowReadResult::Token(token)) => {
                         self.note_smp_parsed_token(token);
-                        self.rearm_smp_fatal_scanner_at_token_boundary();
                     }
                     Ok(RowReadResult::RowWritten) => {
                         self.rearm_smp_fatal_scanner_at_token_boundary();

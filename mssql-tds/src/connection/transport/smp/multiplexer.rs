@@ -16,7 +16,7 @@ use crate::connection::transport::smp::driver::{SmpDriver, SmpDriverCmd};
 use crate::connection::transport::smp::header::SMP_HEADER_SIZE;
 use crate::connection::transport::smp::io::{
     InlineRead, InlineWrite, MAX_INLINE_FRAMES, SmpReadCell, WriteGate, read_inline,
-    write_ack_inline, write_inline,
+    write_ack_inline,
 };
 use crate::connection::transport::smp::session::{
     SmpRecvGrowthPool, SmpRecvWindow, SmpSessionCore, SmpSessionState,
@@ -120,14 +120,16 @@ impl SmpMultiplexer {
         entry: &SmpSessionEntry,
         payload: &[u8],
         gate: WriteGate<'_>,
+        on_committed: impl FnMut(),
     ) -> InlineWrite {
-        write_inline(
+        super::io::write_inline_with_commit(
             &self.io,
             &self.shared,
             &self.driver_waker,
             entry,
             payload,
             gate,
+            on_committed,
         )
     }
 
@@ -648,6 +650,14 @@ impl SmpSession {
         self.entry.set_before_state_lock(hook);
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_before_dispatch_core_lock_for_test(
+        &self,
+        hook: impl FnOnce() + Send + 'static,
+    ) {
+        self.entry.set_before_dispatch_core_lock(hook);
+    }
+
     /// Inspects queued inbound `DATA` payloads when the peer has already closed
     /// this session (`FinReceived`). Returns `None` in every other state.
     pub(crate) fn inspect_fin_recv_queue<R>(
@@ -792,13 +802,15 @@ impl SmpSession {
                 tokio::task::coop::consume_budget().await;
             }
 
-            // Written on this thread when nothing else writes ([`write_inline`]).
+            // Written on this thread when nothing else writes ([`write_inline_with_commit`]).
             if inline || promote {
-                match self.mux.write_inline(&self.entry, payload, gate) {
+                match self
+                    .mux
+                    .write_inline(&self.entry, payload, gate, || on_enqueued(None))
+                {
                     InlineWrite::Written => {
                         #[cfg(test)]
                         self.mux.shared.note_data_frame(true);
-                        on_enqueued(None);
                         // As for a queued frame found written, cancellation wins.
                         if await_write && cancel.is_some_and(|c| c.cancel_token.is_cancelled()) {
                             return Err(Error::OperationCancelledError(
@@ -810,7 +822,6 @@ impl SmpSession {
                     InlineWrite::HandedOver(done_rx) => {
                         #[cfg(test)]
                         self.mux.shared.note_data_frame(true);
-                        on_enqueued(None);
                         if !await_write {
                             return Ok(waited_for_peer);
                         }
@@ -1023,10 +1034,13 @@ impl SmpSession {
             drop(core);
             return Err(self.mux.dead_error());
         }
+        // Publish `dispatched = true` + `stamp_track` strictly BEFORE releasing
+        // `entry.core` so `SmpDriver::stamp_cmd` cannot stamp or write byte 0
+        // ahead of a concurrent `ResetCarrierGuard::drop`.
+        on_enqueued(stamp_track);
         drop(core);
         #[cfg(test)]
         self.mux.shared.note_data_frame(false);
-        on_enqueued(stamp_track);
         Ok(Enqueued::Committed(done_rx))
     }
 
