@@ -718,6 +718,33 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   dirty-`A` prefix-during-`shared_env` and replacing-`B` fatal/prefix/class-16; parked-runtime
   `task_wanted` free-cell post-wait check without a runtime turn; and `await_write = false` across
   inline, handed-over, and queued callbacks crossing expiry, falsifying every guard independently.
+- Restrict clean-verifier cache eviction strictly to entries explicitly marked by an earlier
+  already-invalidated re-deferral (`redefer_evict_epochs`), monotonically revalidating RX then
+  epochs before discarding (routing fresh frames back into locked reconciliation and never
+  detaching an unscanned entry on a first-pass clean verifier); scan queued data and active
+  transactions *before* re-deferring on an occupied cell so conclusive fatal or active-txn evidence
+  retires immediately while the second hold is still active; preserve exact epoch baselines on
+  every outgoing `Drop` entry (including initially clean evictees) and revalidate all `Drop`
+  entries after any replacement `shared_env` wait before exposing `Done` or unlocking `lifecycle`;
+  install the same versioned exact-instance `pending_rx` fence and unlocked verifier on
+  unscannable raw admissions as on client pushes; wake both idle and reset waiters when retiring
+  lifecycle on an already-stopping graceful shutdown (`RetireWithoutAbort`) without calling
+  `mux.abort()`, as well as on carrier-guard final-recheck retirement when a held stream cell defers
+  the physical failure hook; and retry inconclusive (`Some(None)`) pre-probes via the direct non-I/O probe
+  under `lifecycle` so free cells with `task_wanted = true` never falsely retire dirty raw
+  check-ins or cache evictions. *Audit question:* can a first-pass clean verifier detach a freshly
+  dirty entry without invalidation, can a second cell hold delay retiring an already-queued fatal
+  or active-txn frame, can a replacement's `shared_env` wait leave an evicted clean entry
+  unrevalidated, can an unscannable raw admission stay unfenced behind a prefix, can
+  already-stopping lifecycle retirement strand idle/reset waiters, or can a pre-collected
+  `task_wanted` `None` probe bypass direct probing under `lifecycle`? *Required test shape:*
+  `set_before_state_lock_for_test` on clean cached `A` (no-txn `+1` vs active-txn retirement),
+  checking death/empty-cache/sibling refusal *before* dropping a second cell hold on fatal and
+  active-txn queued data, raw/client replacement `B` `shared_env` wait with `ERROR(20)` and 8-byte
+  prefix on clean evicted `A` vs stable control, held-prefix vs held-empty raw `B` behind `FIN`
+  `A`, parked `wait_until_idle` and admission during wedged graceful `poll_shutdown` waking before
+  unwedge while preserving the shutdown error, and parked-runtime `task_wanted` before dirty raw
+  check-in and cache eviction, falsifying every guard independently.
   *Audit question:* can a guard release a reset barrier while disposal/invalidation is `InProgress`
   (including during `checkin_client` classification, while waiting on `lifecycle`, or between the
   `phase` check and `Armed` write, or violating the strict `phase` leaf-lock invariant), can

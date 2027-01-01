@@ -1150,6 +1150,21 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   evicted `A` and admitted `B` under `lifecycle`; and on `await_write = false`, ask whether inline,
   handed-over, and queued paths report the same enqueue-only outcome. Require paused-clock tests
   (never live-clock growth or `thread::sleep` flush delays) and independent mutant falsification.
+- **Explicit re-deferral eviction tagging, scan-before-redefer on busy cells, all-outgoing
+  revalidation after replacement waits, raw `pending_rx` fencing, waiter wake on
+  `RetireWithoutAbort`, and direct retry of inconclusive probes.**
+  Check that a first-pass clean verifier never detaches a cached entry without locked
+  reconciliation (only discarding an already-invalidated `redefer_evict_epochs` retry after
+  verifying unchanged RX/epochs); that a verifier hitting a second occupied cell still scans
+  already-queued data and active transactions first (publishing stop/terminal before the hold
+  drops); that every outgoing `Drop` entry (including initially clean evictees) retains its exact
+  baseline and is revalidated after any replacement `shared_env` wait; that unscannable raw
+  admissions install the exact-instance `pending_rx` fence and unlocked verifier; that
+  retiring lifecycle on an already-stopping graceful shutdown (or carrier-guard final-recheck
+  retirement while a stream cell is held) wakes both idle and reset waiters without masking the
+  shutdown error; and that any pre-collected inconclusive (`Some(None)`) RX probe is
+  retried via the direct non-I/O probe under `lifecycle` so `task_wanted` on a free cell never
+  falsely retires dirty raw check-ins or evictions.
 - **A configuration knob tested alone hides its interactions.** For each new or changed
   knob, list the other knobs acting on the same response or frame path and look for a
   cross-product test asserting both effects, or a documented exclusion that fails

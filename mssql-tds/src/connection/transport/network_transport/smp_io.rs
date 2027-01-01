@@ -2341,9 +2341,32 @@ impl NetworkTransport {
     /// clean idle session for reuse.
     pub(crate) fn reset_inbound_fatal_scanner(&mut self) {
         if let Some(TransportIo::Smp(smp)) = self.stream.as_mut() {
-            smp.inbound_fatal_scanner = UnframedTdsServerErrorScanner::default();
-            smp.delivered_payload_bytes = 0;
-            smp.active_row_wire_end_col = None;
+            let SmpTransportIo {
+                session: _,
+                pending: _,
+                pending_offset: _,
+                pending_pre_stamp: _,
+                last_read_pre_stamp: _,
+                working_pre_stamp: _,
+                message_pre_stamp: _,
+                framed_pre_stamp: _,
+                on_reset_enqueued: _,
+                reset_dispatch_gate: _,
+                carrier_disposition: _,
+                refused_start_rollback: _,
+                refused_start_clean: _,
+                inbound_fatal_scanner,
+                delivered_payload_bytes,
+                active_row_wire_end_col,
+                #[cfg(test)]
+                    rearm_scan_bytes_for_test: _,
+                #[cfg(test)]
+                    wire_end_bitmap_scans_for_test: _,
+                unended_packets: _,
+            } = &mut **smp;
+            *inbound_fatal_scanner = UnframedTdsServerErrorScanner::default();
+            *delivered_payload_bytes = 0;
+            *active_row_wire_end_col = None;
         }
     }
 

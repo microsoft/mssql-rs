@@ -328,6 +328,12 @@ struct DispositionPhase {
     /// distinguishing already-reconciled non-fatal class-16 bytes (`#7`) from
     /// newly arrived post-disposal/post-cache bytes (`#5115587153`).
     reconciled_epochs: Option<(u64, u64)>,
+    /// Exact epochs of a cached entry that was already nonfatally scanned,
+    /// invalidated, and temporarily returned to `session_cache` via
+    /// `push_fenced_redefer` across a second empty-cell hold (`Round-24 #1`).
+    /// Only when `Some` may a clean verifier retry discard that entry (and only
+    /// after revalidating RX and unchanged epochs).
+    redefer_evict_epochs: Option<(u64, u64)>,
     /// True while an asynchronous `SmpReadCell::verify_rx_or_defer` check is
     /// still outstanding for this checkout (including when child disposal
     /// finished BEFORE `ResetCarrierGuard::drop` while the cell was busy,
@@ -468,6 +474,7 @@ impl MarsClientDisposition {
         let mut phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
         phase.disposal = DisposalStage::Done;
         phase.rx_verification_pending = false;
+        phase.redefer_evict_epochs = None;
         phase.rx_verifier_gen = phase.rx_verifier_gen.wrapping_add(1);
         if let Some(ep) = reconciled_epochs {
             phase.reconciled_epochs = Some(ep);
@@ -525,6 +532,7 @@ impl MarsClientDisposition {
         let mut phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
         if phase.rx_verification_pending && phase.rx_verifier_gen == expected_gen {
             phase.rx_verification_pending = false;
+            phase.redefer_evict_epochs = None;
             phase.rx_verifier_gen = phase.rx_verifier_gen.wrapping_add(1);
             true
         } else {
@@ -532,17 +540,23 @@ impl MarsClientDisposition {
         }
     }
 
-    /// Updates `phase.reconciled_epochs` monotonically without clearing
-    /// `rx_verification_pending`, used when a post-scan second empty-cell hold
-    /// forces re-deferral after non-fatal reconciliation (`Round-23 #3`).
-    pub(super) fn record_reconciled_epochs(&self, reconciled_epochs: Option<(u64, u64)>) {
-        if let Some(ep) = reconciled_epochs {
-            let mut phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
-            phase.reconciled_epochs = Some(match phase.reconciled_epochs {
-                Some(prev) => (prev.0.max(ep.0), prev.1.max(ep.1)),
-                None => ep,
-            });
-        }
+    /// Updates `phase.reconciled_epochs` monotonically and marks the entry as
+    /// already invalidated for eviction once the post-scan second empty-cell
+    /// hold drops (`Round-23 #3`, `Round-24 #1`).
+    pub(super) fn record_redefer_evict_epochs(&self, exact_epochs: (u64, u64)) {
+        let mut phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
+        phase.reconciled_epochs = Some(match phase.reconciled_epochs {
+            Some(prev) => (prev.0.max(exact_epochs.0), prev.1.max(exact_epochs.1)),
+            None => exact_epochs,
+        });
+        phase.redefer_evict_epochs = Some(exact_epochs);
+    }
+
+    pub(super) fn redefer_evict_epochs(&self) -> Option<(u64, u64)> {
+        self.phase
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .redefer_evict_epochs
     }
 
     /// Called when a deferred `SmpReadCell` RX check resolves `dirty == false`
@@ -563,6 +577,7 @@ impl MarsClientDisposition {
             return false;
         }
         phase.rx_verification_pending = false;
+        phase.redefer_evict_epochs = None;
         phase.rx_verifier_gen = phase.rx_verifier_gen.wrapping_add(1);
         if let Some(ep) = reconciled_epochs {
             phase.reconciled_epochs = Some(match phase.reconciled_epochs {
@@ -1677,7 +1692,7 @@ impl Drop for ResetCarrierGuard {
             if let Some(sess) = wake_session {
                 sess.wake_send_waiters();
             }
-            if rearmed {
+            if rearmed || retired {
                 self.mars.reset_notify.notify_waiters();
             }
             if retired {
@@ -2649,18 +2664,6 @@ impl MarsSessionCache {
         self.sessions.push(entry);
     }
 
-    /// Removes and returns the cached entry matching `sid` only when it is no
-    /// longer clean (`!is_smp_clean()`), used after a post-scan re-deferred
-    /// verifier completes cleanly so an already-invalidated entry is never
-    /// left behind for reuse (`Round-23 #3`).
-    pub(super) fn remove_if_not_clean_by_sid(&mut self, sid: u16) -> Option<CachedMarsSession> {
-        let pos = self
-            .sessions
-            .iter()
-            .position(|cached| cached.sid() == Some(sid) && !cached.is_smp_clean())?;
-        Some(self.sessions.remove(pos))
-    }
-
     /// How a session holding `growth` is taken in: a grown session replaces a
     /// cached one holding less growth (it stays on a tie), and the least recently
     /// cached session when the cache is full. Entries with pending asynchronous
@@ -2753,7 +2756,7 @@ impl MarsSessionCache {
         evicted: CachedMarsSession,
         deferred_sink: &mut crate::connection::transport::smp::DeferredFailureHook,
     ) -> CachePushOutcome {
-        let rx_probe = evicted.probe_rx_payload_into(deferred_sink);
+        let rx_probe = evicted.probe_rx_payload_direct_into(deferred_sink);
         if evicted.has_unread_fatal_error() || rx_probe == Some(Some(true)) {
             CachePushOutcome::Retire(evicted)
         } else {
