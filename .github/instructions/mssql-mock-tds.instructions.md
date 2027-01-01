@@ -344,13 +344,14 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
 - **Publish per-frame telemetry as `O(1)` deltas, and keep incremental stores coherent after a
   mid-connection `clear()` without eager pre-lock copies.** When publishing per-frame telemetry from
   a multiplexing loop to a shared store, append `O(1)` incremental deltas rather than cloning full
-  accumulated histories on every frame, and pin that publication with a socket-level test asserting
-  immediate EOF or expected response. An incremental delta publisher appending into a multi-map
-  store while a connection is active can recreate only one map after `clear()` and leave joined
-  views empty or out of sync until disconnect overwrites them; conversely, pre-building an owned
-  fallback snapshot before awaiting the store lock restores quadratic copying whenever another
-  connection or telemetry reader contends on the lock without clearing. If the store is cleared
-  while a live connection is active, does the next
+  accumulated histories on every frame. Pin that publication with a socket-level test asserting
+  immediate EOF or expected response, and that each frame adds only its own entries without
+  replacing the stored history, which a reply cannot show. An incremental delta publisher appending
+  into a multi-map store while a connection is active can recreate only one map after `clear()` and
+  leave joined views empty or out of sync until disconnect overwrites them; conversely, pre-building
+  an owned fallback snapshot before awaiting the store lock restores quadratic copying whenever
+  another connection or telemetry reader contends on the lock without clearing. If the store is
+  cleared while a live connection is active, does the next
   published event borrow the accumulated histories across the lock `.await` and build a full
   snapshot across every joined map only after acquiring the lock and seeing the entry missing?
   Publish on a live connection, test contended publication *without* `clear()` (verifying the
