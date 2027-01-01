@@ -4572,10 +4572,8 @@ async fn expired_deadline_is_rejected_without_credit_or_wire_bytes_across_inline
         b"late-direct",
         WriteGate {
             deadline: Some(expired),
-            watchdog_deadline: Some(expired),
             cancel: None,
             require_drained: false,
-            dispatch_gate: None,
         },
         true,
         false,
@@ -4598,10 +4596,8 @@ async fn expired_deadline_is_rejected_without_credit_or_wire_bytes_across_inline
         b"cancelled",
         WriteGate {
             deadline: None,
-            watchdog_deadline: None,
             cancel: Some(&cancel),
             require_drained: false,
-            dispatch_gate: None,
         },
         false,
         false,

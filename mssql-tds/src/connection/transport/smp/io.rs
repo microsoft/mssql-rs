@@ -22,7 +22,7 @@ use std::io::ErrorKind;
 use std::ops::Range;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering, fence};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
+use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 use std::task::{Context, Poll, Waker, ready};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -67,205 +67,10 @@ pub(crate) struct SmpReadCell {
     io: Mutex<SmpIo>,
     /// The driver task found the cell busy and waits for its holder to release it.
     task_wanted: AtomicBool,
-    /// Terminal publication (`abort` or `SmpDriver::drop`) found the cell held
-    /// by an active holder and deferred firing `SmpShared`'s one-shot failure
-    /// hook until the holder finishes its read, observes exact `!io.rx.is_empty()`,
-    /// and releases the lock.
-    terminal_hook_deferred: AtomicBool,
-    /// Deferred per-SID RX/epoch verifications registered when a clean losing
-    /// carrier orphan or transient reset-barrier revalidation encountered a
-    /// busy cell, resolved under `SmpIo` in monotonic (`io.rx` -> `entry.core`)
-    /// order right before `SmpIoGuard` unlocks and invoked strictly outside all
-    /// locks (never self-deadlocking even when the same thread holds `SmpIo`).
-    has_pending_rx_verifiers: AtomicBool,
-    pending_rx_verifiers: Mutex<Vec<DeferredRxVerifier>>,
-    /// Back-reference to `SmpShared` so any `SmpIoGuard` holder (driver, inline
-    /// reader/writer, or test) can publish a deferred terminal hook on drop.
-    shared: Option<Weak<SmpShared>>,
     /// Cached from [`Stream::delimits_writes`]: when `true` (TLS records or
     /// named-pipe messages), SQL Server reads each write on its own (`MC-SMP 2.1`),
     /// so queued frames are never coalesced across writes.
     delimits_writes: bool,
-    #[cfg(test)]
-    before_driver_cell_lock: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    #[cfg(test)]
-    after_driver_lock_failed: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    #[cfg(test)]
-    before_stamp_cmd_core_lock: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-}
-
-/// Outcome reported by [`SmpReadCell::verify_rx_or_defer`] /
-/// [`SmpReadCell::try_verify_rx_or_defer_step`] preserving whether a positive
-/// same-SID prefix was confirmed in `io.rx` separately from a queued epoch
-/// change (`Round-25 #4`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DeferredRxOutcome {
-    Clean,
-    EpochChanged,
-    ConfirmedRxPrefix,
-}
-
-type RxVerifierCallback = Box<dyn FnOnce(DeferredRxOutcome) + Send>;
-
-struct DeferredRxVerifier {
-    entry: Arc<SmpSessionEntry>,
-    observed_epochs: (u64, u64),
-    expected_checkout_gen: u64,
-    claimed: Option<Arc<AtomicBool>>,
-    on_resolved: RxVerifierCallback,
-}
-
-/// Physical-failure hook and/or deferred RX-verifier callbacks whose execution
-/// was deferred so a caller that probed [`SmpReadCell`] while holding outer
-/// locks (such as `MarsConnection::lifecycle` or `session_cache`) can drop
-/// those locks first and fire callbacks unlocked. Also fires on `Drop` so an
-/// unwinding panic never loses deferred work.
-#[must_use]
-pub(crate) struct DeferredFailureHook {
-    shared: Option<Arc<SmpShared>>,
-    rx_callbacks: Vec<(RxVerifierCallback, DeferredRxOutcome)>,
-}
-
-impl DeferredFailureHook {
-    pub(crate) fn none() -> Self {
-        Self {
-            shared: None,
-            rx_callbacks: Vec::new(),
-        }
-    }
-
-    /// Deposits `other`'s deferred hook and RX verifier callbacks into `self`
-    /// without firing either.
-    pub(crate) fn deposit(&mut self, mut other: Self) {
-        if let Some(shared) = other.shared.take() {
-            debug_assert!(self.shared.is_none());
-            self.shared = Some(shared);
-        }
-        self.rx_callbacks.append(&mut other.rx_callbacks);
-    }
-
-    fn fire_inner(&mut self) {
-        if let Some(shared) = self.shared.take() {
-            shared.fire_physical_failure_hook();
-            shared.wake_all_waiters();
-        }
-        for (cb, dirty) in self.rx_callbacks.drain(..) {
-            cb(dirty);
-        }
-    }
-
-    pub(crate) fn fire(mut self) {
-        self.fire_inner();
-    }
-}
-
-impl Drop for DeferredFailureHook {
-    fn drop(&mut self) {
-        self.fire_inner();
-    }
-}
-
-/// Guard over [`SmpReadCell`]'s [`SmpIo`]. On release, claims any
-/// `terminal_hook_deferred` strictly under exclusive `SmpIo` ownership (never
-/// swapping `terminal_hook_deferred` while unlocked), records exact
-/// `!io.rx.is_empty()` and `io.stopped = true`, wakes the driver if
-/// `task_wanted` was set, and either deposits a claimed [`DeferredFailureHook`]
-/// into `deferred_sink` (including during panic unwind while outer locks are
-/// still held!) or fires it immediately when no outer locks are held.
-pub(crate) struct SmpIoGuard<'a> {
-    io: Option<MutexGuard<'a, SmpIo>>,
-    cell: &'a SmpReadCell,
-    wake_driver_on_drop: bool,
-    deferred_sink: Option<&'a mut DeferredFailureHook>,
-}
-
-impl std::ops::Deref for SmpIoGuard<'_> {
-    type Target = SmpIo;
-
-    fn deref(&self) -> &Self::Target {
-        self.io.as_ref().expect("SmpIoGuard active until Drop")
-    }
-}
-
-impl std::ops::DerefMut for SmpIoGuard<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.io.as_mut().expect("SmpIoGuard active until Drop")
-    }
-}
-
-impl SmpIoGuard<'_> {
-    fn release_deferring_hook_inner(&mut self) -> DeferredFailureHook {
-        let Some(mut io) = self.io.take() else {
-            return DeferredFailureHook::none();
-        };
-        let shared = self.cell.shared.as_ref().and_then(Weak::upgrade);
-        let mut out = DeferredFailureHook::none();
-        // Step 1: drain deferred RX verifiers (monotonic `io.rx` -> `entry.core`)
-        // and claim `terminal_hook_deferred` strictly UNDER exclusive `SmpIo`
-        // ownership before unlocking.
-        self.cell.drain_rx_verifiers_under_lock(&io, &mut out);
-        if let Some(shared) = shared.as_ref() {
-            if shared.is_dead() {
-                io.stopped = true;
-            }
-            if let Some(hook) = self.cell.claim_under_lock(&mut io, shared) {
-                out.deposit(hook);
-            }
-        }
-        // Step 2: unlock `SmpIo` and notify any driver that set `task_wanted`.
-        #[cfg(test)]
-        tests::run_between_step1_and_unlock();
-        drop(io);
-        if self.wake_driver_on_drop
-            && let Some(shared) = shared.as_ref()
-        {
-            self.cell.notify_driver_if_wanted(shared);
-        }
-        #[cfg(test)]
-        tests::run_after_io_guard_unlock();
-        // Step 3: SeqCst Dekker re-check loop after unlock (`#4`). Loop until
-        // both `terminal_hook_deferred` and `has_pending_rx_verifiers` stay
-        // clear after unlock (or another `SmpIoGuard` holder owns `io` and will
-        // run this exact loop on its own unlock).
-        loop {
-            fence(Ordering::SeqCst);
-            let need_terminal = self.cell.terminal_hook_deferred.load(Ordering::Acquire);
-            let need_verifiers = self.cell.has_pending_rx_verifiers.load(Ordering::Acquire);
-            if !(need_terminal || need_verifiers) {
-                break;
-            }
-            let Some(mut io) = try_lock_io(&self.cell.io) else {
-                break;
-            };
-            self.cell.drain_rx_verifiers_under_lock(&io, &mut out);
-            if let Some(shared) = shared.as_ref() {
-                if shared.is_dead() {
-                    io.stopped = true;
-                }
-                if let Some(hook) = self.cell.claim_under_lock(&mut io, shared) {
-                    out.deposit(hook);
-                }
-            }
-            drop(io);
-            if self.wake_driver_on_drop
-                && let Some(shared) = shared.as_ref()
-            {
-                self.cell.notify_driver_if_wanted(shared);
-            }
-        }
-        out
-    }
-}
-
-impl Drop for SmpIoGuard<'_> {
-    fn drop(&mut self) {
-        let hook = self.release_deferring_hook_inner();
-        if let Some(sink) = self.deferred_sink.take() {
-            sink.deposit(hook);
-        } else {
-            hook.fire();
-        }
-    }
 }
 
 pub(crate) struct SmpIo {
@@ -282,12 +87,6 @@ pub(crate) struct SmpIo {
     pub(crate) fatal: Option<FatalSmpError>,
     /// The transport failed or is shutting down: nobody reads the stream again.
     pub(crate) stopped: bool,
-    /// True while `SmpDriver`'s incremental `ShutdownRxDiscardScanner` holds
-    /// an unresolved partial SMP header or payload after advancing `rx` (reset
-    /// to `false` as soon as a split control frame completes cleanly), so direct
-    /// `mux.abort()` and held-cell finalizers never classify an incomplete
-    /// buffered header as clean empty RX (`#3`).
-    pub(crate) shutdown_rx_partial: bool,
     /// The outbound write in progress, shared with senders writing inline
     /// ([`write_inline`]), which start one only from `Idle`.
     pub(crate) write: WriteState,
@@ -301,17 +100,6 @@ impl SmpIo {
     /// Read-only view of buffered inbound bytes.
     pub(crate) fn rx(&self) -> &BytesMut {
         &self.rx
-    }
-
-    #[cfg(test)]
-    pub(crate) fn extend_rx_for_test(&mut self, bytes: &[u8]) {
-        self.rx.extend_from_slice(bytes);
-    }
-
-    /// True if either `rx` holds undispatched bytes OR the incremental shutdown
-    /// RX scanner currently holds an unresolved partial header/payload.
-    pub(crate) fn has_unfinalized_rx(&self) -> bool {
-        !self.rx.is_empty() || self.shutdown_rx_partial
     }
 
     /// Consumes `cnt` bytes from the front of `rx` without reallocating,
@@ -354,16 +142,7 @@ fn try_lock_io(io: &Mutex<SmpIo>) -> Option<MutexGuard<'_, SmpIo>> {
 }
 
 impl SmpReadCell {
-    #[cfg(test)]
     pub(crate) fn new(stream: Box<dyn Stream>) -> Self {
-        Self::new_inner(stream, None)
-    }
-
-    pub(crate) fn with_shared(stream: Box<dyn Stream>, shared: Weak<SmpShared>) -> Self {
-        Self::new_inner(stream, Some(shared))
-    }
-
-    fn new_inner(stream: Box<dyn Stream>, shared: Option<Weak<SmpShared>>) -> Self {
         let delimits_writes = stream.delimits_writes();
         Self {
             io: Mutex::new(SmpIo {
@@ -372,297 +151,13 @@ impl SmpReadCell {
                 rx_initialized: None,
                 fatal: None,
                 stopped: false,
-                shutdown_rx_partial: false,
                 write: WriteState::Idle,
                 batch_done: Vec::new(),
                 coalesce_buf: Vec::new(),
             }),
             task_wanted: AtomicBool::new(false),
-            terminal_hook_deferred: AtomicBool::new(false),
-            has_pending_rx_verifiers: AtomicBool::new(false),
-            pending_rx_verifiers: Mutex::new(Vec::new()),
-            shared,
             delimits_writes,
-            #[cfg(test)]
-            before_driver_cell_lock: Mutex::new(None),
-            #[cfg(test)]
-            after_driver_lock_failed: Mutex::new(None),
-            #[cfg(test)]
-            before_stamp_cmd_core_lock: Mutex::new(None),
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_before_stamp_cmd_core_lock(&self, hook: impl FnOnce() + Send + 'static) {
-        *self
-            .before_stamp_cmd_core_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
-    }
-
-    #[cfg(test)]
-    pub(crate) fn run_before_stamp_cmd_core_lock(&self) {
-        let hook = self
-            .before_stamp_cmd_core_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(hook) = hook {
-            hook();
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_before_driver_cell_lock(&self, hook: impl FnOnce() + Send + 'static) {
-        *self
-            .before_driver_cell_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
-    }
-
-    #[cfg(test)]
-    pub(crate) fn run_before_driver_cell_lock(&self) {
-        let hook = self
-            .before_driver_cell_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(hook) = hook {
-            hook();
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_after_driver_lock_failed(&self, hook: impl FnOnce() + Send + 'static) {
-        *self
-            .after_driver_lock_failed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
-    }
-
-    #[cfg(test)]
-    fn run_after_driver_lock_failed(&self) {
-        let hook = self
-            .after_driver_lock_failed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(hook) = hook {
-            hook();
-        }
-    }
-
-    /// Evaluates every registered [`DeferredRxVerifier`] in monotonic
-    /// (`io.rx` -> `entry.core`) order while holding exclusive `SmpIo` ownership
-    /// and deposits their callbacks into `out` to fire strictly after unlock.
-    fn drain_rx_verifiers_under_lock(&self, io: &SmpIo, out: &mut DeferredFailureHook) {
-        if !self.has_pending_rx_verifiers.load(Ordering::Acquire) {
-            return;
-        }
-        let verifiers = {
-            let mut q = self
-                .pending_rx_verifiers
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            self.has_pending_rx_verifiers
-                .store(false, Ordering::Release);
-            std::mem::take(&mut *q)
-        };
-        for v in verifiers {
-            // Atomically claim ownership under exclusive `SmpIo` lock (`Round-26 #6`)
-            // so `try_verify_rx_or_defer_step`'s retry can never reclaim an
-            // already-drained `ConfirmedRxPrefix` and downgrade it to `EpochChanged`!
-            if v.claimed
-                .as_ref()
-                .is_some_and(|c| c.swap(true, Ordering::AcqRel))
-            {
-                continue;
-            }
-            // If this logical session has already been cleanly re-checked-out
-            // by a newer generation, never attribute its new traffic to the old
-            // verifier (`#1`). Otherwise check monotonically (`io.rx` BEFORE
-            // `entry.core` epochs) while keeping `ConfirmedRxPrefix` distinct
-            // from `EpochChanged` (`Round-25 #4`).
-            let outcome = if v.entry.checkout_generation() != v.expected_checkout_gen {
-                DeferredRxOutcome::Clean
-            } else if holds_payload_for(io.rx(), v.entry.sid) {
-                DeferredRxOutcome::ConfirmedRxPrefix
-            } else if v.entry.payload_epochs() != v.observed_epochs {
-                DeferredRxOutcome::EpochChanged
-            } else {
-                DeferredRxOutcome::Clean
-            };
-            out.rx_callbacks.push((v.on_resolved, outcome));
-        }
-    }
-
-    /// Non-blocking registration/probing step for iterative callers
-    /// (`MarsConnection::resolve_inconclusive_rearm_rx`): probes immediately
-    /// without invoking `on_resolved` when the cell is free (returning
-    /// `Some(outcome)` so the caller loops iteratively with zero stack growth),
-    /// or enqueues `on_resolved` for the current holder's `SmpIoGuard::drop`
-    /// and returns `None`. If the holder unlocks right between enqueue and the
-    /// `SeqCst` Dekker retry, reclaims the freshly enqueued entry atomically
-    /// under `SmpIo` lock (`Round-26 #6`) ONLY if the holder has not already
-    /// drained and claimed it, returning `Some(outcome)` iteratively without
-    /// synchronous recursion (`#1`).
-    pub(crate) fn try_verify_rx_or_defer_step(
-        &self,
-        entry: Arc<SmpSessionEntry>,
-        observed_epochs: (u64, u64),
-        expected_checkout_gen: u64,
-        on_resolved: impl FnOnce(DeferredRxOutcome) + Send + 'static,
-    ) -> Option<DeferredRxOutcome> {
-        let eval = |io: &SmpIo, e: &SmpSessionEntry| {
-            if e.checkout_generation() != expected_checkout_gen {
-                DeferredRxOutcome::Clean
-            } else if holds_payload_for(io.rx(), e.sid) {
-                DeferredRxOutcome::ConfirmedRxPrefix
-            } else if e.payload_epochs() != observed_epochs {
-                DeferredRxOutcome::EpochChanged
-            } else {
-                DeferredRxOutcome::Clean
-            }
-        };
-        if let Some(guard) = self.try_lock_io() {
-            let outcome = eval(&guard, &entry);
-            drop(guard);
-            return Some(outcome);
-        }
-        #[cfg(test)]
-        tests::run_before_try_verify_enqueue();
-        let reclaimed = Arc::new(AtomicBool::new(false));
-        {
-            let mut q = self
-                .pending_rx_verifiers
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            q.push(DeferredRxVerifier {
-                entry: Arc::clone(&entry),
-                observed_epochs,
-                expected_checkout_gen,
-                claimed: Some(Arc::clone(&reclaimed)),
-                on_resolved: Box::new(on_resolved),
-            });
-            self.has_pending_rx_verifiers.store(true, Ordering::SeqCst);
-        }
-        fence(Ordering::SeqCst);
-        #[cfg(test)]
-        tests::run_before_try_verify_retry();
-        if let Some(guard) = self.try_lock_io() {
-            // Reclaim strictly under `SmpIo` lock (`Round-26 #6`): if the prior
-            // holder already drained our entry in `drain_rx_verifiers_under_lock`,
-            // `reclaimed` is already `true` so we yield ownership (`None`) and
-            // let the holder deliver its exact captured outcome (`ConfirmedRxPrefix`).
-            let ours = !reclaimed.swap(true, Ordering::AcqRel);
-            let outcome = ours.then(|| eval(&guard, &entry));
-            drop(guard);
-            return outcome;
-        }
-        None
-    }
-
-    /// Registers a one-shot RX/epoch verification on this cell using a `SeqCst`
-    /// Dekker handshake routed through [`Self::try_lock_io`] (`SmpIoGuard`) so
-    /// both `pending_rx_verifiers` and `terminal_hook_deferred` share the exact
-    /// same drain/unlock/recheck loop (`#4`) and callbacks always fire strictly
-    /// outside all locks.
-    pub(crate) fn verify_rx_or_defer(
-        &self,
-        entry: Arc<SmpSessionEntry>,
-        observed_epochs: (u64, u64),
-        expected_checkout_gen: u64,
-        on_resolved: impl FnOnce(DeferredRxOutcome) + Send + 'static,
-    ) {
-        {
-            let mut q = self
-                .pending_rx_verifiers
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            q.push(DeferredRxVerifier {
-                entry,
-                observed_epochs,
-                expected_checkout_gen,
-                claimed: None,
-                on_resolved: Box::new(on_resolved),
-            });
-            self.has_pending_rx_verifiers.store(true, Ordering::SeqCst);
-        }
-        fence(Ordering::SeqCst);
-        // Dekker re-check through `SmpIoGuard` (never raw mutex!): if the cell
-        // just unlocked before seeing `has_pending_rx_verifiers`, `SmpIoGuard::drop`
-        // drains both verifiers and any concurrent `terminal_hook_deferred` in
-        // one common post-unlock recheck loop and fires callbacks unlocked.
-        if let Some(guard) = self.try_lock_io() {
-            drop(guard);
-        }
-    }
-
-    /// Claims `terminal_hook_deferred` strictly under exclusive `SmpIo`
-    /// ownership, stopping future reads and recording exact `!io.rx.is_empty()`.
-    fn claim_under_lock(
-        &self,
-        io: &mut SmpIo,
-        shared: &Arc<SmpShared>,
-    ) -> Option<DeferredFailureHook> {
-        if self.terminal_hook_deferred.swap(false, Ordering::AcqRel) {
-            io.stopped = true;
-            shared.finalize_terminal_rx(io.has_unfinalized_rx());
-            Some(DeferredFailureHook {
-                shared: Some(Arc::clone(shared)),
-                rx_callbacks: Vec::new(),
-            })
-        } else {
-            None
-        }
-    }
-
-    /// Pairs with `lock_for_driver`'s `SeqCst` fence: wakes the driver task if
-    /// it observed this cell busy and parked with `task_wanted = true`.
-    fn notify_driver_if_wanted(&self, shared: &SmpShared) {
-        fence(Ordering::SeqCst);
-        if self.task_wanted.load(Ordering::Relaxed) {
-            shared.wake_driver();
-        }
-    }
-
-    /// Synchronizes terminal failure-hook publication with any active holder of
-    /// this cell (paired with [`SmpIoGuard::release_deferring_hook_inner`]).
-    /// Must only be called when no outer `MarsConnection` locks are held.
-    pub(crate) fn publish_terminal_hook(&self, shared: &SmpShared) {
-        // Store deferred FIRST, then SeqCst fence, then acquire through
-        // `SmpIoGuard` (so both `terminal_hook_deferred` and any concurrent
-        // `pending_rx_verifiers` share one common drain/unlock/recheck loop,
-        // `#4`). For unit-test `SmpReadCell::new` cells without a `shared`
-        // back-ref, fall back directly on the provided `shared`.
-        self.terminal_hook_deferred.store(true, Ordering::Release);
-        fence(Ordering::SeqCst);
-        if self.shared.is_some() {
-            if let Some(guard) = self.try_lock_io() {
-                #[cfg(test)]
-                tests::run_inside_publish_terminal_hook();
-                drop(guard);
-            }
-            return;
-        }
-        let mut claimed = false;
-        let mut out = DeferredFailureHook::none();
-        if let Some(mut io) = try_lock_io(&self.io) {
-            #[cfg(test)]
-            tests::run_inside_publish_terminal_hook();
-            self.drain_rx_verifiers_under_lock(&io, &mut out);
-            if self.terminal_hook_deferred.swap(false, Ordering::AcqRel) {
-                io.stopped = true;
-                shared.finalize_terminal_rx(io.has_unfinalized_rx());
-                claimed = true;
-            }
-            drop(io);
-            self.notify_driver_if_wanted(shared);
-        }
-        if claimed {
-            shared.fire_physical_failure_hook();
-        }
-        out.fire();
     }
 
     /// Whether the underlying stream preserves write boundaries (TLS records or
@@ -677,63 +172,29 @@ impl SmpReadCell {
         !self.delimits_writes
     }
 
-    /// Non-blocking lock without setting `task_wanted` (used by inline readers,
-    /// `SmpDriver::drop`, and tests; participates in deferred terminal-hook
-    /// handoff and driver-wake notification on drop).
-    pub(crate) fn try_lock_io(&self) -> Option<SmpIoGuard<'_>> {
-        try_lock_io(&self.io).map(|io| SmpIoGuard {
-            io: Some(io),
-            cell: self,
-            wake_driver_on_drop: true,
-            deferred_sink: None,
-        })
-    }
-
-    fn try_lock_io_with_sink<'a>(
-        &'a self,
-        deferred_sink: Option<&'a mut DeferredFailureHook>,
-    ) -> Option<SmpIoGuard<'a>> {
-        try_lock_io(&self.io).map(|io| SmpIoGuard {
-            io: Some(io),
-            cell: self,
-            wake_driver_on_drop: true,
-            deferred_sink,
-        })
+    /// Non-blocking lock without setting `task_wanted` (used during driver drop).
+    pub(crate) fn try_lock_io(&self) -> Option<MutexGuard<'_, SmpIo>> {
+        try_lock_io(&self.io)
     }
 
     /// The driver task's acquisition. On contention it asks the holder to wake the
     /// task and returns `None`. Its want stays set until it acquires the cell,
     /// and session readers and writers leave the cell to it meanwhile
     /// ([`lock_for_inline`]), so they cannot starve it of the stream.
-    pub(crate) fn lock_for_driver(&self) -> Option<SmpIoGuard<'_>> {
+    pub(crate) fn lock_for_driver(&self) -> Option<MutexGuard<'_, SmpIo>> {
         if let Some(io) = try_lock_io(&self.io) {
             self.task_wanted.store(false, Ordering::Relaxed);
-            return Some(SmpIoGuard {
-                io: Some(io),
-                cell: self,
-                wake_driver_on_drop: false,
-                deferred_sink: None,
-            });
+            return Some(io);
         }
         self.task_wanted.store(true, Ordering::Relaxed);
-        // Pairs with the fence in `ReleaseNotice::drop` / `notify_driver_if_wanted`:
-        // either this retry sees the holder's unlock, or the holder sees
-        // `task_wanted` and wakes the task.
+        // Pairs with the fence in `ReleaseNotice::drop`: either this retry sees the
+        // holder's unlock, or the holder sees `task_wanted` and wakes the task.
         fence(Ordering::SeqCst);
         #[cfg(test)]
         tests::run_before_driver_retry();
-        let Some(io) = try_lock_io(&self.io) else {
-            #[cfg(test)]
-            self.run_after_driver_lock_failed();
-            return None;
-        };
+        let io = try_lock_io(&self.io)?;
         self.task_wanted.store(false, Ordering::Relaxed);
-        Some(SmpIoGuard {
-            io: Some(io),
-            cell: self,
-            wake_driver_on_drop: false,
-            deferred_sink: None,
-        })
+        Some(io)
     }
 
     /// Where the next inbound byte is or will be read to, for tests of how the
@@ -750,14 +211,8 @@ impl SmpReadCell {
     /// Blocking lock of the stream cell for tests that simulate a held stream
     /// or inspect mid-write/fatal state.
     #[cfg(test)]
-    pub(crate) fn lock_io(&self) -> SmpIoGuard<'_> {
-        let io = self.io.lock().unwrap_or_else(PoisonError::into_inner);
-        SmpIoGuard {
-            io: Some(io),
-            cell: self,
-            wake_driver_on_drop: true,
-            deferred_sink: None,
-        }
+    pub(crate) fn lock_io(&self) -> MutexGuard<'_, SmpIo> {
+        self.io.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     #[cfg(test)]
@@ -773,18 +228,11 @@ impl SmpReadCell {
 
 /// A session reader's or writer's acquisition: none while the driver task wants
 /// the cell.
-fn lock_for_inline(cell: &SmpReadCell) -> Option<SmpIoGuard<'_>> {
-    lock_for_inline_with_sink(cell, None)
-}
-
-fn lock_for_inline_with_sink<'a>(
-    cell: &'a SmpReadCell,
-    deferred_sink: Option<&'a mut DeferredFailureHook>,
-) -> Option<SmpIoGuard<'a>> {
+fn lock_for_inline(cell: &SmpReadCell) -> Option<MutexGuard<'_, SmpIo>> {
     if cell.task_wanted.load(Ordering::Relaxed) {
         return None;
     }
-    cell.try_lock_io_with_sink(deferred_sink)
+    try_lock_io(&cell.io)
 }
 
 /// Wakes the driver task if it found the cell busy, once the holder released it.
@@ -803,10 +251,9 @@ impl Drop for ReleaseNotice<'_> {
 }
 
 /// The cell as held by a session reader or writer. Fields drop in declaration
-/// order, so the lock is released (and any deferred terminal hook is either
-/// deposited into `deferred_sink` or fired) before the driver task is told.
+/// order, so the lock is released before the driver task is told.
 struct InlineIo<'a> {
-    io: SmpIoGuard<'a>,
+    io: MutexGuard<'a, SmpIo>,
     _notice: ReleaseNotice<'a>,
 }
 
@@ -833,16 +280,6 @@ pub(crate) enum InlineRead {
     Budget,
 }
 
-fn record_inline_fatal(io: &mut SmpIo, shared: &SmpShared, failure: FatalSmpError) {
-    // We already own `SmpIo` exclusively: stop further inline reads/dispatch,
-    // stage `fatal_error` first, and publish `FAILURE_PENDING | TERMINAL_RX_FINALIZED`
-    // (+ `TRUNCATED_RX` iff `!io.rx.is_empty()`) in one atomic `fetch_or` so no
-    // reader observes `terminal_rx_finalized` before `failure_pending` or vice versa.
-    io.stopped = true;
-    shared.stage_fatal_failure_with_rx(failure.clone(), io.has_unfinalized_rx());
-    io.fatal.get_or_insert(failure);
-}
-
 /// Reads the stream and dispatches its frames (`MC-SMP 3.1.5`) on a session
 /// reader's thread, until a `DATA` payload or `FIN` for session `own` arrives, the
 /// stream would block, or `budget` frames are dispatched.
@@ -861,104 +298,21 @@ pub(crate) fn read_inline(
     own: Option<u16>,
     budget: &mut usize,
 ) -> InlineRead {
-    read_inline_inner(cell, shared, driver, own, budget, false, None)
-}
-
-/// Non-blocking check for whether the driver's inbound read buffer (`rx`)
-/// currently holds a `DATA` header/payload prefix for `sid`, participating
-/// properly in `lock_for_inline` + `ReleaseNotice` so `SmpDriver` is never
-/// left parked with `task_wanted = true`.
-///
-/// Returns `Some(true)` if `rx` holds a prefix for `sid`, `Some(false)` if
-/// clean, or `None` if the cell is contended (`task_wanted` or held by driver)
-/// or already torn down.
-pub(crate) fn probe_rx_holds_payload_for(
-    cell: &Weak<SmpReadCell>,
-    shared: &SmpShared,
-    sid: u16,
-) -> Option<bool> {
-    let mut hook = DeferredFailureHook::none();
-    let probe = probe_rx_holds_payload_for_into(cell, shared, sid, &mut hook);
-    hook.fire();
-    probe
-}
-
-/// Pure non-I/O memory probe of `io.rx()` used when revalidating a deferred
-/// RX verifier callback under `lifecycle` (`Round-20 #1`): acquires a free cell
-/// via `try_lock_io_with_sink` even while `task_wanted` is set (still waking
-/// the driver via `ReleaseNotice` and `SmpIoGuard::drop` upon unlock) so a
-/// parked driver cannot cause `probe -> Busy -> re-register -> try_lock_io`
-/// synchronous recursion.
-pub(crate) fn probe_rx_holds_payload_direct_into(
-    cell: &Weak<SmpReadCell>,
-    shared: &SmpShared,
-    sid: u16,
-    deferred_sink: &mut DeferredFailureHook,
-) -> Option<bool> {
-    let cell = cell.upgrade()?;
-    let io = cell.try_lock_io_with_sink(Some(deferred_sink))?;
-    let held = InlineIo {
-        io,
-        _notice: ReleaseNotice {
-            cell: &cell,
-            shared,
-        },
-    };
-    let holds = holds_payload_for(held.io.rx(), sid);
-    drop(held);
-    Some(holds)
-}
-
-/// As [`probe_rx_holds_payload_for`], depositing any deferred physical-failure
-/// hook into `deferred_sink` inside `SmpIoGuard::drop` (even on panic unwind!)
-/// so callers holding outer `MarsConnection` locks (`lifecycle`, `session_cache`)
-/// never self-deadlock while unwinding or returning.
-pub(crate) fn probe_rx_holds_payload_for_into(
-    cell: &Weak<SmpReadCell>,
-    shared: &SmpShared,
-    sid: u16,
-    deferred_sink: &mut DeferredFailureHook,
-) -> Option<bool> {
-    let cell = cell.upgrade()?;
-    let io = lock_for_inline_with_sink(&cell, Some(deferred_sink))?;
-    let held = InlineIo {
-        io,
-        _notice: ReleaseNotice {
-            cell: &cell,
-            shared,
-        },
-    };
-    let holds = holds_payload_for(held.io.rx(), sid);
-    #[cfg(test)]
-    tests::run_before_probe_rx_unlock();
-    drop(held);
-    Some(holds)
+    read_inline_inner(cell, shared, driver, own, budget, false)
 }
 
 /// Like [`read_inline`] with `own = None`, plus a non-destructive OS-level
 /// [`Stream::is_connection_dead`] check when `poll_read` returns `Pending` at
 /// a clean frame boundary so synchronous reuse checks (`saw_arrived`) reject
 /// dead sockets immediately even on a `current_thread` runtime whose I/O
-/// driver has not turned since peer EOF/RST, depositing any deferred
-/// physical-failure hook into `deferred_sink` inside `SmpIoGuard::drop` (even
-/// on panic unwind!) so callers holding `MarsConnection::lifecycle` can drop it
-/// first.
-pub(crate) fn read_inline_for_reuse_into(
+/// driver has not turned since peer EOF/RST.
+pub(crate) fn read_inline_for_reuse(
     cell: &Weak<SmpReadCell>,
     shared: &SmpShared,
     driver: &Waker,
     budget: &mut usize,
-    deferred_sink: &mut DeferredFailureHook,
 ) -> InlineRead {
-    read_inline_inner(
-        cell,
-        shared,
-        driver,
-        None,
-        budget,
-        true,
-        Some(deferred_sink),
-    )
+    read_inline_inner(cell, shared, driver, None, budget, true)
 }
 
 fn read_inline_inner(
@@ -968,12 +322,11 @@ fn read_inline_inner(
     own: Option<u16>,
     budget: &mut usize,
     check_dead: bool,
-    deferred_sink: Option<&mut DeferredFailureHook>,
 ) -> InlineRead {
     let Some(cell) = cell.upgrade() else {
         return InlineRead::Stopped;
     };
-    let Some(io) = lock_for_inline_with_sink(&cell, deferred_sink) else {
+    let Some(io) = lock_for_inline(&cell) else {
         return InlineRead::Busy;
     };
     let mut held = InlineIo {
@@ -1016,13 +369,6 @@ fn read_held(
     loop {
         let mut dispatched_any = false;
         let needed = loop {
-            // Stop before dispatching newly read frames if physical abort/death
-            // landed during `poll_read_rx`, leaving those bytes in `io.rx` so
-            // `claim_under_lock` records non-empty terminal RX and disqualifies
-            // `BrokenIdle` instead of dispatching them into a dropped SID.
-            if io.stopped || shared.is_dead() {
-                return InlineRead::Stopped;
-            }
             match next_buffered_frame(&io.rx) {
                 Ok(BufferedFrame::Complete(header)) => {
                     if *budget == 0 {
@@ -1059,14 +405,17 @@ fn read_held(
                     match dispatched {
                         Ok(for_own) => own_ready |= for_own,
                         Err(err) => {
-                            record_inline_fatal(io, shared, FatalSmpError::protocol(err));
+                            io.fatal = Some(FatalSmpError::protocol(err));
                             return InlineRead::Stopped;
                         }
                     }
                 }
                 Ok(BufferedFrame::Incomplete { needed }) => break needed,
                 Err(err) => {
-                    record_inline_fatal(io, shared, FatalSmpError::protocol(err));
+                    if !io.rx.is_empty() {
+                        shared.note_truncated_rx_on_failure();
+                    }
+                    io.fatal = Some(FatalSmpError::protocol(err));
                     return InlineRead::Stopped;
                 }
             }
@@ -1078,9 +427,6 @@ fn read_held(
         if own_ready {
             return InlineRead::OwnData;
         }
-        if io.stopped || shared.is_dead() {
-            return InlineRead::Stopped;
-        }
         if *budget == 0 {
             return InlineRead::Budget;
         }
@@ -1090,7 +436,7 @@ fn read_held(
                 if !io.rx.is_empty() {
                     shared.note_truncated_rx_on_failure();
                 }
-                record_inline_fatal(io, shared, closed_while_reading(&io.rx));
+                io.fatal = Some(closed_while_reading(&io.rx));
                 return InlineRead::Stopped;
             }
             Poll::Ready(Ok(_)) => {
@@ -1100,7 +446,10 @@ fn read_held(
                 *budget = budget.saturating_sub(1);
             }
             Poll::Ready(Err(err)) => {
-                record_inline_fatal(io, shared, FatalSmpError::io("SMP read failed", err));
+                if !io.rx.is_empty() {
+                    shared.note_truncated_rx_on_failure();
+                }
+                io.fatal = Some(FatalSmpError::io("SMP read failed", err));
                 return InlineRead::Stopped;
             }
             Poll::Pending => {
@@ -1111,22 +460,12 @@ fn read_held(
                         InlineRead::Budget
                     };
                 }
-                if shared.is_stopping_or_dead() {
-                    return InlineRead::Stopped;
-                }
                 if check_dead && io.stream.is_connection_dead() {
-                    record_inline_fatal(io, shared, closed_while_reading(&io.rx));
-                    return InlineRead::Stopped;
-                }
-                if shared.is_stopping_or_dead() {
+                    io.fatal = Some(closed_while_reading(&io.rx));
                     return InlineRead::Stopped;
                 }
                 return if read_would_block(shared, epoch) {
-                    if shared.is_stopping_or_dead() {
-                        InlineRead::Stopped
-                    } else {
-                        InlineRead::WouldBlock
-                    }
+                    InlineRead::WouldBlock
                 } else {
                     InlineRead::Budget
                 };
@@ -1140,14 +479,11 @@ fn read_held(
 /// proves nothing about what arrived. A pass that started at catch-up `epoch` and
 /// found the stream empty has dispatched everything that arrived before it.
 pub(crate) fn read_would_block(shared: &SmpShared, epoch: u64) -> bool {
-    if shared.is_stopping_or_dead() {
-        return false;
-    }
     let found_empty = tokio::task::coop::has_budget_remaining();
-    if found_empty && !shared.is_stopping_or_dead() {
+    if found_empty {
         shared.note_caught_up(epoch);
     }
-    found_empty && !shared.is_stopping_or_dead()
+    found_empty
 }
 
 /// Makes room in `rx` for the next read: `needed` bytes and at least
@@ -1215,27 +551,15 @@ pub(crate) enum InlineWrite {
     HandedOver(oneshot::Receiver<TdsResult<()>>),
     /// Not written: queue it.
     NotNow,
-    /// Carrier dispatch gate was already released by `ResetCarrierGuard::drop`
-    /// (`CARRIER_RELEASED`); zero wire bytes were stamped or written.
-    Rejected,
 }
 
-/// Call-site deadline, cancellation, receive-drain, and lock-free carrier
-/// commit gating shared by [`write_inline`] and queued sends.
+/// Call-site deadline, cancellation, and receive-drain gating shared by
+/// [`write_inline`] and queued sends.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct WriteGate<'a> {
     pub(crate) deadline: Option<Instant>,
-    /// Postcommit driver write-stall watchdog deadline (strictly `None` for
-    /// ordinary queries so local query timeouts never abort shared physical I/O).
-    pub(crate) watchdog_deadline: Option<Instant>,
     pub(crate) cancel: Option<&'a CancelHandle>,
     pub(crate) require_drained: bool,
-    /// Optional carrier dispatch gate (`CARRIER_OPEN -> CARRIER_DISPATCHED` +
-    /// leaf `TrackedSendHandle` slot) claimed mechanically under `entry.core`
-    /// strictly before stamping or queuing, preventing any callback under
-    /// `entry.core` / `SmpReadCell` and serializing atomically with guard re-arm.
-    pub(crate) dispatch_gate:
-        Option<&'a crate::connection::transport::smp::shared::CarrierDispatchGate>,
 }
 
 /// Writes one `DATA` frame of `entry` on the sender's thread, as a connection
@@ -1268,10 +592,8 @@ pub(crate) fn write_inline(
 ) -> InlineWrite {
     let WriteGate {
         deadline,
-        watchdog_deadline,
         cancel,
         require_drained,
-        dispatch_gate,
     } = gate;
     if cancel.is_some_and(|c| c.cancel_token.is_cancelled())
         || deadline.is_some_and(|dl| Instant::now() >= dl)
@@ -1299,7 +621,7 @@ pub(crate) fn write_inline(
     tests::run_before_write_inline_core_lock();
     let header = {
         let mut core = entry.core.lock().unwrap_or_else(PoisonError::into_inner);
-        if shared.is_stopping_or_dead()
+        if shared.is_dead()
             || shared.has_queued_cmds()
             || cancel.is_some_and(|c| c.cancel_token.is_cancelled())
             || deadline.is_some_and(|dl| Instant::now() >= dl)
@@ -1308,29 +630,12 @@ pub(crate) fn write_inline(
         {
             return InlineWrite::NotNow;
         }
-        if !core.is_syn_stamped() || core.reserved_sends() != 0 {
+        if !core.is_syn_stamped() || core.reserved_sends() != 0 || !core.try_reserve_send() {
             return InlineWrite::NotNow;
-        }
-        if dispatch_gate.is_some_and(|g| g.is_released()) {
-            return InlineWrite::Rejected;
-        }
-        if !core.try_reserve_send() {
-            return InlineWrite::NotNow;
-        }
-        if let Some(gate_state) = dispatch_gate
-            && !gate_state.try_claim_dispatch()
-        {
-            core.release_reserved_send();
-            return InlineWrite::Rejected;
         }
         match core.stamp_data(payload.len()) {
             Ok(header) => header,
-            Err(_) => {
-                if let Some(gate_state) = dispatch_gate {
-                    gate_state.rollback_dispatch();
-                }
-                return InlineWrite::NotNow;
-            }
+            Err(_) => return InlineWrite::NotNow,
         }
     };
     trace!(
@@ -1345,7 +650,7 @@ pub(crate) fn write_inline(
     header.encode(&mut raw);
     buf.extend_from_slice(&raw);
     buf.extend_from_slice(payload);
-    let outcome = match write_frame_held(io, shared, driver, buf, watchdog_deadline) {
+    let outcome = match write_frame_held(io, driver, buf, deadline) {
         FrameWrite::Written => InlineWrite::Written,
         FrameWrite::HandedOver | FrameWrite::Failed => InlineWrite::HandedOver(write_waiter(io)),
     };
@@ -1388,7 +693,7 @@ pub(crate) fn write_ack_inline(
     tests::run_before_write_ack_inline_core_lock();
     let stamped = {
         let mut core = entry.core.lock().unwrap_or_else(PoisonError::into_inner);
-        if shared.is_stopping_or_dead() || shared.has_queued_cmds() {
+        if shared.is_dead() || shared.has_queued_cmds() {
             return false;
         }
         core.stamp_ack_if_needed()
@@ -1406,10 +711,7 @@ pub(crate) fn write_ack_inline(
     let mut raw = [0u8; SMP_HEADER_SIZE];
     header.encode(&mut raw);
     buf.extend_from_slice(&raw);
-    let written = matches!(
-        write_frame_held(io, shared, driver, buf, None),
-        FrameWrite::Written
-    );
+    let written = matches!(write_frame_held(io, driver, buf, None), FrameWrite::Written);
     drop(held);
     if !written {
         shared.wake_driver();
@@ -1422,7 +724,7 @@ pub(crate) fn write_ack_inline(
 fn writer_idle(io: &SmpIo, shared: &SmpShared) -> bool {
     !io.stopped
         && io.fatal.is_none()
-        && !shared.is_stopping_or_dead()
+        && !shared.is_dead()
         && matches!(io.write, WriteState::Idle)
         && !shared.has_queued_cmds()
 }
@@ -1439,7 +741,6 @@ enum FrameWrite {
 /// flushed mid-write); a failure is kept for the task to publish.
 fn write_frame_held(
     io: &mut SmpIo,
-    shared: &SmpShared,
     driver: &Waker,
     buf: Vec<u8>,
     deadline: Option<Instant>,
@@ -1448,10 +749,6 @@ fn write_frame_held(
     let mut cursor = 0;
     let mut write_ops = 0;
     while cursor < buf.len() {
-        if shared.is_stopping_or_dead() {
-            io.coalesce_buf = buf;
-            return FrameWrite::Failed;
-        }
         if write_ops >= MAX_INLINE_FRAMES {
             io.write = WriteState::Writing {
                 buf,
@@ -1481,17 +778,15 @@ fn write_frame_held(
                 return FrameWrite::HandedOver;
             }
         };
-        record_inline_fatal(io, shared, failure);
+        io.fatal.get_or_insert(failure);
         return FrameWrite::Failed;
     }
     io.coalesce_buf = buf;
-    if shared.is_stopping_or_dead() {
-        return FrameWrite::Failed;
-    }
     match Pin::new(&mut *io.stream).poll_flush(&mut cx) {
         Poll::Ready(Ok(())) => FrameWrite::Written,
         Poll::Ready(Err(err)) => {
-            record_inline_fatal(io, shared, FatalSmpError::io("SMP flush failed", err));
+            io.fatal
+                .get_or_insert(FatalSmpError::io("SMP flush failed", err));
             FrameWrite::Failed
         }
         Poll::Pending => {
@@ -1581,201 +876,6 @@ pub(crate) fn holds_payload_for(rx: &[u8], sid: u16) -> bool {
             && u32::from_le_bytes([*l0, *l1, *l2, *l3]) as usize > SMP_HEADER_SIZE)
 }
 
-/// Stateful framing scanner used by `SmpDriver::poll_drain_shutdown_reads`
-/// across chunk splits and poll-budget boundaries so discarding `io.rx` during
-/// graceful teardown preserves exact per-SID non-empty `DATA` dirty-refusal
-/// evidence without ever misparsing payload continuation bytes as SMP headers
-/// (failing closed on malformed SMP framing).
-#[derive(Debug, Default)]
-pub(crate) struct ShutdownRxDiscardScanner {
-    header: [u8; SMP_HEADER_SIZE],
-    header_len: usize,
-    payload_remaining: usize,
-    active_payload_sid: Option<u16>,
-    prefix_reported: bool,
-    saw_any_frame: bool,
-    saw_nonempty_data: bool,
-    malformed: bool,
-    #[cfg(test)]
-    frames_decoded_for_test: usize,
-}
-
-impl ShutdownRxDiscardScanner {
-    #[cfg(test)]
-    pub(crate) fn is_malformed(&self) -> bool {
-        self.malformed
-    }
-
-    /// True iff `sid` cannot be certified clean against unresolved or malformed
-    /// shutdown-RX framing state (covering both `poll_teardown_cmds` and
-    /// `drain_remaining_cmds` across `Pending` and read-budget yields):
-    /// - malformed SMP framing (`self.malformed`) fails closed for all SIDs;
-    /// - uninspected residual bytes in `io.rx` (`!residual_rx.is_empty()`) fail
-    ///   closed for all SIDs in O(1) without re-walking an unbounded suffix;
-    /// - an active payload skip taints only its own SID (`active_payload_sid`);
-    /// - a partial header `< 4` bytes (SID unknown) fails closed for all SIDs;
-    ///   a partial header `>= 4` bytes identifies its SID (`header[2..4]`),
-    ///   failing closed only for matching-SID `DATA` (`< 8` bytes or length `> 16`)
-    ///   while keeping known other-SID and control-frame prefixes clean.
-    pub(crate) fn is_ambiguous_or_dirty_for_sid(&self, residual_rx: &[u8], sid: u16) -> bool {
-        if self.malformed || !residual_rx.is_empty() {
-            return true;
-        }
-        if self.payload_remaining > 0 && self.active_payload_sid == Some(sid) {
-            return true;
-        }
-        if self.header_len > 0 {
-            if self.header_len < 4 {
-                return true;
-            }
-            let flags = self.header[1];
-            let hdr_sid = u16::from_le_bytes([self.header[2], self.header[3]]);
-            if hdr_sid == sid && flags == SmpFlags::Data as u8 {
-                if self.header_len < 8 {
-                    return true;
-                }
-                let length = u32::from_le_bytes([
-                    self.header[4],
-                    self.header[5],
-                    self.header[6],
-                    self.header[7],
-                ]) as usize;
-                if length > SMP_HEADER_SIZE {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    /// True when the incremental shutdown-RX cursor is currently mid-frame or
-    /// still has uninspected residual bytes in `residual_rx` (used to decide
-    /// whether `drain_remaining_cmds` may fall back to aligned `holds_payload_for`
-    /// on non-shutdown aborts).
-    pub(crate) fn was_used(&self) -> bool {
-        self.saw_any_frame
-            || self.saw_nonempty_data
-            || self.malformed
-            || self.header_len > 0
-            || self.payload_remaining > 0
-    }
-
-    /// True while the cursor holds an incomplete SMP header or payload (cleared
-    /// as soon as a split control frame finishes cleanly).
-    pub(crate) fn has_partial_frame(&self) -> bool {
-        self.header_len > 0 || self.payload_remaining > 0
-    }
-
-    /// True iff shutdown-read draining observed non-empty `DATA` payload bytes,
-    /// malformed SMP framing, an incomplete trailing header/payload, or
-    /// uninspected residual bytes in `io.rx` (complete `ACK`/`FIN`/0-byte `DATA`
-    /// control frames leave this `false` so idle `BrokenIdle` is preserved).
-    pub(crate) fn had_truncated_or_payload_rx(&self, residual_rx: &[u8]) -> bool {
-        self.saw_nonempty_data
-            || self.malformed
-            || self.header_len > 0
-            || self.payload_remaining > 0
-            || !residual_rx.is_empty()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn frames_decoded_for_test(&self) -> usize {
-        self.frames_decoded_for_test
-    }
-
-    /// Scans at most `*frame_budget` SMP frames from `chunk`, returning the
-    /// exact number of bytes consumed so uninspected coalesced bytes stay in
-    /// `io.rx` for the next self-woken poll without monopolizing `SmpReadCell`.
-    pub(crate) fn feed_budgeted(
-        &mut self,
-        shared: &SmpShared,
-        mut chunk: &[u8],
-        frame_budget: &mut usize,
-    ) -> usize {
-        let orig_len = chunk.len();
-        if self.malformed {
-            // Once malformed, fail closed for all future refusals and discard
-            // remaining garbage bytes without spinning.
-            return orig_len;
-        }
-        while !chunk.is_empty() {
-            if self.payload_remaining > 0 {
-                let skip = chunk.len().min(self.payload_remaining);
-                chunk = &chunk[skip..];
-                self.payload_remaining -= skip;
-                if self.payload_remaining == 0 {
-                    self.active_payload_sid = None;
-                }
-                continue;
-            }
-            if *frame_budget == 0 {
-                break;
-            }
-            let need = SMP_HEADER_SIZE - self.header_len;
-            let take = chunk.len().min(need);
-            self.header[self.header_len..self.header_len + take].copy_from_slice(&chunk[..take]);
-            self.header_len += take;
-            chunk = &chunk[take..];
-
-            if self.header_len >= 1 && self.header[0] != SMP_ID {
-                self.malformed = true;
-                shared.note_truncated_rx_on_failure();
-                return orig_len;
-            }
-            if self.header_len >= 8 && !self.prefix_reported {
-                let flags = self.header[1];
-                let sid = u16::from_le_bytes([self.header[2], self.header[3]]);
-                let length = u32::from_le_bytes([
-                    self.header[4],
-                    self.header[5],
-                    self.header[6],
-                    self.header[7],
-                ]) as usize;
-                if length < SMP_HEADER_SIZE {
-                    self.malformed = true;
-                    shared.note_truncated_rx_on_failure();
-                    return orig_len;
-                }
-                if flags == SmpFlags::Data as u8 && length > SMP_HEADER_SIZE {
-                    self.prefix_reported = true;
-                    self.saw_nonempty_data = true;
-                    // Publish sticky shared dirty-RX evidence BEFORE discarding
-                    // non-empty DATA bytes so a subsequent Pending -> shutdown
-                    // completion, read error, abort, or Drop cannot publish
-                    // BrokenIdle despite skipped response/state bytes (#5115587176).
-                    shared.note_truncated_rx_on_failure();
-                    if let Some(entry) = shared.get_session(sid) {
-                        let mut core = entry.core.lock().unwrap_or_else(PoisonError::into_inner);
-                        core.note_post_death_rx_payload();
-                    }
-                }
-            }
-            if self.header_len == SMP_HEADER_SIZE {
-                *frame_budget -= 1;
-                self.saw_any_frame = true;
-                #[cfg(test)]
-                {
-                    self.frames_decoded_for_test += 1;
-                }
-                match SmpHeader::decode(&self.header) {
-                    Ok(h) => {
-                        self.payload_remaining = h.payload_len();
-                        self.active_payload_sid = (self.payload_remaining > 0).then_some(h.sid);
-                        self.header_len = 0;
-                        self.prefix_reported = false;
-                    }
-                    Err(_) => {
-                        self.malformed = true;
-                        shared.note_truncated_rx_on_failure();
-                        return orig_len;
-                    }
-                }
-            }
-        }
-        orig_len - chunk.len()
-    }
-}
-
 /// The bytes of an inbound frame's payload.
 pub(crate) enum FramePayload<'a> {
     /// Still in the read buffer.
@@ -1790,10 +890,6 @@ impl FramePayload<'_> {
             Self::Buffered(bytes) => bytes.len(),
             Self::Taken(bytes) => bytes.len(),
         }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 }
 
@@ -1826,11 +922,7 @@ pub(crate) fn dispatch_frame(
 
     // MC-SMP 3.1.5.1: unknown SID for non-SYN is a fatal protocol error.
     let Some(entry) = shared.get_session(header.sid) else {
-        // Preserve sticky dirty-RX evidence whenever rejecting a nonempty DATA
-        // frame (`thread:5118555395`) before callers advance `io.rx`, so an
-        // idle connection cannot enter `BrokenIdle` after discarding uninspected
-        // payload.
-        if header.flags == SmpFlags::Data && !payload.is_empty() {
+        if header.flags == SmpFlags::Data && payload.len() > 0 {
             shared.note_truncated_rx_on_failure();
         }
         return Err(Error::ProtocolError(format!(
@@ -1839,63 +931,37 @@ pub(crate) fn dispatch_frame(
         )));
     };
 
-    #[cfg(test)]
-    entry.run_before_dispatch_core_lock();
     let outcome = {
         let mut core = entry.core.lock().unwrap_or_else(PoisonError::into_inner);
-        if shared.is_dead() {
-            // Physical abort/death landed after `io.rx` advanced/split this
-            // frame: never push post-death `DATA` into `recv_queue` (preventing
-            // payload delivery after a terminal error!), and preserve non-empty
-            // payload evidence via `truncated_rx_on_failure` + bumped payload
-            // epoch so `BrokenIdle` and clean-refusal tracking cannot lose it.
-            if header.flags == SmpFlags::Data && !payload.is_empty() {
-                shared.note_truncated_rx_on_failure();
-                core.note_post_death_rx_payload();
-                entry.note_enqueued_payload();
+        let outcome = match header.flags {
+            SmpFlags::Data => {
+                let nonempty = payload.len() > 0;
+                let res = match payload {
+                    FramePayload::Buffered(bytes) => core.on_recv_data(&header, bytes),
+                    FramePayload::Taken(bytes) => core.on_recv_taken_data(&header, bytes),
+                };
+                match res {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        if nonempty {
+                            shared.note_truncated_rx_on_failure();
+                        }
+                        return Err(err);
+                    }
+                }
             }
-            return Ok(false);
-        }
-        let non_empty_data = header.flags == SmpFlags::Data && !payload.is_empty();
-        let recv_result = match header.flags {
-            SmpFlags::Data => match payload {
-                FramePayload::Buffered(bytes) => core.on_recv_data(&header, bytes),
-                FramePayload::Taken(bytes) => core.on_recv_taken_data(&header, bytes),
-            },
-            SmpFlags::Ack => core.on_recv_ack(&header),
-            SmpFlags::Fin => core.on_recv_fin(&header).inspect(|_| {
+            SmpFlags::Ack => core.on_recv_ack(&header)?,
+            SmpFlags::Fin => {
+                let outcome = core.on_recv_fin(&header)?;
                 // Once peer FIN transitions `state` out of `Established`, any
                 // still-pending queued tracked send can never be stamped; mark
-                // it refused now under `entry.core` lock (recording dirty when
-                // non-empty peer `DATA` payload bytes are queued or were
-                // already dequeued since the start was queued, ignoring
-                // zero-byte `DATA` frames per MC-SMP 2.2.5) while leaving any
-                // stamped send intact.
-                entry.refuse_pending_tracked_send_with_dirty(core.tracked_send_saw_payload());
-            }),
+                // it refused now under `entry.core` lock while leaving any
+                // already-stamped send intact.
+                entry.refuse_pending_tracked_send();
+                outcome
+            }
             SmpFlags::Syn => unreachable!("handled above"),
         };
-        let outcome = match recv_result {
-            Ok(outcome) => outcome,
-            Err(err) => {
-                // Preserve sticky dirty-RX and per-session payload-epoch
-                // evidence whenever rejecting a nonempty DATA frame (e.g.,
-                // out-of-order SEQNUM, WNDW regression, window overflow, or
-                // post-FIN DATA; `thread:5118555395`) BEFORE `poll_reads` or
-                // inline `read_held` advances/splits `io.rx` and publishes
-                // failure, so `on_physical_transport_failure` publishes
-                // `BrokenUnrecoverable` instead of `BrokenIdle`.
-                if non_empty_data {
-                    shared.note_truncated_rx_on_failure();
-                    core.note_post_death_rx_payload();
-                    entry.note_enqueued_payload();
-                }
-                return Err(err);
-            }
-        };
-        if non_empty_data {
-            entry.note_enqueued_payload();
-        }
         // Its reader's wait is over once something is queued for it, so the
         // driver task stops reading for it before it even runs.
         if outcome.wake_readers && core.end_reader_wait() {
@@ -1916,14 +982,6 @@ pub(crate) fn dispatch_frame(
     }
     Ok(for_reader)
 }
-
-#[cfg(test)]
-pub(crate) use tests::{
-    set_after_io_guard_unlock, set_before_probe_rx_unlock_for_test,
-    set_before_try_verify_enqueue_for_test, set_before_try_verify_retry_for_test,
-    set_before_write_inline_core_lock, set_between_step1_and_unlock,
-    set_inside_publish_terminal_hook,
-};
 
 #[cfg(test)]
 mod tests {
@@ -1949,86 +1007,6 @@ mod tests {
         static BEFORE_DRIVER_RETRY: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static BEFORE_WRITE_INLINE_CORE_LOCK: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static BEFORE_WRITE_ACK_INLINE_CORE_LOCK: RefCell<Option<Hook>> = const { RefCell::new(None) };
-        static BEFORE_PROBE_RX_UNLOCK: RefCell<Option<Hook>> = const { RefCell::new(None) };
-        static AFTER_IO_GUARD_UNLOCK: RefCell<Option<Hook>> = const { RefCell::new(None) };
-        static INSIDE_PUBLISH_TERMINAL_HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
-        static BEFORE_TRY_VERIFY_RETRY: RefCell<Option<Hook>> = const { RefCell::new(None) };
-        static BEFORE_TRY_VERIFY_ENQUEUE: RefCell<Option<Hook>> = const { RefCell::new(None) };
-    }
-
-    pub(crate) fn set_before_try_verify_enqueue_for_test(hook: impl FnOnce() + 'static) {
-        BEFORE_TRY_VERIFY_ENQUEUE.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
-    }
-
-    pub(super) fn run_before_try_verify_enqueue() {
-        let hook = BEFORE_TRY_VERIFY_ENQUEUE.with(|slot| slot.borrow_mut().take());
-        if let Some(hook) = hook {
-            hook();
-        }
-    }
-
-    pub(crate) fn set_before_try_verify_retry_for_test(hook: impl FnOnce() + 'static) {
-        BEFORE_TRY_VERIFY_RETRY.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
-    }
-
-    pub(super) fn run_before_try_verify_retry() {
-        let hook = BEFORE_TRY_VERIFY_RETRY.with(|slot| slot.borrow_mut().take());
-        if let Some(hook) = hook {
-            hook();
-        }
-    }
-
-    fn set_before_probe_rx_unlock(hook: impl FnOnce() + 'static) {
-        BEFORE_PROBE_RX_UNLOCK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
-    }
-
-    pub(crate) fn set_before_probe_rx_unlock_for_test(hook: impl FnOnce() + 'static) {
-        set_before_probe_rx_unlock(hook);
-    }
-
-    pub(super) fn run_before_probe_rx_unlock() {
-        let hook = BEFORE_PROBE_RX_UNLOCK.with(|slot| slot.borrow_mut().take());
-        if let Some(hook) = hook {
-            hook();
-        }
-    }
-
-    thread_local! {
-        static BETWEEN_STEP1_AND_UNLOCK: RefCell<Option<Box<dyn FnOnce()>>> =
-            const { RefCell::new(None) };
-    }
-
-    pub(crate) fn set_between_step1_and_unlock(hook: impl FnOnce() + 'static) {
-        BETWEEN_STEP1_AND_UNLOCK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
-    }
-
-    pub(super) fn run_between_step1_and_unlock() {
-        let hook = BETWEEN_STEP1_AND_UNLOCK.with(|slot| slot.borrow_mut().take());
-        if let Some(hook) = hook {
-            hook();
-        }
-    }
-
-    pub(crate) fn set_after_io_guard_unlock(hook: impl FnOnce() + 'static) {
-        AFTER_IO_GUARD_UNLOCK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
-    }
-
-    pub(super) fn run_after_io_guard_unlock() {
-        let hook = AFTER_IO_GUARD_UNLOCK.with(|slot| slot.borrow_mut().take());
-        if let Some(hook) = hook {
-            hook();
-        }
-    }
-
-    pub(crate) fn set_inside_publish_terminal_hook(hook: impl FnOnce() + 'static) {
-        INSIDE_PUBLISH_TERMINAL_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
-    }
-
-    pub(super) fn run_inside_publish_terminal_hook() {
-        let hook = INSIDE_PUBLISH_TERMINAL_HOOK.with(|slot| slot.borrow_mut().take());
-        if let Some(hook) = hook {
-            hook();
-        }
     }
 
     fn set_before_driver_retry(hook: impl FnOnce() + 'static) {
@@ -2042,7 +1020,7 @@ mod tests {
         }
     }
 
-    pub(crate) fn set_before_write_inline_core_lock(hook: impl FnOnce() + 'static) {
+    fn set_before_write_inline_core_lock(hook: impl FnOnce() + 'static) {
         BEFORE_WRITE_INLINE_CORE_LOCK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
     }
 
@@ -3540,7 +2518,6 @@ mod tests {
                 b"payload",
                 WriteGate {
                     deadline: Some(dl),
-                    watchdog_deadline: Some(dl),
                     ..WriteGate::default()
                 },
             ) {
@@ -3592,7 +2569,6 @@ mod tests {
                 b"hello",
                 WriteGate {
                     deadline: Some(dl),
-                    watchdog_deadline: Some(dl),
                     ..WriteGate::default()
                 },
             ) {
@@ -4225,52 +3201,5 @@ mod tests {
             assert_eq!(log.write_calls, 0);
             assert!(log.written.is_empty());
         }
-    }
-
-    #[test]
-    fn probe_rx_holds_payload_for_wakes_driver_via_release_notice_and_defers_on_task_wanted() {
-        struct CountWaker(AtomicUsize);
-        impl Wake for CountWaker {
-            fn wake(self: Arc<Self>) {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-            fn wake_by_ref(self: &Arc<Self>) {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-
-        let (stream, _) = MockStream::new(false);
-        let cell = Arc::new(SmpReadCell::new(Box::new(stream)));
-        let shared = Arc::new(SmpShared::new());
-        let counter = Arc::new(CountWaker(AtomicUsize::new(0)));
-        let waker = Waker::from(Arc::clone(&counter));
-        let cx = Context::from_waker(&waker);
-        let _ = shared.poll_abort_requested(&cx);
-
-        // 1. While `probe_rx_holds_payload_for` holds the cell, driver contention
-        // (`lock_for_driver()`) fails both try-locks and sets `task_wanted = true`.
-        // Dropping `InlineIo` must unlock FIRST and wake the driver via `ReleaseNotice`.
-        let cell_for_hook = Arc::clone(&cell);
-        set_before_probe_rx_unlock(move || {
-            assert!(
-                cell_for_hook.lock_for_driver().is_none(),
-                "driver must see contended cell and set task_wanted"
-            );
-            assert!(cell_for_hook.is_task_wanted());
-        });
-        let weak = Arc::downgrade(&cell);
-        assert_eq!(probe_rx_holds_payload_for(&weak, &shared, 0), Some(false));
-        assert!(
-            counter.0.load(Ordering::SeqCst) >= 1,
-            "ReleaseNotice must wake SmpDriver once probe unlocks"
-        );
-        // Driver can immediately acquire the cell now with no follow-up command.
-        assert!(cell.lock_for_driver().is_some());
-        assert!(!cell.is_task_wanted());
-
-        // 2. When `task_wanted` is already set, `probe_rx_holds_payload_for`
-        // defers to the driver (`lock_for_inline` -> `None`) rather than starving it.
-        cell.set_task_wanted(true);
-        assert_eq!(probe_rx_holds_payload_for(&weak, &shared, 0), None);
     }
 }

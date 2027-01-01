@@ -10,32 +10,6 @@ use async_trait::async_trait;
 #[async_trait]
 pub(crate) trait NetworkWriter: Send + Sync + TransportSslHandler {
     async fn send(&mut self, data: &[u8]) -> TdsResult<()>;
-
-    /// Sends one packet bounded by an optional exact deadline for transports
-    /// whose commit path enforces under-lock deadlines (e.g. `[MC-SMP]`).
-    async fn send_until(
-        &mut self,
-        data: &[u8],
-        deadline: Option<tokio::time::Instant>,
-    ) -> TdsResult<()> {
-        self.send_bounded(data, deadline, deadline, None).await
-    }
-
-    /// Sends one packet with separate precommit gating (`precommit_deadline`,
-    /// `cancel`, checked before committing to the stream/command queue) and
-    /// postcommit driver stall watchdog (`watchdog_deadline`, strictly `None`
-    /// for ordinary query timeouts so they never abort a shared physical
-    /// connection, `#9`).
-    async fn send_bounded(
-        &mut self,
-        data: &[u8],
-        _precommit_deadline: Option<tokio::time::Instant>,
-        _watchdog_deadline: Option<tokio::time::Instant>,
-        _cancel: Option<&crate::core::CancelHandle>,
-    ) -> TdsResult<()> {
-        self.send(data).await
-    }
-
     fn packet_size(&self) -> u32;
     fn get_encryption_setting(&self) -> NegotiatedEncryptionSetting;
 

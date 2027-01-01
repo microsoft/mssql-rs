@@ -30,9 +30,9 @@ pub(crate) use state::MarsSettlementCounts;
 #[allow(unused_imports)]
 pub(crate) use state::{
     ActiveRequestToken, AdmittedMarsOp, CachedDescribe, ConnectionLifecycleState, EnvFields,
-    Lifecycle, LifecycleGuard, MarsClientDisposition, RequestInterval, ResetCarrierGuard,
-    ResetPhase, SharedEnvState, SharedPreparedState, TransactionState, bounded_wait,
-    command_deadline, earliest_deadline,
+    Lifecycle, LifecycleGuard, MarsSessionDisposition, RequestInterval, ResetCarrierGuard,
+    ResetPhase, SharedEnvState, SharedPreparedState, TransactionState,
+    classify_transport_for_disposal, command_deadline, earliest_deadline,
 };
 
 /// Maximum idle logical SMP sessions cached per physical MARS connection.

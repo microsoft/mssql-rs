@@ -683,16 +683,6 @@ impl TdsClient {
     /// Withdraws with `EOM | IGNORE`. A configured cancellation budget covers
     /// the write and drain together; otherwise the historical TDS limits apply.
     pub(super) async fn withdraw_sent_message(&mut self, message: SuspendedMessage) -> Withdrawal {
-        let deadline = message.cancellation_deadline();
-        self.withdraw_sent_message_with_deadline(message, deadline)
-            .await
-    }
-
-    pub(super) async fn withdraw_sent_message_with_deadline(
-        &mut self,
-        message: SuspendedMessage,
-        deadline: Option<tokio::time::Instant>,
-    ) -> Withdrawal {
         // Cached read, not a live socket probe, which would see the server's
         // answer to the half-written request as pending data and report alive.
         // msodbcsql's `FIsConnectionDead` is likewise a cached flag.
@@ -706,20 +696,7 @@ impl TdsClient {
         // Read before `resume` takes it: the server discards an ignored message
         // whole, so a reset bit already on the wire has to ride a later request.
         let carried_reset = message.reset_mode();
-
-        if let Some(mars) = self.mars.clone() {
-            let effective_deadline =
-                deadline.unwrap_or_else(|| tokio::time::Instant::now() + CANCEL_TIMEOUT);
-            return self
-                .withdraw_mars_sent_message(
-                    &mars,
-                    message,
-                    carried_reset,
-                    deadline,
-                    effective_deadline,
-                )
-                .await;
-        }
+        let deadline = message.cancellation_deadline();
 
         let mut packet_writer = PacketWriter::resume(
             message
@@ -754,7 +731,7 @@ impl TdsClient {
             }
         }
 
-        let _ = self.rearm_withdrawn_reset(carried_reset);
+        self.rearm_withdrawn_reset(carried_reset);
 
         // The server acknowledges an ignored message with a DONE. Leaving it
         // unread would desynchronize the next command.
@@ -786,177 +763,6 @@ impl TdsClient {
         }
     }
 
-    /// Withdraws a partially-sent MARS message with `EOM | IGNORE` and validates
-    /// strictly one single-message reply (`[INFO*] DONE(DONE_ERROR, !MORE,
-    /// !ATTN, !RPC_IN_BATCH, !SRVERROR)`, `docs/protocols/spec-ambiguities.md`,
-    /// `MS-TDS 2.2.1.7`) with per-poll exact deadline gating and post-EOM
-    /// catch-up across all buffer tiers.
-    ///
-    /// Arms `MarsWithdrawalGuard` *before* sending `IGNORE`, so dropping the
-    /// future during `IGNORE` flush/credit wait, during reply drain, or during
-    /// `Busy` catch-up — as well as any expiry, disqualifying prefix token,
-    /// premature EOM, or trailing payload — retires `mars` immediately without
-    /// handing back any carried reset.
-    async fn withdraw_mars_sent_message(
-        &mut self,
-        mars: &Arc<crate::connection::mars::MarsConnection>,
-        message: SuspendedMessage,
-        carried_reset: ResetConnectionMode,
-        explicit_deadline: Option<tokio::time::Instant>,
-        effective_deadline: tokio::time::Instant,
-    ) -> Withdrawal {
-        use crate::connection::mars::bounded_wait;
-        use crate::connection::transport::network_transport::SmpSettlement;
-        use crate::connection::transport::smp::ReuseProbe;
-
-        struct MarsWithdrawalGuard<'a> {
-            client: &'a mut TdsClient,
-            mars: &'a Arc<crate::connection::mars::MarsConnection>,
-            completed: bool,
-        }
-        impl Drop for MarsWithdrawalGuard<'_> {
-            fn drop(&mut self) {
-                if !self.completed {
-                    self.client.transport.mark_known_dead();
-                    self.mars.mark_unrecoverable();
-                }
-            }
-        }
-
-        let mut guard = MarsWithdrawalGuard {
-            client: self,
-            mars,
-            completed: false,
-        };
-
-        let mut packet_writer = PacketWriter::resume(
-            message
-                .with_write_timeout(if explicit_deadline.is_some() {
-                    None
-                } else {
-                    Some(CANCEL_WRITE_TIMEOUT_SECS)
-                })
-                .without_cancellation(),
-            guard.client.transport.as_writer(),
-        );
-        // Propagate `effective_deadline` into `PacketWriter` -> `NetworkWriter::send_until`
-        // -> `send_smp_until` so under-lock inline and queued SMP commit checks enforce
-        // the exact deadline even if `entry.core` contention crosses expiry within a poll.
-        packet_writer.set_tokio_operation_deadline(Some(effective_deadline));
-        let ignored = bounded_wait(
-            packet_writer.cancel_current_message(),
-            Some(effective_deadline),
-            None,
-            "sending the ignore packet",
-        )
-        .await;
-        let suspended = packet_writer.suspend();
-        let send_incomplete = suspended.send_incomplete();
-        drop(suspended);
-        match ignored {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) if send_incomplete => return Withdrawal::WriteAbandoned(error),
-            Ok(Err(error)) => return Withdrawal::Failed(error),
-            Err(timeout_err) => return Withdrawal::WriteAbandoned(timeout_err),
-        }
-
-        let hand_back_reset = guard.client.rearm_withdrawn_reset(carried_reset);
-        guard.client.interrupted_read_settled = false;
-        guard.client.abort_pending_prepare_capture();
-
-        let Some(net) = guard.client.transport.as_network_mut() else {
-            return Withdrawal::Failed(crate::error::Error::ProtocolError(
-                "MARS withdrawal requires an SMP network transport".to_string(),
-            ));
-        };
-        match bounded_wait(
-            net.drain_withdrawal_answer(effective_deadline),
-            Some(effective_deadline),
-            None,
-            "draining an ignored request",
-        )
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) | Err(err) => return Withdrawal::Failed(err),
-        }
-
-        match net.probe_smp_arrived() {
-            ReuseProbe::Clean => {}
-            ReuseProbe::Busy => {
-                // `probe_smp_arrived` hit a partial frame in `io.rx`, exhausted
-                // its inline frame budget, or saw `io` busy. Await a fresh
-                // catch-up within `effective_deadline` so any undispatched
-                // trailing frame for this SID is visible before judging
-                // `smp_settlement()`, without blanket-rejecting busy siblings.
-                match bounded_wait(
-                    net.see_smp_arrived(),
-                    Some(effective_deadline),
-                    None,
-                    "catching up after MARS withdrawal EOM",
-                )
-                .await
-                {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        return Withdrawal::Failed(crate::error::Error::ConnectionClosed(
-                            "SMP transport closed during MARS withdrawal validation".to_string(),
-                        ));
-                    }
-                    Err(err) => return Withdrawal::Failed(err),
-                }
-            }
-            ReuseProbe::Stopped => {
-                return Withdrawal::Failed(crate::error::Error::ConnectionClosed(
-                    "SMP transport closed during MARS withdrawal validation".to_string(),
-                ));
-            }
-        }
-
-        // The withdrawal reply `[INFO*] DONE(DONE_ERROR)` has been validated
-        // through EOM; clear inbound history recorded from reading that reply
-        // and detach `carrier_disposition` (matching `on_reset_connection_ack`)
-        // so neither trailing zero-length `DATA + FIN` nor a later clean
-        // request followed by a clean peer-`FIN` start refusal on this checkout
-        // is poisoned by obsolete carrier history. Any subsequent failure still
-        // retires `mars` unconditionally via `MarsWithdrawalGuard::drop`.
-        if let Some(disp) = guard.client.mars_disposition() {
-            disp.clear_inbound_for_clean_withdrawal();
-        }
-        let Some(net) = guard.client.transport.as_network_mut() else {
-            return Withdrawal::Failed(crate::error::Error::ProtocolError(
-                "MARS withdrawal requires an SMP network transport".to_string(),
-            ));
-        };
-        net.set_carrier_disposition(None);
-        let settlement = net.smp_settlement();
-        let clean_post_withdrawal =
-            matches!(settlement, SmpSettlement::Clean | SmpSettlement::Ended)
-                || (settlement == SmpSettlement::Close && net.is_clean_peer_fin_without_payload());
-        if !clean_post_withdrawal || guard.client.transport.connection_known_dead() {
-            return Withdrawal::Failed(crate::error::Error::ProtocolError(
-                "MARS withdrawal answer left trailing or unsettled session state; retiring shared connection"
-                    .to_string(),
-            ));
-        }
-        // Check exact deadline *after* `net.smp_settlement()` (which acquires
-        // `entry.core`) immediately before disarming `MarsWithdrawalGuard`.
-        if tokio::time::Instant::now() >= effective_deadline {
-            return Withdrawal::Failed(crate::error::Error::TimeoutError(
-                crate::error::TimeoutErrorType::String(
-                    "Timed out draining an ignored request".to_string(),
-                ),
-            ));
-        }
-
-        guard.completed = true;
-        drop(guard);
-        if hand_back_reset {
-            self.hand_back_withdrawn_mars_reset();
-        }
-        Withdrawal::Done
-    }
-
     /// Hands back the RESETCONNECTION bit a withdrawn message carried away.
     ///
     /// Packet #1 recorded the dispatch, but the server discards the whole
@@ -968,31 +774,15 @@ impl TdsClient {
     /// as the bit goes out (`SendPacket`, `tds/TdsSend.cpp`) and re-arms only on
     /// pooled reuse (`odbc/sqlcmisc.cpp`). It has the same hole and never
     /// notices, having no reset-acknowledgement check to break.
-    ///
-    /// A MARS reset is re-armed on the connection, where any session's next
-    /// request can take it, so only once the server has answered the withdrawal:
-    /// returns `true` when [`Self::hand_back_withdrawn_mars_reset`] must follow
-    /// that answer.
-    pub(super) fn rearm_withdrawn_reset(&mut self, carried_reset: ResetConnectionMode) -> bool {
+    pub(super) fn rearm_withdrawn_reset(&mut self, carried_reset: ResetConnectionMode) {
         if carried_reset == ResetConnectionMode::None {
-            return false;
+            return;
         }
-        if self.mars_state.is_some() {
-            self.transport.as_writer().take_reset_dispatched();
-            self.reset_state = ResetAckState::Idle;
-            return true;
-        }
-        // Also clears the dispatch record packet 1 left behind.
-        self.transport.as_writer().set_reset_mode(carried_reset);
-        false
-    }
-
-    /// Records that a MARS reset's carrying message was answered as withdrawn so
-    /// its carrier guard re-arms the reset on the connection.
-    fn hand_back_withdrawn_mars_reset(&mut self) {
         if let Some(state) = self.mars_state.as_mut() {
             state.reset_withdrawn = true;
         }
+        // Also clears the dispatch record packet 1 left behind.
+        self.transport.as_writer().set_reset_mode(carried_reset);
     }
 
     /// Completes a send, retracting the half-sent message when serialization

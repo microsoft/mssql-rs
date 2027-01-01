@@ -2645,27 +2645,12 @@ async fn withdrawn_smp_session_peer_fin_during_credit_wait_spares_siblings() {
 #[tokio::test(start_paused = true)]
 async fn an_oversized_withdrawal_answer_is_refused() {
     fn info_padded_withdrawal(total_len: usize) -> Vec<u8> {
-        // Structurally valid MS-TDS 2.2.7.13 INFO token (1 byte kind + 2 byte
-        // declared length + 14 fixed bytes + UTF-16LE MsgText) plus 13-byte
-        // DONE_ERROR. When `total_len` is odd (e.g. 8_193 > 8_192), the 1 extra
-        // byte is trailing padding that fails the size cap before token checks.
+        // One INFO token (1 byte kind + 2 byte len + body) plus 13-byte DONE_ERROR.
         let body_len = total_len - DONE_TOKEN_LEN - 3;
-        let msg_units = (body_len - 14) / 2;
-        let extra = (body_len - 14) % 2;
         let mut out = Vec::with_capacity(total_len);
         out.push(0xAB);
         out.extend_from_slice(&u16::try_from(body_len).unwrap().to_le_bytes());
-        out.extend_from_slice(&3621u32.to_le_bytes()); // Number
-        out.push(0); // State
-        out.push(0); // Class
-        out.extend_from_slice(&u16::try_from(msg_units).unwrap().to_le_bytes()); // MsgLen
-        for _ in 0..msg_units {
-            out.extend_from_slice(&u16::from(b' ').to_le_bytes());
-        }
-        out.push(0); // ServerName len
-        out.push(0); // ProcName len
-        out.extend_from_slice(&0u32.to_le_bytes()); // LineNumber
-        out.resize(out.len() + extra, 0);
+        out.resize(out.len() + body_len, 0);
         out.extend_from_slice(&done_token(0x0002));
         assert_eq!(out.len(), total_len);
         out
@@ -4159,7 +4144,7 @@ async fn smp_transport_helpers_and_error_guards() {
     // not on plain packets, and stops after being cleared.
     let hook_hits = Arc::new(AtomicUsize::new(0));
     let hits_clone = Arc::clone(&hook_hits);
-    transport.set_on_reset_enqueued(Some(Arc::new(move |_| {
+    transport.set_on_reset_enqueued(Some(Arc::new(move || {
         hits_clone.fetch_add(1, Ordering::SeqCst);
     })));
     transport.begin_packet_send();
@@ -5999,10 +5984,12 @@ async fn a_request_start_is_refused_over_response_data_queued_while_it_waits_for
 }
 
 /// A request waiting for credit is not sent when its cancellation comes with
-/// the credit before its next poll, nor once its precommit deadline has passed
-/// — even before tokio's millisecond-rounded timer fires (`#9`). Because the
-/// precommit check runs before wire commit and under `cmd_gate`, nothing reaches
-/// the wire and the session stays clean.
+/// the credit before its next poll, nor once its deadline's timer has fired. A
+/// deadline that has passed before its timer, which tokio rounds up to the next
+/// millisecond, fires loses that race, as a socket write does: the request is
+/// sent and reported as timed out. Whatever is sent is recorded, so the
+/// request's response stays owed and the session is settled by what reached
+/// the wire.
 #[tokio::test(start_paused = true)]
 async fn a_request_send_racing_its_cancellation_or_deadline_records_what_it_sends() {
     for case in ["cancel", "deadline unfired", "deadline fired"] {
@@ -6079,13 +6066,18 @@ async fn a_request_send_racing_its_cancellation_or_deadline_records_what_it_send
             ),
             _ => assert!(matches!(result, Err(TimeoutError(_))), "{case}: {result:?}"),
         }
+        let sent = case == "deadline unfired";
         let written = read_peer_frame_within(&mut server, Duration::from_millis(100)).await;
-        assert!(
-            written.is_none(),
-            "{case}: expired/cancelled precommit send must write nothing, got {written:?}"
-        );
-        assert!(!transport.smp_response_owed(), "{case}");
-        assert!(transport.is_smp_clean(), "{case}");
+        match &written {
+            Some((_, packet)) => {
+                assert!(sent, "{case}: wrote {packet:?}");
+                assert_eq!(&packet[PacketWriter::PACKET_HEADER_SIZE..], b"second");
+                assert_eq!(packet[1] & PacketStatusFlags::Eom as u8, 1, "{case}");
+            }
+            None => assert!(!sent, "{case}: nothing written"),
+        }
+        assert_eq!(transport.smp_response_owed(), sent, "{case}");
+        assert_eq!(transport.is_smp_clean(), !sent, "{case}");
     }
 }
 
@@ -6606,7 +6598,7 @@ async fn a_queued_request_start_is_refused_over_response_data_dispatched_before_
         transport.smp_request.awaiting_bulk_load = case == "bulk load data";
         let hook_hits = Arc::new(AtomicUsize::new(0));
         let hits = Arc::clone(&hook_hits);
-        transport.set_on_reset_enqueued(Some(Arc::new(move |_| {
+        transport.set_on_reset_enqueued(Some(Arc::new(move || {
             hits.fetch_add(1, Ordering::SeqCst);
         })));
         // Stamped and being written, so the request waits behind it in the queue.
@@ -9457,6 +9449,10 @@ async fn pre_stamp_reset_phases_multi_packet_coalesced_and_early_continuation_re
         } else {
             TdsPacketReader::reset_reader(&mut transport);
         }
+        assert!(
+            !transport.is_pre_stamp_response(),
+            "{case}: clearing framed pre-stamp must reset is_pre_stamp_response"
+        );
 
         // Drain sibling so p2 stamps & writes (`reserved_sends == 0`).
         let written = drain_sibling(&mut server, &sibling_session, sid, &busy, &case).await;

@@ -6,7 +6,7 @@
 mod lifecycle_and_settlement;
 mod state_and_cache;
 
-pub(super) use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+pub(super) use std::sync::atomic::{AtomicUsize, Ordering};
 pub(super) use std::sync::{Arc, Weak};
 pub(super) use std::time::Duration;
 
@@ -22,10 +22,10 @@ pub(super) use crate::connection::transport::network_transport::{
     NetworkTransport, SmpSettlement, SmpTransportTemplate,
 };
 pub(super) use crate::connection::transport::smp::{
-    INITIAL_SMP_WINDOW, MAX_GROWN_SMP_RECV_WINDOW, MAX_SMP_RECV_WINDOW, SMP_HEADER_SIZE, SmpFlags,
-    SmpHeader, SmpMultiplexer, SmpRecvWindow, SmpSession,
+    INITIAL_SMP_WINDOW, MAX_GROWN_SMP_RECV_WINDOW, MAX_SMP_RECV_WINDOW, ReuseProbe,
+    SMP_HEADER_SIZE, SmpFlags, SmpHeader, SmpMultiplexer, SmpRecvWindow, SmpSession,
 };
-pub(super) use crate::core::{CancelHandle, EncryptionSetting, TdsResult, Version};
+pub(super) use crate::core::{CancelHandle, EncryptionSetting, Version};
 pub(super) use crate::error::{Error, TimeoutErrorType};
 pub(super) use crate::handler::handler_factory::create_test_negotiated_settings_internal;
 pub(super) use crate::io::reader_writer::NetworkWriter;

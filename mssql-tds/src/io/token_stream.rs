@@ -160,23 +160,6 @@ impl RowPauseState {
     pub(crate) fn columns(&self) -> &[ColumnMetadata] {
         &self.metadata.columns
     }
-
-    /// Returns the smallest column index from which zero wire payload bytes
-    /// remain for this row: `columns.len()` for ordinary `ROW`, or for `NBCROW`
-    /// the index just past the last non-NULL column in the bitmap (`0` for a
-    /// 0-column row or an all-NULL `NBCROW`). Computed once per row on SMP so
-    /// subsequent column exits check `next_col >= end_col` in O(1).
-    pub(crate) fn wire_row_end_col(&self) -> usize {
-        let cols = self.metadata.columns.len();
-        let Some(bitmap) = self.nbc_null_bitmap.as_ref() else {
-            return cols;
-        };
-        let mut end = cols;
-        while end > 0 && bitmap[(end - 1) / 8] & (1 << ((end - 1) % 8)) != 0 {
-            end -= 1;
-        }
-        end
-    }
 }
 
 /// Active PLP stream state captured when row decoding is paused at a PLP column.

@@ -291,12 +291,6 @@ pub(crate) struct SmpSessionCore {
     /// queued so `SmpDriver::stamp_cmd` still refuses it even if the reader
     /// already emptied `recv_queue` before stamping.
     recv_payload_epoch: u64,
-    /// `recv_payload_epoch` snapshot recorded when the latest tracked request
-    /// start was queued (`SmpSessionEntry::begin_tracked_send`), so `SmpFlags::Fin`
-    /// and shutdown teardown still freeze `TRACKED_SEND_REFUSED_DIRTY` if stale
-    /// non-empty `DATA` arrived and was drained before `FIN` (ignoring zero-byte
-    /// `DATA` frames per `MC-SMP 2.2.5`).
-    tracked_send_start_epoch: u64,
 }
 
 impl SmpSessionCore {
@@ -340,33 +334,12 @@ impl SmpSessionCore {
             block_bytes: 0,
             reader_waiting: false,
             recv_payload_epoch: 0,
-            tracked_send_start_epoch: 0,
         }
     }
 
     /// Monotonic count of non-empty inbound `DATA` payloads dequeued so far.
     pub(crate) fn recv_payload_epoch(&self) -> u64 {
         self.recv_payload_epoch
-    }
-
-    /// Bumps `recv_payload_epoch` when a non-empty inbound `DATA` frame is
-    /// discarded under `entry.core` because physical transport death arrived
-    /// mid-dispatch, keeping `tracked_send_saw_payload()` dirty for any queued
-    /// tracked start.
-    pub(crate) fn note_post_death_rx_payload(&mut self) {
-        self.recv_payload_epoch = self.recv_payload_epoch.wrapping_add(1);
-    }
-
-    /// Captures the current [`Self::recv_payload_epoch`] for a newly queued
-    /// tracked request start.
-    pub(crate) fn note_tracked_send_epoch(&mut self) {
-        self.tracked_send_start_epoch = self.recv_payload_epoch;
-    }
-
-    /// True if non-empty inbound `DATA` payload bytes are currently queued or
-    /// were dequeued since the latest tracked request start was queued.
-    pub(crate) fn tracked_send_saw_payload(&self) -> bool {
-        self.has_queued_recv_bytes() || self.recv_payload_epoch != self.tracked_send_start_epoch
     }
 
     /// Marks the session's reader as waiting; `true` if it was not.
@@ -430,11 +403,6 @@ impl SmpSessionCore {
     #[cfg(test)]
     pub(crate) fn recv_queue_len(&self) -> usize {
         self.recv_queue.len()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn seq_num_for_send(&self) -> u32 {
-        self.seq_num_for_send
     }
 
     #[cfg(test)]

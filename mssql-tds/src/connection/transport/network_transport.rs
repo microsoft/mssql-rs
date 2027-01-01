@@ -53,9 +53,7 @@ use async_trait::async_trait;
 use byteorder::{BigEndian, ByteOrder, LittleEndian};
 use smp_io::{AttentionSender, SmpReadWait, SmpRequestFacts, TransportIo, UnparsedEnd};
 #[allow(unused_imports)]
-pub(crate) use smp_io::{
-    SmpSettlement, SmpTransportTemplate, UnframedTdsServerErrorScanner, is_clean_withdrawal_done,
-};
+pub(crate) use smp_io::{SmpSettlement, SmpTransportTemplate};
 use std::cmp::min;
 use std::future::{Future, poll_fn};
 use std::io::Error;
@@ -1678,47 +1676,8 @@ impl NetworkWriter for NetworkTransport {
         'life1: 'async_trait,
         Self: 'async_trait,
     {
-        self.send_until(data, None)
-    }
-
-    fn send_until<'life0, 'life1, 'async_trait>(
-        &'life0 mut self,
-        data: &'life1 [u8],
-        deadline: Option<tokio::time::Instant>,
-    ) -> Pin<Box<dyn Future<Output = TdsResult<()>> + Send + 'async_trait>>
-    where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        Self: 'async_trait,
-    {
         if matches!(self.stream, Some(TransportIo::Smp(_))) {
-            Box::pin(self.send_smp_until(data, deadline))
-        } else {
-            Box::pin(self.send_direct(data))
-        }
-    }
-
-    fn send_bounded<'life0, 'life1, 'life2, 'async_trait>(
-        &'life0 mut self,
-        data: &'life1 [u8],
-        precommit_deadline: Option<tokio::time::Instant>,
-        watchdog_deadline: Option<tokio::time::Instant>,
-        cancel: Option<&'life2 crate::core::CancelHandle>,
-    ) -> Pin<Box<dyn Future<Output = TdsResult<()>> + Send + 'async_trait>>
-    where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        'life2: 'async_trait,
-        Self: 'async_trait,
-    {
-        if matches!(self.stream, Some(TransportIo::Smp(_))) {
-            Box::pin(self.send_smp_bounded(
-                data,
-                precommit_deadline,
-                watchdog_deadline,
-                cancel,
-                false,
-            ))
+            Box::pin(self.send_smp_until(data, None))
         } else {
             Box::pin(self.send_direct(data))
         }
@@ -2150,28 +2109,19 @@ impl NetworkTransport {
         self.read_tds_packet().await
     }
 
-    fn note_smp_framed_payload_bytes(&mut self, packet_size: usize) {
-        if let Some(TransportIo::Smp(smp)) = self.stream.as_mut() {
-            smp.delivered_payload_bytes +=
-                packet_size.saturating_sub(PacketWriter::PACKET_HEADER_SIZE) as u64;
-        }
-    }
-
-    fn finish_framed_tds_packet(&mut self, packet_size: usize) {
-        self.tds_read_buffer.remove_header_from_packet(packet_size);
-    }
-
     async fn read_tds_packet(&mut self) -> TdsResult<()> {
         let remaining_bytes = self.tds_read_buffer.get_remaining_byte_count();
         if remaining_bytes > 0 {
             // Move the remaining bytes to the beginning of the buffer.
             self.tds_read_buffer.shift_data_to_front();
             let new_packet_size = self.get_new_tds_packet().await?;
-            self.finish_framed_tds_packet(new_packet_size);
+            self.tds_read_buffer
+                .remove_header_from_packet(new_packet_size);
         } else {
             self.tds_read_buffer.reset_to_length(0);
             let new_packet_size = self.get_new_tds_packet().await?;
-            self.finish_framed_tds_packet(new_packet_size);
+            self.tds_read_buffer
+                .remove_header_from_packet(new_packet_size);
         }
         Ok(())
     }
@@ -2216,7 +2166,8 @@ impl NetworkTransport {
         else {
             return Ok(false);
         };
-        self.finish_framed_tds_packet(new_packet_size);
+        self.tds_read_buffer
+            .remove_header_from_packet(new_packet_size);
         Ok(true)
     }
 
@@ -2271,7 +2222,7 @@ impl NetworkTransport {
                 }
                 match self.poll_new_tds_packet_with_budget(context, true, &mut budget) {
                     Ok(Some(packet_size)) => {
-                        self.finish_framed_tds_packet(packet_size);
+                        self.tds_read_buffer.remove_header_from_packet(packet_size);
                     }
                     Ok(None) => {
                         if let Some(TransportIo::Smp(smp)) = self.stream.as_ref() {
@@ -2492,7 +2443,6 @@ impl NetworkTransport {
             &mut self.tds_read_buffer.working_buffer[base_offset..base_offset + packet_size]
                 .hex_dump()
         );
-        self.note_smp_framed_payload_bytes(packet_size);
         Ok(Some(packet_size))
     }
 
@@ -2638,12 +2588,6 @@ impl NetworkTransport {
                         if smp.session.is_dead() {
                             self.set_known_dead();
                         }
-                        if self
-                            .try_expose_retired_fatal_partial_packet(base_offset, bytes_available)
-                        {
-                            self.note_smp_framed_payload_bytes(bytes_available);
-                            return Ok(Some(bytes_available));
-                        }
                         return Err(error);
                     }
                     Poll::Ready(Ok(bytes_read)) => Poll::Ready(bytes_read),
@@ -2651,32 +2595,10 @@ impl NetworkTransport {
             };
             match read {
                 Poll::Pending => {
-                    // If a separate SMP DATA frame already completed a verified
-                    // fatal ERROR(>=20) inside this stalled partial packet
-                    // (`cur < fatal_end && next >= fatal_end`), retire the
-                    // physical mux and expose the partial packet immediately so
-                    // typed reads surface SQL 50000/class 20 instead of hanging
-                    // (leaves incomplete ERROR, class 16, and complete packets
-                    // completely untouched).
-                    if self.try_expose_retired_fatal_partial_packet(base_offset, bytes_available) {
-                        if let Some(TransportIo::Smp(smp)) = self.stream.as_ref() {
-                            smp.session.end_read_wait();
-                        }
-                        self.mark_connection_broken();
-                        self.note_smp_framed_payload_bytes(bytes_available);
-                        return Ok(Some(bytes_available));
-                    }
                     self.park_partial_packet(base_offset, bytes_available);
                     return Ok(None);
                 }
-                Poll::Ready(0) => {
-                    if self.try_expose_retired_fatal_partial_packet(base_offset, bytes_available) {
-                        self.set_known_dead();
-                        self.note_smp_framed_payload_bytes(bytes_available);
-                        return Ok(Some(bytes_available));
-                    }
-                    return Err(self.closed_mid_packet(bytes_available));
-                }
+                Poll::Ready(0) => return Err(self.closed_mid_packet(bytes_available)),
                 Poll::Ready(bytes_read) => bytes_available += bytes_read,
             }
         }
@@ -3658,23 +3580,11 @@ impl NetworkTransport {
             .ok_or_else(|| {
                 crate::error::Error::ImplementationError("No buffered token to consume".to_string())
             })?;
-        let head: [u8; 3] = {
-            let slice = self.tds_read_buffer.get_buffered_slice();
-            [
-                slice[0],
-                slice.get(1).copied().unwrap_or(0),
-                slice.get(2).copied().unwrap_or(0),
-            ]
-        };
         log_received_token(&TokenType::try_from(token_type_byte)?, token_type_byte);
         self.tds_read_buffer.consume_bytes(length)?;
         if ends_response {
             self.note_response_done();
         }
-        if length >= 3 {
-            self.note_smp_buffered_control_token(&head);
-        }
-        self.rearm_smp_fatal_scanner_at_token_boundary();
         Ok(())
     }
 
@@ -3695,14 +3605,12 @@ impl NetworkTransport {
 
         if token == TokenType::Row as u8 {
             self.tds_read_buffer.consume_bytes(1)?;
-            let pause_state = RowPauseState {
+            return Ok(Some(RowPauseState {
                 next_column_index: 0,
                 metadata: Arc::clone(metadata),
                 nbc_null_bitmap: None,
                 decryptor: decryptor.clone(),
-            };
-            self.note_smp_row_started(&pause_state);
-            return Ok(Some(pause_state));
+            }));
         }
 
         if token != TokenType::NbcRow as u8 {
@@ -3726,14 +3634,12 @@ impl NetworkTransport {
             bitmap
         };
         self.tds_read_buffer.consume_bytes(1 + bitmap_len)?;
-        let pause_state = RowPauseState {
+        Ok(Some(RowPauseState {
             next_column_index: 0,
             metadata: Arc::clone(metadata),
             nbc_null_bitmap: Some(bitmap),
             decryptor: decryptor.clone(),
-        };
-        self.note_smp_row_started(&pause_state);
-        Ok(Some(pause_state))
+        }))
     }
 
     /// Decodes the next ordinary buffered column without consuming on a miss.
@@ -3766,7 +3672,6 @@ impl NetworkTransport {
             return Ok(None);
         };
         self.tds_read_buffer.consume_bytes(used)?;
-        self.maybe_rearm_smp_at_wire_row_end(target + 1);
         Ok(Some(value))
     }
 
@@ -3804,7 +3709,6 @@ impl NetworkTransport {
             return Ok(None);
         };
         self.tds_read_buffer.consume_bytes(used)?;
-        self.maybe_rearm_smp_at_wire_row_end(target + 1);
         Ok(Some((value, base)))
     }
 
@@ -3831,9 +3735,6 @@ impl NetworkTransport {
             return Ok(None);
         };
         self.tds_read_buffer.consume_bytes(used)?;
-        if stream.is_none() {
-            self.maybe_rearm_smp_at_wire_row_end(target + 1);
-        }
         Ok(Some(stream))
     }
 
@@ -3861,7 +3762,6 @@ impl NetworkTransport {
         };
         let Some(mut stream) = stream else {
             self.tds_read_buffer.consume_bytes(header_used)?;
-            self.maybe_rearm_smp_at_wire_row_end(target + 1);
             return Ok(Some(None));
         };
         let Some(remaining) = buffered.get(header_used..) else {
@@ -3877,7 +3777,6 @@ impl NetworkTransport {
         let known_total = stream.known_len();
         let total_read = stream.total_read();
         self.tds_read_buffer.consume_bytes(total_used)?;
-        self.maybe_rearm_smp_at_wire_row_end(target + 1);
         Ok(Some(Some((written, known_total, total_read))))
     }
 
@@ -3900,11 +3799,6 @@ impl NetworkTransport {
                 .try_read_buffered(self.tds_read_buffer.get_buffered_slice(), out)?
             {
                 self.tds_read_buffer.consume_bytes(used)?;
-                if plp_state.reached_end() {
-                    self.maybe_rearm_smp_at_wire_row_end(
-                        plp_state.row_pause_state.next_column_index,
-                    );
-                }
                 return Ok(Some(written));
             }
             if !self.try_read_tds_packet_with_budget(&mut budget)? {
@@ -3989,9 +3883,6 @@ impl NetworkTransport {
             outcome
         };
         self.tds_read_buffer.consume_bytes(consumed)?;
-        if matches!(outcome, Ok(true)) {
-            self.maybe_rearm_smp_at_wire_row_end(pause_state.next_column_index);
-        }
         outcome.map(|complete| {
             complete
                 && (pause_state.next_column_index >= end_column
@@ -4024,7 +3915,6 @@ impl NetworkTransport {
             {
                 self.note_response_done();
             }
-            self.note_smp_parsed_token(&token);
             return Ok(token);
         }
         let attention_stream = self.attention_sender();
@@ -4041,12 +3931,7 @@ impl NetworkTransport {
             .await
         };
         let (error, boundary) = match outcome {
-            InterruptibleRead::Completed(result) => {
-                if let Ok(ref token) = result {
-                    self.note_smp_parsed_token(token);
-                }
-                return result;
-            }
+            InterruptibleRead::Completed(result) => return result,
             InterruptibleRead::Interrupted { error, boundary } => (error, boundary),
         };
         let Some((deadline, completed)) = boundary else {
@@ -4121,12 +4006,7 @@ impl NetworkTransport {
             .await
         };
         let (error, boundary) = match outcome {
-            InterruptibleRead::Completed(result) => {
-                if result.is_ok() {
-                    self.rearm_smp_fatal_scanner_at_token_boundary();
-                }
-                return result;
-            }
+            InterruptibleRead::Completed(result) => return result,
             InterruptibleRead::Interrupted { error, boundary } => (error, boundary),
         };
         let Some((deadline, completed)) = boundary else {
@@ -4200,24 +4080,7 @@ impl NetworkTransport {
         };
         self.nbc_bitmap_scratch = nbc_bitmap_scratch;
         let (error, boundary) = match outcome {
-            InterruptibleRead::Completed(result) => {
-                match &result {
-                    Ok(RowReadResult::Token(token)) => {
-                        self.note_smp_parsed_token(token);
-                    }
-                    Ok(RowReadResult::RowWritten) => {
-                        self.rearm_smp_fatal_scanner_at_token_boundary();
-                    }
-                    Ok(RowReadResult::RowPaused(pause_state)) => {
-                        self.note_smp_row_started(pause_state);
-                    }
-                    Ok(RowReadResult::PlpPaused(plp_state)) => {
-                        self.note_smp_plp_row_started(&plp_state.row_pause_state);
-                    }
-                    _ => {}
-                }
-                return result;
-            }
+            InterruptibleRead::Completed(result) => return result,
             InterruptibleRead::Interrupted { error, boundary } => (error, boundary),
         };
         let Some((deadline, completed)) = boundary else {
@@ -4276,18 +4139,7 @@ impl NetworkTransport {
         };
         self.nbc_bitmap_scratch = nbc_bitmap_scratch;
         let (error, boundary) = match outcome {
-            InterruptibleRead::Completed(result) => {
-                match &result {
-                    Ok(RowHeader::Token(token)) => {
-                        self.note_smp_parsed_token(token);
-                    }
-                    Ok(RowHeader::Positioned(pause_state)) => {
-                        self.note_smp_row_started(pause_state);
-                    }
-                    _ => {}
-                }
-                return result;
-            }
+            InterruptibleRead::Completed(result) => return result,
             InterruptibleRead::Interrupted { error, boundary } => (error, boundary),
         };
         let Some((deadline, completed)) = boundary else {
@@ -4350,21 +4202,7 @@ impl NetworkTransport {
             .await
         };
         let (error, boundary) = match outcome {
-            InterruptibleRead::Completed(result) => {
-                match &result {
-                    Ok(RowReadResult::Token(token)) => {
-                        self.note_smp_parsed_token(token);
-                    }
-                    Ok(RowReadResult::RowWritten) => {
-                        self.rearm_smp_fatal_scanner_at_token_boundary();
-                    }
-                    Ok(RowReadResult::RowPaused(pause_state)) => {
-                        self.maybe_rearm_smp_at_wire_row_end(pause_state.next_column_index);
-                    }
-                    _ => {}
-                }
-                return result;
-            }
+            InterruptibleRead::Completed(result) => return result,
             InterruptibleRead::Interrupted { error, boundary } => (error, boundary),
         };
         let Some((deadline, completed)) = boundary else {
@@ -4425,14 +4263,7 @@ impl NetworkTransport {
             .await
         };
         let (error, boundary) = match outcome {
-            InterruptibleRead::Completed(result) => {
-                if result.is_ok() && plp_state.reached_end() {
-                    self.maybe_rearm_smp_at_wire_row_end(
-                        plp_state.row_pause_state.next_column_index,
-                    );
-                }
-                return result;
-            }
+            InterruptibleRead::Completed(result) => return result,
             InterruptibleRead::Interrupted { error, boundary } => (error, boundary),
         };
         let Some((deadline, completed)) = boundary else {

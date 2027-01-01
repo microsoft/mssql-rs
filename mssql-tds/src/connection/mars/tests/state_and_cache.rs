@@ -1339,7 +1339,7 @@ async fn session_cache_grown_priority_tie_replacement_and_full_displacement() {
         panic!("expected transport");
     };
     let displaced = cache
-        .push(*d_net)
+        .push(d_net)
         .expect("full cache displaces oldest ungrown entry for grown session");
     assert_eq!(cached_sid(&displaced), (oldest_sid, 0));
     drop(displaced);
@@ -1360,7 +1360,7 @@ async fn session_cache_push_and_push_clean_client_prepare_reused_sessions() {
     let seed_session_state = |transport: &mut NetworkTransport| -> Arc<AtomicUsize> {
         let hook_hits = Arc::new(AtomicUsize::new(0));
         let hook_hits_clone = Arc::clone(&hook_hits);
-        transport.set_on_reset_enqueued(Some(Arc::new(move |_| {
+        transport.set_on_reset_enqueued(Some(Arc::new(move || {
             hook_hits_clone.fetch_add(1, Ordering::SeqCst);
         })));
         transport.set_reset_mode(ResetConnectionMode::Reset);
@@ -1784,7 +1784,7 @@ async fn session_cache_rejects_session_with_pending_queued_send_after_stale_eom(
                 assert_eq!(cache.len(), 0, "{case}");
                 if armed_reset && !split_stale {
                     assert_eq!(
-                        NetworkWriter::take_settled_reset_dispatched(&mut *transport),
+                        NetworkWriter::take_settled_reset_dispatched(&mut transport),
                         None,
                         "{case}: tracking handle preserved across rejected push"
                     );
@@ -1837,12 +1837,12 @@ async fn session_cache_rejects_session_with_pending_queued_send_after_stale_eom(
                 assert!(transport.is_smp_clean(), "{case}");
                 if armed_reset {
                     assert_eq!(
-                        NetworkWriter::take_settled_reset_dispatched(&mut *transport),
+                        NetworkWriter::take_settled_reset_dispatched(&mut transport),
                         Some(false),
                         "{case}: refused queued reset must report Some(false)"
                     );
                 }
-                assert!(cache.push(*transport).is_none(), "{case}: cached");
+                assert!(cache.push(transport).is_none(), "{case}: cached");
                 assert_eq!(cache.len(), 1, "{case}");
             }
         }
@@ -2679,16 +2679,15 @@ async fn checkin_client_guards_every_client_clause_before_clearing_and_propagate
         let (mars, _server) = recoverable_mars();
         let mut client = mars.build_session_client(None).unwrap();
         assert_eq!(
-            client.classify_for_mars_cache(),
-            crate::connection::tds_client::MarsClientCheckin::Clean,
+            client.classify_for_mars_disposition(),
+            MarsSessionDisposition::Cacheable,
             "{clause}: fresh clean"
         );
         client.set_mars_dirty_clause_for_test(clause);
         assert_eq!(
-            client.classify_for_mars_cache()
-                == crate::connection::tds_client::MarsClientCheckin::Clean,
+            client.classify_for_mars_disposition() == MarsSessionDisposition::Cacheable,
             expect_cached,
-            "{clause}: classify_for_mars_cache"
+            "{clause}: classify_for_mars_disposition"
         );
 
         mars.checkin_client(client);
@@ -2733,8 +2732,8 @@ async fn checkin_client_guards_every_client_clause_before_clearing_and_propagate
             .await
             .unwrap();
         assert_eq!(
-            client.classify_for_mars_cache(),
-            crate::connection::tds_client::MarsClientCheckin::Retire
+            client.classify_for_mars_disposition(),
+            MarsSessionDisposition::Retire
         );
 
         mars.checkin_client(client);

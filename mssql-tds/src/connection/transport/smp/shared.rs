@@ -102,10 +102,6 @@ const TRACKED_SEND_GEN_MASK: u64 = (1u64 << (64 - TRACKED_SEND_STATUS_BITS)) - 1
 const TRACKED_SEND_NONE: u64 = 0;
 const TRACKED_SEND_PENDING: u64 = 1;
 const TRACKED_SEND_REFUSED: u64 = 2;
-/// Refused because inbound payload bytes were present (in `session.recv_queue`,
-/// `io.rx` prefix, or already dequeued before stamping) rather than a clean
-/// zero-`DATA` peer `FIN`.
-const TRACKED_SEND_REFUSED_DIRTY: u64 = 3;
 
 /// Handle to one tracked queued `DATA` frame's stamp outcome on an
 /// [`SmpSessionEntry`]. Survives transport detach (`self.stream = None`) so
@@ -133,150 +129,10 @@ impl TrackedSendHandle {
     /// without writing any bytes to the wire (either at `SmpDriver::stamp_cmd`,
     /// linearized on peer `FIN`, or drained unstamped during driver shutdown).
     pub(crate) fn was_refused(&self) -> bool {
-        let state = self.state.load(Ordering::Acquire);
-        let shifted = self.generation.get() << TRACKED_SEND_STATUS_BITS;
-        state == (shifted | TRACKED_SEND_REFUSED) || state == (shifted | TRACKED_SEND_REFUSED_DIRTY)
-    }
-
-    /// True iff this tracked queued send was definitively refused because
-    /// inbound payload bytes were present (in `session.recv_queue`, `io.rx`
-    /// prefix, or already dequeued before stamping) rather than a clean
-    /// zero-`DATA` peer `FIN`.
-    pub(crate) fn was_refused_dirty(&self) -> bool {
-        let shifted = self.generation.get() << TRACKED_SEND_STATUS_BITS;
-        self.state.load(Ordering::Acquire) == (shifted | TRACKED_SEND_REFUSED_DIRTY)
+        self.state.load(Ordering::Acquire)
+            == ((self.generation.get() << TRACKED_SEND_STATUS_BITS) | TRACKED_SEND_REFUSED)
     }
 }
-
-/// 100% lock-free carrier dispatch gate (`CARRIER_OPEN`/`DISPATCHED`/`RELEASED`
-/// plus mechanical `OnceLock<Arc<AtomicU64>>` + `AtomicU64` generation binding)
-/// shared between a MARS [`ResetCarrierGuard`] and `[MC-SMP]` outbound sends
-/// (`write_inline` / `try_enqueue_data`), giving outbound commitment
-/// (`Open -> Dispatched`) and guard re-arm (`Open -> Released`) a single atomic
-/// winner, publishing the queued generation's refusal tracker mechanically
-/// before `drop(core)`, and keeping `MarsClientDisposition::phase` a strict
-/// leaf lock (zero mutexes acquired inside `CarrierDispatchGate`).
-pub(crate) const CARRIER_OPEN: u8 = 0;
-pub(crate) const CARRIER_DISPATCHED: u8 = 1;
-pub(crate) const CARRIER_RELEASED: u8 = 2;
-
-#[derive(Debug)]
-pub(crate) struct CarrierDispatchGate {
-    state: std::sync::atomic::AtomicU8,
-    tracked_state: std::sync::OnceLock<Arc<AtomicU64>>,
-    tracked_generation: AtomicU64,
-}
-
-impl CarrierDispatchGate {
-    pub(crate) fn new() -> Self {
-        Self {
-            state: std::sync::atomic::AtomicU8::new(CARRIER_OPEN),
-            tracked_state: std::sync::OnceLock::new(),
-            tracked_generation: AtomicU64::new(0),
-        }
-    }
-
-    pub(crate) fn is_released(&self) -> bool {
-        self.state.load(Ordering::Acquire) == CARRIER_RELEASED
-    }
-
-    pub(crate) fn is_dispatched(&self) -> bool {
-        self.state.load(Ordering::Acquire) == CARRIER_DISPATCHED
-    }
-
-    pub(crate) fn try_claim_dispatch(&self) -> bool {
-        self.state
-            .compare_exchange(
-                CARRIER_OPEN,
-                CARRIER_DISPATCHED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-    }
-
-    pub(crate) fn rollback_dispatch(&self) {
-        let _ = self.state.compare_exchange(
-            CARRIER_DISPATCHED,
-            CARRIER_OPEN,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
-    }
-
-    pub(crate) fn set_stamp_track(&self, handle: Option<TrackedSendHandle>) {
-        if let Some(handle) = handle {
-            let _ = self.tracked_state.set(handle.state);
-            self.tracked_generation
-                .store(handle.generation.get(), Ordering::Release);
-        }
-    }
-
-    pub(crate) fn force_released(&self) {
-        self.state.store(CARRIER_RELEASED, Ordering::Release);
-    }
-
-    /// Lock-free atomic seal (`CARRIER_OPEN -> CARRIER_RELEASED`), returning
-    /// `true` if sealed (or already released / refused-unstamped) and `false`
-    /// if an unacknowledged outbound send won `CARRIER_DISPATCHED`.
-    pub(crate) fn try_seal_released(&self) -> bool {
-        match self.state.compare_exchange(
-            CARRIER_OPEN,
-            CARRIER_RELEASED,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) | Err(CARRIER_RELEASED) => true,
-            Err(_) => {
-                if self.was_refused_unstamped() {
-                    self.state.store(CARRIER_RELEASED, Ordering::Release);
-                    true
-                } else {
-                    false
-                }
-            }
-        }
-    }
-
-    pub(crate) fn was_refused_unstamped(&self) -> bool {
-        if !self.is_dispatched() {
-            return false;
-        }
-        let gen_val = self.tracked_generation.load(Ordering::Acquire);
-        if gen_val == 0 {
-            return false;
-        }
-        let Some(state_atom) = self.tracked_state.get() else {
-            return false;
-        };
-        let state = state_atom.load(Ordering::Acquire);
-        let shifted = gen_val << TRACKED_SEND_STATUS_BITS;
-        state == (shifted | TRACKED_SEND_REFUSED) || state == (shifted | TRACKED_SEND_REFUSED_DIRTY)
-    }
-
-    pub(crate) fn was_refused_dirty(&self) -> bool {
-        if !self.is_dispatched() {
-            return false;
-        }
-        let gen_val = self.tracked_generation.load(Ordering::Acquire);
-        if gen_val == 0 {
-            return false;
-        }
-        let Some(state_atom) = self.tracked_state.get() else {
-            return false;
-        };
-        let shifted = gen_val << TRACKED_SEND_STATUS_BITS;
-        state_atom.load(Ordering::Acquire) == (shifted | TRACKED_SEND_REFUSED_DIRTY)
-    }
-}
-
-const LIFECYCLE_DEAD: u8 = 1 << 0;
-const LIFECYCLE_RETIRE_REQUESTED: u8 = 1 << 1;
-
-const FLAG_FAILURE_PENDING: u8 = 1 << 0;
-const FLAG_TERMINAL_RX_FINALIZED: u8 = 1 << 1;
-const FLAG_TRUNCATED_RX: u8 = 1 << 2;
-const FLAG_PEER_EOF_OBSERVED: u8 = 1 << 3;
 
 /// Shared state for a single SMP session (`SID`).
 pub(crate) struct SmpSessionEntry {
@@ -291,27 +147,11 @@ pub(crate) struct SmpSessionEntry {
     /// Serializes transitions of [`Self::streaming`] with [`SmpShared::stream_state`]
     /// so a concurrent start and clear cannot interleave between flag and count updates.
     streaming_lock: Mutex<()>,
-    /// Lock-free monotonic count of nonempty inbound `DATA` payloads pushed into
-    /// (or discarded post-death from) this session (`dispatch_frame`).
-    enqueued_payload_epoch: AtomicU64,
-    /// Lock-free monotonic mirror of `SmpSessionCore::recv_payload_epoch` bumped
-    /// on every nonempty `DATA` dequeue, allowing `MarsClientDisposition::with_rearm_allowed`
-    /// to detect late queued or pre-mirror dequeued payloads without acquiring `entry.core`.
-    dequeued_payload_epoch: AtomicU64,
     /// Stamp outcome of the latest queued `DATA` frame that opted into refusal
     /// tracking (`SendOptions::track_stamp_refusal`), packed as
     /// `(generation << 2) | status` (`0` = none/stamped, `1` = pending,
-    /// `2` = refused cleanly without writing wire bytes, `3` = refused dirty
-    /// due to inbound payload bytes).
+    /// `2` = refused without writing any wire bytes).
     tracked_send: Arc<AtomicU64>,
-    /// Monotonic ownership generation bumped on every `MarsConnection`
-    /// checkout/re-checkout so a stale finisher or carrier guard from a prior
-    /// checkout never blames a new checkout's legitimate traffic on itself (`#1`).
-    checkout_generation: AtomicU64,
-    #[cfg(test)]
-    before_state_lock: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    #[cfg(test)]
-    before_dispatch_core_lock: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl std::fmt::Debug for SmpSessionEntry {
@@ -335,77 +175,7 @@ impl SmpSessionEntry {
             send_window_notify: Notify::new(),
             streaming: AtomicBool::new(false),
             streaming_lock: Mutex::new(()),
-            enqueued_payload_epoch: AtomicU64::new(0),
-            dequeued_payload_epoch: AtomicU64::new(0),
             tracked_send: Arc::new(AtomicU64::new(TRACKED_SEND_NONE)),
-            checkout_generation: AtomicU64::new(0),
-            #[cfg(test)]
-            before_state_lock: Mutex::new(None),
-            #[cfg(test)]
-            before_dispatch_core_lock: Mutex::new(None),
-        }
-    }
-
-    pub(crate) fn note_enqueued_payload(&self) {
-        self.enqueued_payload_epoch.fetch_add(1, Ordering::Release);
-    }
-
-    pub(crate) fn note_dequeued_payload(&self) {
-        self.dequeued_payload_epoch.fetch_add(1, Ordering::Release);
-    }
-
-    pub(crate) fn payload_epochs(&self) -> (u64, u64) {
-        (
-            self.enqueued_payload_epoch.load(Ordering::Acquire),
-            self.dequeued_payload_epoch.load(Ordering::Acquire),
-        )
-    }
-
-    pub(crate) fn checkout_generation(&self) -> u64 {
-        self.checkout_generation.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn advance_checkout_generation(&self) -> u64 {
-        self.checkout_generation.fetch_add(1, Ordering::AcqRel) + 1
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_before_dispatch_core_lock(&self, hook: impl FnOnce() + Send + 'static) {
-        *self
-            .before_dispatch_core_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
-    }
-
-    #[cfg(test)]
-    pub(crate) fn run_before_dispatch_core_lock(&self) {
-        let hook = self
-            .before_dispatch_core_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(hook) = hook {
-            hook();
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_before_state_lock(&self, hook: impl FnOnce() + Send + 'static) {
-        *self
-            .before_state_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
-    }
-
-    #[cfg(test)]
-    pub(crate) fn run_before_state_lock(&self) {
-        let hook = self
-            .before_state_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(hook) = hook {
-            hook();
         }
     }
 
@@ -429,26 +199,14 @@ impl SmpSessionEntry {
     /// if a newer tracked send has already superseded it or peer `FIN` already
     /// marked it refused. Called under [`Self::core`] lock.
     pub(crate) fn finish_tracked_send(&self, generation: NonZeroU64, refused: bool) {
-        self.finish_tracked_send_status(
-            generation,
-            if refused {
+        let shifted = generation.get() << TRACKED_SEND_STATUS_BITS;
+        let expected = shifted | TRACKED_SEND_PENDING;
+        let next = shifted
+            | if refused {
                 TRACKED_SEND_REFUSED
             } else {
                 TRACKED_SEND_NONE
-            },
-        );
-    }
-
-    /// Records a stamp-time refusal caused by inbound payload bytes (`io.rx`
-    /// prefix, queued `DATA`, or epoch mismatch). Called under [`Self::core`] lock.
-    pub(crate) fn finish_tracked_send_dirty(&self, generation: NonZeroU64) {
-        self.finish_tracked_send_status(generation, TRACKED_SEND_REFUSED_DIRTY);
-    }
-
-    fn finish_tracked_send_status(&self, generation: NonZeroU64, status: u64) {
-        let shifted = generation.get() << TRACKED_SEND_STATUS_BITS;
-        let expected = shifted | TRACKED_SEND_PENDING;
-        let next = shifted | status;
+            };
         let _ = self.tracked_send.compare_exchange(
             expected,
             next,
@@ -461,20 +219,10 @@ impl SmpSessionEntry {
     /// [`Self::core`] lock once an irreversible session-state transition (such
     /// as peer `FIN`) guarantees `stamp_data` can never stamp it. An
     /// already-stamped (`NONE`) send is left untouched.
-    #[cfg(test)]
     pub(crate) fn refuse_pending_tracked_send(&self) {
-        self.refuse_pending_tracked_send_with_dirty(false);
-    }
-
-    pub(crate) fn refuse_pending_tracked_send_with_dirty(&self, dirty: bool) {
         let current = self.tracked_send.load(Ordering::Relaxed);
         if (current & TRACKED_SEND_STATUS_MASK) == TRACKED_SEND_PENDING {
-            let status = if dirty {
-                TRACKED_SEND_REFUSED_DIRTY
-            } else {
-                TRACKED_SEND_REFUSED
-            };
-            let refused = (current & !TRACKED_SEND_STATUS_MASK) | status;
+            let refused = (current & !TRACKED_SEND_STATUS_MASK) | TRACKED_SEND_REFUSED;
             self.tracked_send.store(refused, Ordering::Release);
         }
     }
@@ -513,15 +261,6 @@ impl Drop for SendCreditGuard {
     }
 }
 
-/// Reason [`SmpShared::try_send_cmd_checked`] refused a queued command under
-/// the leaf `cmd_gate` lock before pushing into `cmd_tx`.
-pub(crate) enum CmdSendError<T> {
-    Closed(T),
-    CarrierReleased(T),
-    Cancelled(T),
-    TimedOut(T),
-}
-
 #[derive(Default)]
 pub(crate) struct SessionTable {
     entries: HashMap<u16, Arc<SmpSessionEntry>>,
@@ -546,13 +285,74 @@ impl SessionTable {
     }
 }
 
+/// Lock-free single-use gate synchronizing outbound `RESETCONNECTION` packet
+/// commitment (`Open -> Dispatched`) against `ResetCarrierGuard::drop`
+/// (`Open -> Released`). Touched ONLY on reset-carrying sends; zero overhead on
+/// normal requests.
+pub(crate) struct CarrierDispatchGate {
+    state: std::sync::atomic::AtomicU8,
+}
+
+const CARRIER_OPEN: u8 = 0;
+const CARRIER_DISPATCHED: u8 = 1;
+const CARRIER_RELEASED: u8 = 2;
+
+impl CarrierDispatchGate {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: std::sync::atomic::AtomicU8::new(CARRIER_OPEN),
+        }
+    }
+
+    pub(crate) fn is_dispatched(&self) -> bool {
+        self.state.load(Ordering::Acquire) == CARRIER_DISPATCHED
+    }
+
+    /// Claims outbound dispatch (`Open -> Dispatched`); returns `false` if the
+    /// guard already released (`Released`) or another send already claimed it.
+    pub(crate) fn try_claim_dispatch(&self) -> bool {
+        self.state
+            .compare_exchange(
+                CARRIER_OPEN,
+                CARRIER_DISPATCHED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// Reopens a claimed dispatch after a pre-commit send failure.
+    pub(crate) fn rollback_dispatch(&self) {
+        let _ = self.state.compare_exchange(
+            CARRIER_DISPATCHED,
+            CARRIER_OPEN,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    /// Atomically seals an undispatched carrier (`Open -> Released`) so no late
+    /// outbound reset packet can commit after `ResetCarrierGuard::drop` re-arms.
+    pub(crate) fn try_seal_released(&self) -> bool {
+        self.state
+            .compare_exchange(
+                CARRIER_OPEN,
+                CARRIER_RELEASED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// Marks the carrier released after a validated `EOM | IGNORE` withdrawal.
+    pub(crate) fn force_released(&self) {
+        self.state.store(CARRIER_RELEASED, Ordering::Release);
+    }
+}
+
 /// Shared state owned jointly by the SMP multiplexer and its I/O driver.
 pub(crate) struct SmpShared {
-    /// Single `AtomicU8` packing `LIFECYCLE_DEAD` and `LIFECYCLE_RETIRE_REQUESTED`
-    /// so lock-free `request_retire()` and `mark_dead_with_cell`'s
-    /// `fetch_or(LIFECYCLE_DEAD, SeqCst)` share one exact `SeqCst` RMW
-    /// linearization point (a retirement ordered before `dead` always wins).
-    lifecycle_bits: std::sync::atomic::AtomicU8,
+    dead: AtomicBool,
     fatal_error: Mutex<Option<FatalSmpError>>,
     sessions: Mutex<SessionTable>,
     on_physical_failure: Mutex<Option<PhysicalFailureHook>>,
@@ -560,12 +360,13 @@ pub(crate) struct SmpShared {
     /// [`Self::request_retire`]). Unlike a queued command, the driver sees it on
     /// its next poll even while a frame write is pending on the stream.
     abort_requested: AtomicBool,
-    /// Single atomic bitmask packing `FLAG_FAILURE_PENDING`,
-    /// `FLAG_TERMINAL_RX_FINALIZED`, `FLAG_TRUNCATED_RX`, and
-    /// `FLAG_PEER_EOF_OBSERVED` so `fatal_error` staging, stop-gate visibility,
-    /// RX-finalization, and truncated-RX status publish in one atomic
-    /// `fetch_or(..., Release)` with zero split-window in either direction.
-    terminal_flags: std::sync::atomic::AtomicU8,
+    /// A session retired the connection ([`Self::request_retire`]), possibly
+    /// after a failure was published.
+    retire_requested: AtomicBool,
+    /// Sticky flag latched whenever physical failure/EOF leaves unparsed bytes
+    /// in `io.rx` or frame dispatch rejects a nonempty `DATA` frame before
+    /// advancing `io.rx`, preventing an idle connection from entering `BrokenIdle`.
+    truncated_rx_on_failure: AtomicBool,
     /// Waker of the driver task, woken by an abort request and by inline I/O.
     driver_waker: AtomicWaker,
     /// Sessions a response is being streamed to ([`Self::set_session_streaming`])
@@ -585,16 +386,6 @@ pub(crate) struct SmpShared {
     /// Commands queued for the driver task that it has not taken yet: frames are
     /// written inline only while there are none, so none waits behind them.
     queued_cmds: AtomicUsize,
-    /// Strict leaf mutex serializing `mpsc::UnboundedSender::send` against
-    /// `SmpDriver::drain_remaining_cmds` (`close_cmd_gate`), so Tokio's
-    /// two-phase mpsc push can never be mid-flight when `try_recv()` sees
-    /// `Empty` and drops `cmd_rx`.
-    cmd_gate: Mutex<bool>,
-    /// Set once `fire_physical_failure_hook` has taken the one-shot callback,
-    /// so `set_on_physical_failure` registered while terminal hook execution is
-    /// deferred to an active `SmpReadCell` holder still observes exact post-read
-    /// `truncated_rx_on_failure` instead of firing early.
-    hook_fired: AtomicBool,
     /// Buffers of written `DATA` frames, which the driver task hands back for the
     /// next queued frame, at most [`SPARE_FRAMES`].
     spare_frames: Mutex<Vec<Vec<u8>>>,
@@ -612,18 +403,6 @@ pub(crate) struct SmpShared {
     /// thread leaves the sender a closed queue.
     #[cfg(test)]
     before_data_queued: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    /// Runs right after `try_enqueue_data` drops `entry.core` and strictly
-    /// before invoking the unlocked `on_enqueued` callback.
-    #[cfg(test)]
-    before_data_enqueued_callback: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    #[cfg(test)]
-    before_see_arrived_epoch_check: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    #[cfg(test)]
-    before_cmd_tx_send: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    #[cfg(test)]
-    before_cmd_gate_lock: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    #[cfg(test)]
-    before_close_cmd_gate: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// Bits of [`SmpShared::stream_state`] counting streaming sessions, more than
@@ -650,20 +429,19 @@ impl Wake for SmpShared {
 impl SmpShared {
     pub(crate) fn new() -> Self {
         Self {
-            lifecycle_bits: std::sync::atomic::AtomicU8::new(0),
+            dead: AtomicBool::new(false),
             fatal_error: Mutex::new(None),
             sessions: Mutex::new(SessionTable::default()),
             on_physical_failure: Mutex::new(None),
             abort_requested: AtomicBool::new(false),
-            terminal_flags: std::sync::atomic::AtomicU8::new(0),
+            retire_requested: AtomicBool::new(false),
+            truncated_rx_on_failure: AtomicBool::new(false),
             driver_waker: AtomicWaker::new(),
             stream_state: AtomicU64::new(0),
             read_waiters: AtomicUsize::new(0),
             caught_up: AtomicU64::new(0),
             caught_up_notify: Notify::new(),
             queued_cmds: AtomicUsize::new(0),
-            cmd_gate: Mutex::new(false),
-            hook_fired: AtomicBool::new(false),
             spare_frames: Mutex::new(Vec::new()),
             #[cfg(test)]
             frame_buffers_allocated: AtomicUsize::new(0),
@@ -673,255 +451,11 @@ impl SmpShared {
             queued_data_frames: AtomicUsize::new(0),
             #[cfg(test)]
             before_data_queued: Mutex::new(None),
-            #[cfg(test)]
-            before_data_enqueued_callback: Mutex::new(None),
-            #[cfg(test)]
-            before_see_arrived_epoch_check: Mutex::new(None),
-            #[cfg(test)]
-            before_cmd_tx_send: Mutex::new(None),
-            #[cfg(test)]
-            before_cmd_gate_lock: Mutex::new(None),
-            #[cfg(test)]
-            before_close_cmd_gate: Mutex::new(None),
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_before_data_enqueued_callback(&self, hook: impl FnOnce() + Send + 'static) {
-        *self
-            .before_data_enqueued_callback
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
-    }
-
-    #[cfg(test)]
-    pub(crate) fn run_before_data_enqueued_callback(&self) {
-        let hook = self
-            .before_data_enqueued_callback
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(hook) = hook {
-            hook();
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_before_see_arrived_epoch_check(&self, hook: impl FnOnce() + Send + 'static) {
-        *self
-            .before_see_arrived_epoch_check
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
-    }
-
-    #[cfg(test)]
-    pub(crate) fn run_before_see_arrived_epoch_check(&self) {
-        let hook = self
-            .before_see_arrived_epoch_check
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(hook) = hook {
-            hook();
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_before_cmd_tx_send(&self, hook: impl FnOnce() + Send + 'static) {
-        *self
-            .before_cmd_tx_send
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
-    }
-
-    #[cfg(test)]
-    fn run_before_cmd_tx_send(&self) {
-        let hook = self
-            .before_cmd_tx_send
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(hook) = hook {
-            hook();
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_before_cmd_gate_lock(&self, hook: impl FnOnce() + Send + 'static) {
-        *self
-            .before_cmd_gate_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
-    }
-
-    #[cfg(test)]
-    fn run_before_cmd_gate_lock(&self) {
-        let hook = self
-            .before_cmd_gate_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(hook) = hook {
-            hook();
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_before_close_cmd_gate(&self, hook: impl FnOnce() + Send + 'static) {
-        *self
-            .before_close_cmd_gate
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
-    }
-
-    #[cfg(test)]
-    fn run_before_close_cmd_gate(&self) {
-        let hook = self
-            .before_close_cmd_gate
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(hook) = hook {
-            hook();
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn lock_cmd_gate_for_test(&self) -> std::sync::MutexGuard<'_, bool> {
-        self.cmd_gate.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Atomically checks the leaf command gate and EOF cutoff, then completes
-    /// both phases of Tokio's unbounded mpsc `send`, guaranteeing no normal
-    /// command can be mid-push when `SmpDriver::drain_remaining_cmds` closes
-    /// `cmd_rx` or slip past `peer_eof_observed` into the pre-EOF grace budget.
-    pub(crate) fn try_send_cmd<T>(
-        &self,
-        cmd_tx: &tokio::sync::mpsc::UnboundedSender<T>,
-        cmd: T,
-    ) -> Result<(), tokio::sync::mpsc::error::SendError<T>> {
-        let closed = self.cmd_gate.lock().unwrap_or_else(PoisonError::into_inner);
-        if *closed || self.peer_eof_observed() {
-            return Err(tokio::sync::mpsc::error::SendError(cmd));
-        }
-        #[cfg(test)]
-        self.run_before_cmd_tx_send();
-        self.cmd_queued();
-        match cmd_tx.send(cmd) {
-            Ok(()) => Ok(()),
-            Err(err) => {
-                self.cmd_taken();
-                Err(err)
-            }
-        }
-    }
-
-    /// Sends an ungraceful teardown command (`Shutdown { graceful: false }`)
-    /// under `cmd_gate`, bypassing the `peer_eof_observed` fence so explicit
-    /// abort escalation always preempts wedged post-EOF writes or flushes.
-    pub(crate) fn try_send_teardown_cmd<T>(
-        &self,
-        cmd_tx: &tokio::sync::mpsc::UnboundedSender<T>,
-        cmd: T,
-    ) -> Result<(), tokio::sync::mpsc::error::SendError<T>> {
-        let closed = self.cmd_gate.lock().unwrap_or_else(PoisonError::into_inner);
-        if *closed {
-            return Err(tokio::sync::mpsc::error::SendError(cmd));
-        }
-        self.cmd_queued();
-        match cmd_tx.send(cmd) {
-            Ok(()) => Ok(()),
-            Err(err) => {
-                self.cmd_taken();
-                Err(err)
-            }
-        }
-    }
-
-    /// As [`Self::try_send_cmd`], rechecking liveness, cancellation, and
-    /// deadline strictly under `cmd_gate` BEFORE claiming `dispatch_gate`
-    /// (`CARRIER_OPEN -> CARRIER_DISPATCHED`) and binding `stamp_track`, so an
-    /// expired/cancelled/closed send never flips `CARRIER_DISPATCHED` (`#8`)
-    /// and never pushes expired/cancelled bytes into `cmd_rx` (`#2`).
-    pub(crate) fn try_send_cmd_checked<T>(
-        &self,
-        cmd_tx: &tokio::sync::mpsc::UnboundedSender<T>,
-        cmd: T,
-        deadline: Option<tokio::time::Instant>,
-        cancel: Option<&crate::core::CancelHandle>,
-        dispatch_gate: Option<&CarrierDispatchGate>,
-        stamp_track: Option<&TrackedSendHandle>,
-    ) -> Result<(), CmdSendError<T>> {
-        #[cfg(test)]
-        self.run_before_cmd_gate_lock();
-        let closed = self.cmd_gate.lock().unwrap_or_else(PoisonError::into_inner);
-        if *closed || self.is_stopping_or_dead() {
-            return Err(CmdSendError::Closed(cmd));
-        }
-        if cancel.is_some_and(|c| c.cancel_token.is_cancelled()) {
-            return Err(CmdSendError::Cancelled(cmd));
-        }
-        if deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl) {
-            return Err(CmdSendError::TimedOut(cmd));
-        }
-        if let Some(gate_state) = dispatch_gate {
-            if !gate_state.try_claim_dispatch() {
-                return Err(CmdSendError::CarrierReleased(cmd));
-            }
-            if let Some(track) = stamp_track {
-                gate_state.set_stamp_track(Some(track.clone()));
-            }
-        }
-        #[cfg(test)]
-        self.run_before_cmd_tx_send();
-        self.cmd_queued();
-        match cmd_tx.send(cmd) {
-            Ok(()) => Ok(()),
-            Err(err) => {
-                self.cmd_taken();
-                if let Some(gate_state) = dispatch_gate {
-                    gate_state.rollback_dispatch();
-                }
-                Err(CmdSendError::Closed(err.0))
-            }
-        }
-    }
-
-    /// Serializes peer-EOF publication (`FLAG_PEER_EOF_OBSERVED`) with a single
-    /// `cmd_rx.len()` snapshot under `cmd_gate` so `eof_grace_cmds` and
-    /// `eof_uninspected_cmds` agree on one cutoff and no post-EOF `FIN` or
-    /// graceful `Shutdown(true)` can sneak in as pre-EOF work.
-    pub(crate) fn note_peer_eof_and_snapshot_cmd_rx(
-        &self,
-        truncated: bool,
-        snapshot_len: impl FnOnce() -> usize,
-    ) -> usize {
-        let _gate = self.cmd_gate.lock().unwrap_or_else(PoisonError::into_inner);
-        let rx_len = snapshot_len();
-        self.note_peer_eof_with_rx(truncated);
-        rx_len
-    }
-
-    /// Closes the leaf command gate and waits for every in-flight
-    /// [`Self::try_send_cmd`] push to finish before `drain_remaining_cmds`
-    /// closes `cmd_rx` and drains with `try_recv()`.
-    pub(crate) fn close_cmd_gate(&self) {
-        #[cfg(test)]
-        self.run_before_close_cmd_gate();
-        *self.cmd_gate.lock().unwrap_or_else(PoisonError::into_inner) = true;
     }
 
     pub(crate) fn wake_driver(&self) {
         self.driver_waker.wake();
-    }
-
-    pub(crate) fn note_truncated_rx_on_failure(&self) {
-        self.terminal_flags
-            .fetch_or(FLAG_TRUNCATED_RX, Ordering::Release);
-    }
-
-    pub(crate) fn truncated_rx_on_failure(&self) -> bool {
-        (self.terminal_flags.load(Ordering::Acquire) & FLAG_TRUNCATED_RX) != 0
     }
 
     // The demand counters are changed and read `SeqCst`. A reader counts its wait
@@ -1185,16 +719,11 @@ impl SmpShared {
             && self.caught_up.load(Ordering::SeqCst) < state >> STREAMING_BITS
     }
 
-    /// Registers a one-shot callback fired on the first physical transport
-    /// failure, with a probe answering whether a session retired the connection
-    /// (see [`PhysicalFailureHook`]). When [`super::io::SmpReadCell`] is
-    /// uncontended, the hook runs synchronously on the publishing thread before
-    /// waking sessions; when contended by an active cell holder, publication is
-    /// deferred until that holder releases the cell (and any outer
-    /// `MarsConnection` locks via [`super::io::DeferredFailureHook`]) so exact
-    /// `!io.rx().is_empty()` is observed without lock inversion, and sessions
-    /// are woken again once the hook runs. A callback registered after the hook
-    /// has already fired runs immediately on the caller's thread.
+    /// Registers a one-shot callback fired atomically on the first physical
+    /// transport failure (before waking sessions), with a probe answering whether
+    /// a session retired the connection (see [`PhysicalFailureHook`]). A callback
+    /// registered after the failure was published runs at once, on the caller's
+    /// thread: the driver task can fail before its caller registers.
     pub(crate) fn set_on_physical_failure(
         &self,
         hook: impl Fn(&dyn Fn() -> bool) + Send + Sync + 'static,
@@ -1203,10 +732,9 @@ impl SmpShared {
             .on_physical_failure
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        // `fire_physical_failure_hook` sets `hook_fired` under this lock before
-        // taking the hook, so the hook runs strictly once — and never before a
-        // deferred `SmpReadCell` holder finishes observing `io.rx`.
-        if !self.hook_fired.load(Ordering::Acquire) {
+        // `mark_dead` publishes `dead` before it takes the hook under this lock, so
+        // the hook runs exactly once: there, or here.
+        if !self.dead.load(Ordering::Acquire) {
             *slot = Some(Box::new(hook));
             return;
         }
@@ -1222,25 +750,11 @@ impl SmpShared {
 
     /// Asks the driver to end the connection as [`FatalSmpError::Retired`], and
     /// marks it retired even when it already failed, so its failure hook never
-    /// recovers it. It takes no lock, so it is safe from any `Drop`; the hook
-    /// runs on the driver task or on the releasing [`super::io::SmpReadCell`]
-    /// holder if terminal publication is deferred across contention.
+    /// recovers it. It takes no lock, so it is safe from any `Drop`; the hook runs
+    /// on the driver task.
     pub(crate) fn request_retire(&self) {
-        let _ = self.request_retire_inner();
-    }
-
-    /// Shared lock-free retirement RMW used by production [`Self::request_retire`]
-    /// and directly observed by race tests (`true` iff `request_retire`
-    /// linearized before `LIFECYCLE_DEAD`).
-    pub(crate) fn request_retire_inner(&self) -> bool {
-        // Lock-free (safe from any `Drop`): shares one `SeqCst` atomic with
-        // `LIFECYCLE_DEAD` so `mark_dead_with_cell`'s `fetch_or(LIFECYCLE_DEAD)`
-        // strictly linearizes every pre-publication retirement.
-        let prev = self
-            .lifecycle_bits
-            .fetch_or(LIFECYCLE_RETIRE_REQUESTED, Ordering::SeqCst);
+        self.retire_requested.store(true, Ordering::Release);
         self.request_abort();
-        (prev & LIFECYCLE_DEAD) == 0
     }
 
     /// Registers the driver's waker, then reports whether an abort was requested.
@@ -1251,141 +765,35 @@ impl SmpShared {
 
     /// A session retired the connection (see [`Self::request_retire`]).
     pub(crate) fn retire_requested(&self) -> bool {
-        (self.lifecycle_bits.load(Ordering::Acquire) & LIFECYCLE_RETIRE_REQUESTED) != 0
+        self.retire_requested.load(Ordering::Acquire)
     }
 
-    /// Stages the original physical failure error (first writer wins for plain
-    /// abort, preserving `Io(ErrorKind)` / `Protocol` over generic `Closed`,
-    /// while pre-publication `request_retire` always wins under the same
-    /// `fatal_error` mutex) and flips `FLAG_FAILURE_PENDING` immediately.
-    pub(crate) fn stage_fatal_failure(&self, error: FatalSmpError) {
-        self.store_staged_fatal_error(error);
-        self.terminal_flags
-            .fetch_or(FLAG_FAILURE_PENDING, Ordering::Release);
+    /// Latches sticky dirty-RX evidence so physical failure after rejecting a
+    /// nonempty `DATA` frame or truncating `io.rx` cannot enter `BrokenIdle`.
+    pub(crate) fn note_truncated_rx_on_failure(&self) {
+        self.truncated_rx_on_failure.store(true, Ordering::Release);
     }
 
-    /// As [`Self::stage_fatal_failure`], atomically publishing
-    /// `FLAG_FAILURE_PENDING | FLAG_TERMINAL_RX_FINALIZED | (if truncated { FLAG_TRUNCATED_RX } else { 0 })`
-    /// in a single `fetch_or(..., Release)` strictly after storing `fatal_error`,
-    /// so no concurrent reader can observe `terminal_rx_finalized` before
-    /// `failure_pending` or `failure_pending` before `terminal_rx_finalized`.
-    pub(crate) fn stage_fatal_failure_with_rx(&self, error: FatalSmpError, truncated: bool) {
-        self.store_staged_fatal_error(error);
-        let bits = FLAG_FAILURE_PENDING
-            | FLAG_TERMINAL_RX_FINALIZED
-            | if truncated { FLAG_TRUNCATED_RX } else { 0 };
-        self.terminal_flags.fetch_or(bits, Ordering::Release);
-    }
-
-    fn store_staged_fatal_error(&self, error: FatalSmpError) {
-        let mut slot = self
-            .fatal_error
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let bits = self.lifecycle_bits.load(Ordering::SeqCst);
-        if (bits & LIFECYCLE_DEAD) == 0 {
-            if (bits & LIFECYCLE_RETIRE_REQUESTED) != 0 {
-                *slot = Some(FatalSmpError::Retired(RETIRED_MESSAGE.to_string()));
-            } else {
-                slot.get_or_insert(error);
-            }
-        }
-    }
-
-    /// Finalizes the terminal RX snapshot atomically (`TERMINAL_RX_FINALIZED`
-    /// plus `TRUNCATED_RX` iff `truncated`) once the terminal owner holds `SmpIo`
-    /// exclusively with `io.stopped = true`.
-    pub(crate) fn finalize_terminal_rx(&self, truncated: bool) {
-        let bits = FLAG_TERMINAL_RX_FINALIZED | if truncated { FLAG_TRUNCATED_RX } else { 0 };
-        self.terminal_flags.fetch_or(bits, Ordering::Release);
-    }
-
-    /// Records peer EOF (`Ok(0)`) from `poll_reads` or `poll_drain_shutdown_reads`
-    /// while holding `SmpIo` exclusively with reads stopped, publishing
-    /// `PEER_EOF_OBSERVED | TERMINAL_RX_FINALIZED | (if truncated { TRUNCATED_RX } else { 0 })`
-    /// in one atomic step.
-    pub(crate) fn note_peer_eof_with_rx(&self, truncated: bool) {
-        let bits = FLAG_PEER_EOF_OBSERVED
-            | FLAG_TERMINAL_RX_FINALIZED
-            | if truncated { FLAG_TRUNCATED_RX } else { 0 };
-        self.terminal_flags.fetch_or(bits, Ordering::Release);
-    }
-
-    pub(crate) fn peer_eof_observed(&self) -> bool {
-        (self.terminal_flags.load(Ordering::Acquire) & FLAG_PEER_EOF_OBSERVED) != 0
-    }
-
-    /// True once the physical transport's terminal RX snapshot has already
-    /// finalized cleanly (`TERMINAL_RX_FINALIZED && !TRUNCATED_RX`), proving
-    /// zero undispatched partial/complete bytes existed in `io.rx` at death
-    /// (remaining `false` while any in-flight read still holds the cell).
-    pub(crate) fn terminal_rx_finalized_clean(&self) -> bool {
-        let flags = self.terminal_flags.load(Ordering::Acquire);
-        (flags & FLAG_TERMINAL_RX_FINALIZED) != 0 && (flags & FLAG_TRUNCATED_RX) == 0
+    pub(crate) fn had_truncated_rx_on_failure(&self) -> bool {
+        self.truncated_rx_on_failure.load(Ordering::Acquire)
     }
 
     /// Dead once the driver failed, and already once an abort is requested, so
     /// nothing is sent, and no session is opened or closed with a `FIN`, while the
     /// driver catches up.
     pub(crate) fn is_dead(&self) -> bool {
-        (self.lifecycle_bits.load(Ordering::Acquire) & LIFECYCLE_DEAD) != 0
-            || self.abort_requested.load(Ordering::Acquire)
-    }
-
-    /// True once the multiplexer is dead, aborting, has an unpublished inline
-    /// `io.fatal` waiting for driver publication, or observed peer EOF (`Ok(0)`).
-    pub(crate) fn is_stopping_or_dead(&self) -> bool {
-        self.is_dead()
-            || (self.terminal_flags.load(Ordering::Acquire)
-                & (FLAG_FAILURE_PENDING | FLAG_PEER_EOF_OBSERVED))
-                != 0
+        self.dead.load(Ordering::Acquire) || self.abort_requested.load(Ordering::Acquire)
     }
 
     pub(crate) fn dead_error(&self) -> Error {
-        let slot = self
-            .fatal_error
+        self.fatal_error
             .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        // Before publication (`!LIFECYCLE_DEAD`), an explicit lock-free
-        // `request_retire` takes precedence over any staged physical error.
-        // Once published (`LIFECYCLE_DEAD`), `slot` holds the immutable error.
-        let bits = self.lifecycle_bits.load(Ordering::SeqCst);
-        if (bits & LIFECYCLE_DEAD) == 0 && (bits & LIFECYCLE_RETIRE_REQUESTED) != 0 {
-            return FatalSmpError::Retired(RETIRED_MESSAGE.to_string()).to_tds_error();
-        }
-        slot.as_ref()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
             .map(FatalSmpError::to_tds_error)
             .unwrap_or_else(|| {
                 Error::ConnectionClosed("SMP transport connection is closed".to_string())
             })
-    }
-
-    /// Invokes any registered physical-failure hook strictly once.
-    pub(crate) fn fire_physical_failure_hook(&self) {
-        let hook = {
-            let mut slot = self
-                .on_physical_failure
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            self.hook_fired.store(true, Ordering::Release);
-            slot.take()
-        };
-        if let Some(hook) = hook {
-            hook(&|| self.retire_requested());
-        }
-    }
-
-    /// Wakes every session reader, send-window waiter, and catch-up waiter.
-    pub(crate) fn wake_all_waiters(&self) {
-        let entries: Vec<Arc<SmpSessionEntry>> = {
-            let table = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
-            table.entries.values().cloned().collect()
-        };
-        for entry in entries {
-            entry.recv_waker.wake();
-            entry.send_window_notify.notify_waiters();
-        }
-        self.caught_up_notify.notify_waiters();
     }
 
     /// Marks the physical SMP transport dead, invokes any registered failure
@@ -1395,57 +803,38 @@ impl SmpShared {
     /// [`FatalSmpError::Retired`], whichever path publishes it (an abort, an end
     /// of stream, a write error). The hook does not take that from the error: its
     /// probe still answers a retirement requested after the failure is published.
-    #[cfg(test)]
     pub(crate) fn mark_dead(&self, error: FatalSmpError) {
-        self.mark_dead_with_cell(error, None);
-    }
-
-    /// As [`Self::mark_dead`], synchronizing `truncated_rx_on_failure` and
-    /// one-shot physical-failure hook execution with `cell`:
-    /// - When `cell` is uncontended, sets `io.stopped = true` and observes
-    ///   exact `!io.rx().is_empty()` under the cell lock before releasing it
-    ///   and firing the hook (closing the window between inspection and
-    ///   publication and preventing new reads from starting).
-    /// - When `cell` is held by an active driver or inline reader/writer,
-    ///   defers the one-shot hook via a `SeqCst` Dekker handshake so the
-    ///   holder's `SmpIoGuard::drop` observes exact post-read `!io.rx().is_empty()`
-    ///   (preserving `BrokenIdle` for empty-cell contention while retiring any
-    ///   in-flight partial read into `BrokenUnrecoverable`).
-    pub(crate) fn mark_dead_with_cell(
-        &self,
-        error: FatalSmpError,
-        cell: Option<&crate::connection::transport::smp::io::SmpReadCell>,
-    ) {
-        let was_dead = {
-            let mut slot = self
-                .fatal_error
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            // Single `SeqCst` RMW linearizes `mark_dead_with_cell` against
-            // lock-free `request_retire()` (`fetch_or(LIFECYCLE_RETIRE_REQUESTED)`):
-            // any retirement ordered before `LIFECYCLE_DEAD` is strictly
-            // observed in `prev` and wins over the staged physical error.
-            let prev = self
-                .lifecycle_bits
-                .fetch_or(LIFECYCLE_DEAD, Ordering::SeqCst);
-            let was_dead = (prev & LIFECYCLE_DEAD) != 0;
-            if !was_dead {
-                if (prev & LIFECYCLE_RETIRE_REQUESTED) != 0 {
-                    *slot = Some(FatalSmpError::Retired(RETIRED_MESSAGE.to_string()));
-                } else {
-                    slot.get_or_insert(error);
-                }
-            }
-            was_dead
+        let error = if self.retire_requested() {
+            FatalSmpError::Retired(RETIRED_MESSAGE.to_string())
+        } else {
+            error
         };
+        self.fatal_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert(error);
+
+        let was_dead = self.dead.swap(true, Ordering::AcqRel);
         if !was_dead {
-            match cell {
-                None => self.fire_physical_failure_hook(),
-                Some(cell) => cell.publish_terminal_hook(self),
+            let hook = self
+                .on_physical_failure
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(hook) = hook {
+                hook(&|| self.retire_requested());
             }
         }
 
-        self.wake_all_waiters();
+        let entries: Vec<Arc<SmpSessionEntry>> = {
+            let table = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            table.entries.values().cloned().collect()
+        };
+        for entry in entries {
+            entry.recv_waker.wake();
+            entry.send_window_notify.notify_waiters();
+        }
+        self.caught_up_notify.notify_waiters();
     }
 
     /// Allocates a unique SID, inserts its session entry, and runs `enqueue_syn`
@@ -1460,14 +849,14 @@ impl SmpShared {
         growth_pool: Arc<SmpRecvGrowthPool>,
         enqueue_syn: impl FnOnce(&Arc<SmpSessionEntry>) -> bool,
     ) -> TdsResult<Arc<SmpSessionEntry>> {
-        if self.is_stopping_or_dead() {
+        if self.is_dead() {
             return Err(self.dead_error());
         }
         #[cfg(test)]
         tests::run_after_open_dead_fast_path();
 
         let mut table = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.is_stopping_or_dead() {
+        if self.is_dead() {
             return Err(self.dead_error());
         }
         let prev_hint = table.next_sid_hint;
