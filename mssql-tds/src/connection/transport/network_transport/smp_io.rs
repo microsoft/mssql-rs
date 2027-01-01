@@ -1273,6 +1273,20 @@ impl NetworkTransport {
         data: &[u8],
         deadline: Option<Instant>,
     ) -> TdsResult<()> {
+        self.send_smp_bounded(data, deadline, deadline, None).await
+    }
+
+    /// Writes one TDS packet over an `[MC-SMP]` session with separate precommit
+    /// gating (`precommit_deadline`, `cancel`) and postcommit driver stall
+    /// watchdog (`watchdog_deadline`, strictly `None` for ordinary queries so
+    /// local query timeouts never abort shared physical I/O, `#9`).
+    pub(super) async fn send_smp_bounded(
+        &mut self,
+        data: &[u8],
+        precommit_deadline: Option<Instant>,
+        watchdog_deadline: Option<Instant>,
+        cancel: Option<&crate::core::CancelHandle>,
+    ) -> TdsResult<()> {
         if self.known_dead {
             return Err(crate::error::Error::ConnectionClosed(
                 "Cannot send: connection or session is closed or broken".to_string(),
@@ -1346,8 +1360,8 @@ impl NetworkTransport {
         let res = session
             .send_data_gated(
                 data,
-                deadline,
-                None,
+                precommit_deadline,
+                cancel,
                 SendOptions {
                     // The response cannot start before the EOM packet, so only it
                     // waits for the wire; a failed earlier write kills the
@@ -1358,6 +1372,7 @@ impl NetworkTransport {
                     inline,
                     require_drained: message_start,
                     track_stamp_refusal: message_start,
+                    watchdog_deadline,
                 },
                 dispatch_gate,
                 |stamp_track| {
@@ -3128,6 +3143,7 @@ impl NetworkTransport {
             Ok(None) => {
                 if let Some(TransportIo::Smp(smp)) = self.stream.as_ref() {
                     if retire_on_pending_fatal && smp.inbound_fatal_scanner.found {
+                        smp.session.end_read_wait();
                         Self::retire_for_fatal_error(&smp.session);
                         return Poll::Ready(Err(crate::error::Error::ConnectionClosed(
                             "Server reported a fatal error while settling MARS session".to_string(),

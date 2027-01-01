@@ -636,9 +636,12 @@ impl<'a> PacketWriter<'a> {
                 let writer = &mut *guard.writer;
                 let data_slice = &writer.payload_cursor.get_ref().as_slice()[..packet_length];
                 let handle = writer.cancel_handle.as_ref();
-                let send_data_fut = writer
-                    .network_writer
-                    .send_until(data_slice, is_ignore_packet.then_some(deadline).flatten());
+                let send_data_fut = writer.network_writer.send_bounded(
+                    data_slice,
+                    deadline,
+                    is_ignore_packet.then_some(deadline).flatten(),
+                    handle,
+                );
                 // Neither expiry nor cancellation waits for the packet: a committed
                 // frame goes out regardless, and an uncommitted one must not. A
                 // cancellation seen before the send is polled again wins, even if the

@@ -47,11 +47,19 @@ struct FinishDisposal<'a> {
     disposition: Option<Arc<super::MarsClientDisposition>>,
     session: Option<Arc<crate::connection::transport::smp::SmpSession>>,
     classified_epochs: Option<(u64, u64)>,
+    checkout_gen: Option<u64>,
     completed: bool,
+    /// Set once clean `checkin_client` atomically completed disposal inside
+    /// `finish_cache_push_with_disposal`'s `lifecycle` lock (`#1`), preventing
+    /// any duplicate post-unlock check.
+    disarmed: bool,
 }
 
 impl Drop for FinishDisposal<'_> {
     fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
         if !self.completed {
             self.mars.mark_unrecoverable();
             if let Some(disp) = self.disposition.as_ref() {
@@ -64,6 +72,7 @@ impl Drop for FinishDisposal<'_> {
                 disp,
                 self.session.as_ref(),
                 self.classified_epochs,
+                self.checkout_gen,
             );
         }
     }
@@ -136,6 +145,15 @@ impl std::fmt::Debug for MarsConnection {
 /// Unlocked post-`lifecycle` action produced by
 /// [`MarsConnection::reconcile_rejected_cached_entry_locked`] and
 /// [`MarsConnection::finish_cache_push`].
+/// Disposal context carried atomically into `finish_cache_push_inner` under
+/// `lifecycle` so check-in disposal completes before releasing the lock (`#1`).
+struct CachePushDisposal<'a> {
+    disp: &'a Arc<super::MarsClientDisposition>,
+    session: Option<&'a Arc<crate::connection::transport::smp::SmpSession>>,
+    classified_epochs: Option<(u64, u64)>,
+    expected_cg: Option<u64>,
+}
+
 enum DeferredCacheAction {
     None,
     Retire {
@@ -474,6 +492,17 @@ impl MarsConnection {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn reset_is_in_flight(&self) -> bool {
+        matches!(
+            *self.lifecycle.lock(),
+            ConnectionLifecycleState::Live {
+                reset: ResetPhase::InFlight(_),
+                ..
+            }
+        )
+    }
+
     /// Verifies quiescence under `lifecycle`, bumps generation (skipping 0),
     /// and optionally arms `reset_mode` without downgrading an already-armed
     /// full `Reset` to `ResetSkipTran`. Returns the held guard so callers can
@@ -780,15 +809,17 @@ impl MarsConnection {
 
     /// Atomically finishes disposal under `lifecycle -> phase`, revalidating
     /// monotonic (`io.rx` -> `entry.core`) session state against
-    /// `classified_epochs` so late fatal/skipped bytes arriving after a clean
-    /// classification cannot bypass a deferred reset handoff (`#13`), recording
-    /// `reconciled_epochs` (`#7`/`#5115587153`), and deferring transient busy
-    /// cell verification via `SmpReadCell::verify_rx_or_defer` (`#9`).
+    /// `classified_epochs` (guarded by `expected_checkout_gen` so re-checked-out
+    /// SIDs are never attributed back to an old checkout, `#1`), recording exact
+    /// scanned `reconciled_epochs` (`#2`/`#7`/`#5115587153`), and independently
+    /// requiring busy-RX verification even after nonfatal queue reconciliation
+    /// (`#7`, `#9`).
     pub(super) fn finish_disposal_and_rearm(
         &self,
         disp: &Arc<super::MarsClientDisposition>,
         session: Option<&Arc<crate::connection::transport::smp::SmpSession>>,
         classified_epochs: Option<(u64, u64)>,
+        expected_checkout_gen: Option<u64>,
     ) {
         let mut deferred_hook = crate::connection::transport::smp::DeferredFailureHook::none();
         let (should_notify, retired, detached, abort_mux, defer_rx_verify) = {
@@ -801,14 +832,19 @@ impl MarsConnection {
             let mut late_must_retire = false;
             let mut late_unscannable = false;
 
-            if let (Some(sess), Some(obs_epochs)) = (session, classified_epochs) {
+            if let (Some(sess), Some(obs_epochs)) = (session, classified_epochs)
+                && expected_checkout_gen.is_none_or(|cg| sess.checkout_generation() == cg)
+            {
                 // Monotonic tier order (#6): probe `io.rx` BEFORE `entry.core`.
                 let late_rx = sess.mux_rx_holds_payload_into(&mut deferred_hook);
-                let late_payload = sess.has_late_payload_since(obs_epochs);
-                if late_rx == Some(true) {
+                let still_owned =
+                    expected_checkout_gen.is_none_or(|cg| sess.checkout_generation() == cg);
+                let late_payload = still_owned && sess.has_late_payload_since(obs_epochs);
+                if still_owned && late_rx == Some(true) {
                     late_must_retire = true;
                 } else if late_payload {
-                    let fatal = disp.has_fatal_including_queue(Some(sess.as_ref()));
+                    let (_, _, fatal, _, exact_epochs) =
+                        disp.inspect_queue_and_exact_epochs(Some(sess.as_ref()));
                     let has_txn = lock_unpoisoned(&self.txn_state).descriptor() != 0;
                     if fatal
                         || has_txn
@@ -818,7 +854,8 @@ impl MarsConnection {
                     } else {
                         // Nonfatal skipped DATA arrived after classification with
                         // no active transaction: invalidate shared state under
-                        // `lifecycle` before publishing `Armed` (`#13`).
+                        // `lifecycle` and record ONLY the exact epochs covered
+                        // by the scan (`#2`, `#13`).
                         lock_unpoisoned(&self.shared_recovery)
                             .session_state_table
                             .master_recovery_disabled = true;
@@ -826,9 +863,13 @@ impl MarsConnection {
                             .query_metadata_cache
                             .clear();
                         lock_unpoisoned(&self.shared_env).mark_uncertain();
-                        reconciled = Some(sess.payload_epochs());
+                        reconciled = exact_epochs.or(reconciled);
                     }
-                } else if sess.rx_probe_is_unscannable(late_rx) {
+                }
+                // Independently check busy RX even after nonfatal queue
+                // reconciliation (`#7`): a held cell may still conceal a real
+                // same-SID prefix for the next frame!
+                if still_owned && !late_must_retire && sess.rx_probe_is_unscannable(late_rx) {
                     late_unscannable = true;
                 }
             }
@@ -838,10 +879,10 @@ impl MarsConnection {
                 *lc = ConnectionLifecycleState::BrokenUnrecoverable;
                 retired = true;
             } else if late_unscannable {
-                if let Some(mode) = disp.finish_disposal_deferring_rx(reconciled)
-                    && let (Some(sess), Some(obs_epochs)) = (session, reconciled)
-                {
-                    defer_rx_verify = Some((Arc::clone(sess), obs_epochs, mode));
+                let mode = disp.finish_disposal_deferring_rx(reconciled);
+                if let (Some(sess), Some(obs_epochs)) = (session, reconciled) {
+                    let cg = expected_checkout_gen.unwrap_or_else(|| sess.checkout_generation());
+                    defer_rx_verify = Some((Arc::clone(sess), obs_epochs, cg, mode));
                 }
             } else {
                 should_notify = disp.with_finish_disposal(reconciled, |mode| {
@@ -873,15 +914,29 @@ impl MarsConnection {
             mux.abort();
         }
         drop(detached);
-        if let Some((sess, obs_epochs, mode)) = defer_rx_verify {
+        if let Some((sess, obs_epochs, expected_cg, mode)) = defer_rx_verify {
             if let Some(mars_arc) = self.self_weak.upgrade() {
                 let disp_arc = Arc::clone(disp);
-                if !sess.verify_rx_or_defer(obs_epochs, move |dirty| {
-                    mars_arc.resolve_inconclusive_rearm_rx(&disp_arc, mode, dirty);
+                let sess_for_cb = Arc::clone(&sess);
+                if !sess.verify_rx_or_defer(obs_epochs, expected_cg, move |dirty| {
+                    mars_arc.resolve_inconclusive_rearm_rx(
+                        &disp_arc,
+                        &sess_for_cb,
+                        obs_epochs,
+                        expected_cg,
+                        mode,
+                        dirty,
+                    );
                 }) {
-                    self.mark_unrecoverable();
+                    disp.clear_rx_verification_pending();
+                    if !sess.mux_terminal_rx_finalized_clean()
+                        || sess.has_late_payload_since(obs_epochs)
+                    {
+                        self.mark_unrecoverable();
+                    }
                 }
             } else {
+                disp.clear_rx_verification_pending();
                 self.mark_unrecoverable();
             }
         }
@@ -894,56 +949,120 @@ impl MarsConnection {
     }
 
     /// Resolves a deferred `SmpReadCell` RX verification registered when a
-    /// transient busy cell rolled `Armed` back to `InFlight(mode)` (`#9`):
-    /// - If `dirty == false`: releases `ResetPhase::InFlight(mode) -> Armed(mode)`
-    ///   immediately and wakes waiting siblings without waiting for clean child
-    ///   disposal.
+    /// transient busy cell rolled `Armed` back to `InFlight(mode)` (`#9`, `#5`):
     /// - If `dirty == true`: keeps `deferred_rearm` fenced on `disp` when child
     ///   disposal has not yet finished (so disposal inspects the payload), or
     ///   retires immediately when disposal already finished.
+    /// - If `dirty == false`: revalidates monotonically (`io.rx -> entry.core`)
+    ///   under `lifecycle` (guarded by `expected_checkout_gen`) BEFORE releasing
+    ///   `ResetPhase::InFlight(mode) -> Armed(mode)` so late same-SID fatal
+    ///   `DATA` arriving after `SmpIoGuard` unlocked cannot slip through (`#5`).
     pub(super) fn resolve_inconclusive_rearm_rx(
         &self,
-        disp: &super::MarsClientDisposition,
-        mode: ResetConnectionMode,
+        disp: &Arc<super::MarsClientDisposition>,
+        sess: &Arc<crate::connection::transport::smp::SmpSession>,
+        obs_epochs: (u64, u64),
+        expected_checkout_gen: u64,
+        mode: Option<ResetConnectionMode>,
         dirty: bool,
     ) {
+        if sess.checkout_generation() != expected_checkout_gen {
+            return;
+        }
         if dirty {
+            disp.clear_rx_verification_pending();
             if disp.disposal_is_done() {
                 self.mark_unrecoverable();
             }
             return;
         }
-        let (should_notify, retired, detached, abort_mux) = {
+        let mut deferred_hook = crate::connection::transport::smp::DeferredFailureHook::none();
+        let (should_notify, retired, detached, abort_mux, re_defer) = {
             let mut lc = self.lifecycle.lock();
-            let mux_dead = self.multiplexer_is_dead_locked();
-            let mut retired = false;
-            let should_notify = disp.complete_deferred_rx_rearm(mode, |m| {
-                if let ConnectionLifecycleState::Live {
-                    reset: reset @ ResetPhase::InFlight(_),
-                    ..
-                } = &mut *lc
-                {
-                    if mux_dead {
-                        *lc = ConnectionLifecycleState::BrokenUnrecoverable;
-                        retired = true;
-                    } else {
-                        *reset = ResetPhase::Armed(m);
-                    }
-                }
-            });
-            let (detached, abort_mux) = if retired {
-                let cached = self.clear_session_cache_locked();
-                let mux = self.clone_multiplexer_and_request_abort_locked();
-                (cached, Some(mux))
+            if sess.checkout_generation() != expected_checkout_gen {
+                (false, false, Vec::new(), None, false)
             } else {
-                (Vec::new(), None)
-            };
-            (should_notify, retired, detached, abort_mux)
+                // Revalidate monotonically under `lifecycle` BEFORE publishing
+                // `Armed` (`#5`!): if fatal/new DATA landed between `SmpIoGuard`
+                // unlock and here, fence or retire instead of waking siblings.
+                let late_rx = sess.mux_rx_holds_payload_into(&mut deferred_hook);
+                let still_owned = sess.checkout_generation() == expected_checkout_gen;
+                let late_payload = still_owned && sess.has_late_payload_since(obs_epochs);
+                let confirmed_late = still_owned && (late_payload || late_rx == Some(true));
+                let busy_again =
+                    still_owned && !confirmed_late && sess.rx_probe_is_unscannable(late_rx);
+                if confirmed_late {
+                    disp.clear_rx_verification_pending();
+                    if disp.disposal_is_done() {
+                        *lc = ConnectionLifecycleState::BrokenUnrecoverable;
+                        let cached = self.clear_session_cache_locked();
+                        let mux = self.clone_multiplexer_and_request_abort_locked();
+                        (false, true, cached, Some(mux), false)
+                    } else {
+                        // Child disposal still open: leave `deferred_rearm` fenced!
+                        (false, false, Vec::new(), None, false)
+                    }
+                } else if busy_again {
+                    (false, false, Vec::new(), None, true)
+                } else {
+                    let mux_dead = self.multiplexer_is_dead_locked();
+                    let mut retired = false;
+                    let should_notify = disp.complete_deferred_rx_rearm(mode, |m| {
+                        if let ConnectionLifecycleState::Live {
+                            reset: reset @ ResetPhase::InFlight(_),
+                            ..
+                        } = &mut *lc
+                        {
+                            if mux_dead {
+                                *lc = ConnectionLifecycleState::BrokenUnrecoverable;
+                                retired = true;
+                            } else {
+                                *reset = ResetPhase::Armed(m);
+                            }
+                        }
+                    });
+                    let (detached, abort_mux) = if retired {
+                        let cached = self.clear_session_cache_locked();
+                        let mux = self.clone_multiplexer_and_request_abort_locked();
+                        (cached, Some(mux))
+                    } else {
+                        (Vec::new(), None)
+                    };
+                    (should_notify, retired, detached, abort_mux, false)
+                }
+            }
         };
+        deferred_hook.fire();
         if let Some(mux) = abort_mux {
             mux.abort();
         }
         drop(detached);
+        if re_defer {
+            if let Some(mars_arc) = self.self_weak.upgrade() {
+                let disp_arc = Arc::clone(disp);
+                let sess_for_cb = Arc::clone(sess);
+                if !sess.verify_rx_or_defer(obs_epochs, expected_checkout_gen, move |d| {
+                    mars_arc.resolve_inconclusive_rearm_rx(
+                        &disp_arc,
+                        &sess_for_cb,
+                        obs_epochs,
+                        expected_checkout_gen,
+                        mode,
+                        d,
+                    );
+                }) {
+                    disp.clear_rx_verification_pending();
+                    if !sess.mux_terminal_rx_finalized_clean()
+                        || sess.has_late_payload_since(obs_epochs)
+                    {
+                        self.mark_unrecoverable();
+                    }
+                }
+            } else {
+                disp.clear_rx_verification_pending();
+                self.mark_unrecoverable();
+            }
+        }
         if should_notify || retired {
             self.reset_notify.notify_waiters();
         }
@@ -1010,7 +1129,7 @@ impl MarsConnection {
     pub(super) fn dispose_classified_client(
         &self,
         client: &mut TdsClient,
-        preclassified: Option<MarsClientCheckin>,
+        preclassified: Option<(MarsClientCheckin, Option<(u64, u64)>)>,
     ) {
         if !client.claim_mars_disposal() {
             return;
@@ -1020,24 +1139,34 @@ impl MarsConnection {
             .as_network()
             .and_then(NetworkTransport::smp_session_weak)
             .and_then(|w| w.upgrade());
+        let checkout_gen = session
+            .as_deref()
+            .map(crate::connection::transport::smp::SmpSession::checkout_generation);
         let mut finish = FinishDisposal {
             mars: self,
             disposition: client.mars_disposition(),
             session,
             classified_epochs: None,
+            checkout_gen,
             completed: false,
+            disarmed: false,
         };
-        let verdict = match preclassified {
-            Some(verdict) => verdict,
+        let (verdict, inspected_epochs) = match preclassified {
+            Some((verdict, pre_epochs)) => (
+                verdict,
+                pre_epochs.or_else(|| {
+                    finish
+                        .session
+                        .as_deref()
+                        .map(crate::connection::transport::smp::SmpSession::payload_epochs)
+                }),
+            ),
             None => {
                 client.reconcile_mars_refused_start();
-                client.classify_for_mars_cache()
+                client.classify_for_mars_cache_with_epochs()
             }
         };
-        finish.classified_epochs = finish
-            .session
-            .as_deref()
-            .map(crate::connection::transport::smp::SmpSession::payload_epochs);
+        finish.classified_epochs = inspected_epochs;
         self.apply_disposal_verdict(client, verdict, finish);
     }
 
@@ -1068,12 +1197,25 @@ impl MarsConnection {
                     let obs_epochs = finish
                         .classified_epochs
                         .unwrap_or_else(|| sess.payload_epochs());
-                    if !sess.verify_rx_or_defer(obs_epochs, move |dirty| {
+                    let expected_cg = finish
+                        .checkout_gen
+                        .unwrap_or_else(|| sess.checkout_generation());
+                    let sess_for_cb = Arc::clone(sess);
+                    if !sess.verify_rx_or_defer(obs_epochs, expected_cg, move |dirty| {
+                        let _keep = &sess_for_cb;
                         if dirty {
                             mars_arc.mark_unrecoverable();
                         }
                     }) {
-                        self.mark_unrecoverable();
+                        // Reuse the positive finalized-clean predicate (`#11`):
+                        // if the driver finalized cleanly with zero truncated RX
+                        // and unchanged epochs before registration, keep
+                        // `BrokenIdle` intact instead of clobbering recovery.
+                        if !sess.mux_terminal_rx_finalized_clean()
+                            || sess.has_late_payload_since(obs_epochs)
+                        {
+                            self.mark_unrecoverable();
+                        }
                     }
                 } else {
                     self.mark_unrecoverable();
@@ -1207,6 +1349,7 @@ impl MarsConnection {
                 };
                 if let Some(entry) = popped {
                     if entry.is_smp_clean() {
+                        entry.advance_checkout_generation();
                         return Ok(entry);
                     }
                     self.reconcile_rejected_cached_entry_locked(
@@ -1217,6 +1360,7 @@ impl MarsConnection {
                     )
                 } else {
                     let session = mux.open_session()?;
+                    session.advance_checkout_generation();
                     return Ok(CachedMarsSession::Transport(Box::new(
                         NetworkTransport::from_smp_session(session, &self.template()),
                     )));
@@ -1341,9 +1485,9 @@ impl MarsConnection {
 
     /// Pushes an entry into `session_cache` under an active `lifecycle` lock
     /// and reconciles any `Retire` or dirty `Dispose` (including evictions)
-    /// *before* releasing `lifecycle` so no concurrent sibling admission or
-    /// pre-admitted checkout can observe a stale replacement or emit `SYN` on a
-    /// known-bad multiplexer (aborting and dropping strictly outside all locks).
+    /// *before* releasing `lifecycle`, optionally finishing `disp` atomically
+    /// inside the same `lifecycle` lock (`#1`) so no concurrent sibling can pop
+    /// the newly cached SID ahead of disposal completion.
     fn finish_cache_push<T>(
         &self,
         item: T,
@@ -1354,11 +1498,25 @@ impl MarsConnection {
         ) -> CachePushOutcome,
         fallback_entry: impl FnOnce(T) -> CachePushOutcome,
     ) {
+        self.finish_cache_push_inner(item, push, fallback_entry, None);
+    }
+
+    fn finish_cache_push_inner<T>(
+        &self,
+        item: T,
+        push: impl FnOnce(
+            &mut MarsSessionCache,
+            T,
+            &mut crate::connection::transport::smp::DeferredFailureHook,
+        ) -> CachePushOutcome,
+        fallback_entry: impl FnOnce(T) -> CachePushOutcome,
+        disposal: Option<CachePushDisposal<'_>>,
+    ) {
         // Declared BEFORE `lifecycle` / `session_cache` locks and passed by
         // `&mut` into `SmpIoGuard` so even a panic unwind deposits the claimed
         // hook here and fires it strictly AFTER both outer locks drop.
         let mut deferred_hook = crate::connection::transport::smp::DeferredFailureHook::none();
-        let action = {
+        let (action, should_notify_reset, defer_rx_verify) = {
             let mut lc = self.lifecycle.lock();
             let _ = self.effective_lifecycle_locked(&mut lc);
             let dispose_item = if matches!(*lc, ConnectionLifecycleState::Live { .. }) {
@@ -1392,7 +1550,7 @@ impl MarsConnection {
                     CachePushOutcome::Dispose { entry, rx_probe } => Some(Ok((entry, rx_probe))),
                 }
             };
-            match dispose_item {
+            let mut action = match dispose_item {
                 None => DeferredCacheAction::None,
                 Some(Err(retire)) => retire,
                 Some(Ok((entry, rx_probe))) => self.reconcile_rejected_cached_entry_locked(
@@ -1401,13 +1559,142 @@ impl MarsConnection {
                     rx_probe,
                     &mut deferred_hook,
                 ),
+            };
+            // Complete child disposal atomically under this SAME `lifecycle`
+            // lock (`#1`) BEFORE releasing `lifecycle`, so no subsequent checkout
+            // `B` can pop the cached SID and race with `A`'s finisher!
+            let mut should_notify_reset = false;
+            let mut defer_rx_verify = None;
+            if let Some(CachePushDisposal {
+                disp,
+                session,
+                classified_epochs,
+                expected_cg,
+            }) = disposal
+            {
+                let mut reconciled = classified_epochs;
+                let mut late_must_retire = false;
+                let mut late_unscannable = false;
+                if let (Some(sess), Some(obs_epochs)) = (session, classified_epochs)
+                    && matches!(*lc, ConnectionLifecycleState::Live { .. })
+                {
+                    let late_rx = sess.mux_rx_holds_payload_into(&mut deferred_hook);
+                    let late_payload = sess.has_late_payload_since(obs_epochs);
+                    if late_rx == Some(true) {
+                        late_must_retire = true;
+                    } else if late_payload {
+                        let (_, _, fatal, _, exact_epochs) =
+                            disp.inspect_queue_and_exact_epochs(Some(sess.as_ref()));
+                        let has_txn = lock_unpoisoned(&self.txn_state).descriptor() != 0;
+                        if fatal || has_txn {
+                            late_must_retire = true;
+                        } else {
+                            lock_unpoisoned(&self.shared_recovery)
+                                .session_state_table
+                                .master_recovery_disabled = true;
+                            lock_unpoisoned(&self.shared_prepared)
+                                .query_metadata_cache
+                                .clear();
+                            lock_unpoisoned(&self.shared_env).mark_uncertain();
+                            reconciled = exact_epochs.or(reconciled);
+                        }
+                    }
+                    if !late_must_retire && sess.rx_probe_is_unscannable(late_rx) {
+                        late_unscannable = true;
+                    }
+                }
+                if late_must_retire {
+                    let _ = disp.with_finish_disposal(reconciled, |_| {});
+                    *lc = ConnectionLifecycleState::BrokenUnrecoverable;
+                    let mut cached = lock_unpoisoned(&self.session_cache).clear();
+                    let mux = Arc::clone(&lock_unpoisoned(&self.multiplexer));
+                    mux.request_abort_lock_free();
+                    match action {
+                        DeferredCacheAction::Retire {
+                            entry,
+                            cached: mut prev,
+                            ..
+                        } => {
+                            prev.append(&mut cached);
+                            action = DeferredCacheAction::Retire {
+                                entry,
+                                cached: prev,
+                                mux,
+                            };
+                        }
+                        DeferredCacheAction::Drop(entry) => {
+                            action = DeferredCacheAction::Retire { entry, cached, mux };
+                        }
+                        DeferredCacheAction::None => {
+                            if let Some(entry) = cached.pop() {
+                                action = DeferredCacheAction::Retire { entry, cached, mux };
+                            } else {
+                                // Cache was empty (shouldn't happen on admitted push), still abort mux.
+                                mux.request_abort_lock_free();
+                            }
+                        }
+                    }
+                    should_notify_reset = true;
+                } else if late_unscannable {
+                    let mode = disp.finish_disposal_deferring_rx(reconciled);
+                    if let (Some(sess), Some(obs_epochs)) = (session, reconciled) {
+                        let cg = expected_cg.unwrap_or_else(|| sess.checkout_generation());
+                        defer_rx_verify =
+                            Some((Arc::clone(disp), Arc::clone(sess), obs_epochs, cg, mode));
+                    }
+                } else {
+                    let mux_dead = self.multiplexer_is_dead_locked();
+                    should_notify_reset = disp.with_finish_disposal(reconciled, |mode| {
+                        if let ConnectionLifecycleState::Live {
+                            reset: reset @ ResetPhase::InFlight(_),
+                            ..
+                        } = &mut *lc
+                        {
+                            if mux_dead {
+                                *lc = ConnectionLifecycleState::BrokenUnrecoverable;
+                            } else {
+                                *reset = ResetPhase::Armed(mode);
+                            }
+                        }
+                    });
+                }
             }
+            (action, should_notify_reset, defer_rx_verify)
         };
         #[cfg(test)]
         if let Some(hook) = lock_unpoisoned(&self.after_cache_push_for_test).take() {
             hook();
         }
-        let _ = self.execute_deferred_cache_action(action, deferred_hook);
+        let retired = self.execute_deferred_cache_action(action, deferred_hook);
+        if let Some((disp_arc, sess, obs_epochs, expected_cg, mode)) = defer_rx_verify {
+            if let Some(mars_arc) = self.self_weak.upgrade() {
+                let sess_for_cb = Arc::clone(&sess);
+                let disp_for_cb = Arc::clone(&disp_arc);
+                if !sess.verify_rx_or_defer(obs_epochs, expected_cg, move |dirty| {
+                    mars_arc.resolve_inconclusive_rearm_rx(
+                        &disp_for_cb,
+                        &sess_for_cb,
+                        obs_epochs,
+                        expected_cg,
+                        mode,
+                        dirty,
+                    );
+                }) {
+                    disp_arc.clear_rx_verification_pending();
+                    if !sess.mux_terminal_rx_finalized_clean()
+                        || sess.has_late_payload_since(obs_epochs)
+                    {
+                        self.mark_unrecoverable();
+                    }
+                }
+            } else {
+                disp_arc.clear_rx_verification_pending();
+                self.mark_unrecoverable();
+            }
+        }
+        if should_notify_reset && !retired {
+            self.reset_notify.notify_waiters();
+        }
     }
 
     /// Caches a clean transport (receiving arena release via
@@ -1464,37 +1751,52 @@ impl MarsConnection {
             .as_network()
             .and_then(NetworkTransport::smp_session_weak)
             .and_then(|w| w.upgrade());
+        let checkout_gen = session
+            .as_deref()
+            .map(crate::connection::transport::smp::SmpSession::checkout_generation);
         let mut finish = FinishDisposal {
             mars: self,
             disposition: client.mars_disposition(),
             session,
             classified_epochs: None,
+            checkout_gen,
             completed: false,
+            disarmed: false,
         };
         if client.negotiated_settings.case_sensitive_collation_seen {
             lock_unpoisoned(&self.shared_env).record_case_sensitive_collation();
         }
         client.reconcile_mars_refused_start();
-        let verdict = client.classify_for_mars_cache();
-        finish.classified_epochs = finish
-            .session
-            .as_deref()
-            .map(crate::connection::transport::smp::SmpSession::payload_epochs);
+        let (verdict, inspected_epochs) = client.classify_for_mars_cache_with_epochs();
+        finish.classified_epochs = inspected_epochs;
         if verdict != MarsClientCheckin::Clean {
             self.apply_disposal_verdict(&mut client, verdict, finish);
             drop(client);
             return;
         }
         client.prepare_for_mars_cache();
-        self.finish_cache_push(
+        // Complete disposal atomically inside `finish_cache_push_inner`'s
+        // `lifecycle` lock (`#1`) so no concurrent checkout can pop the cached
+        // SID before disposal finishes, then disarm `finish`.
+        let disp_for_push = finish.disposition.clone();
+        let sess_for_push = finish.session.clone();
+        let epochs_for_push = finish.classified_epochs;
+        let cg_for_push = finish.checkout_gen;
+        self.finish_cache_push_inner(
             client,
             MarsSessionCache::push_clean_client_with_outcome,
             |client| CachePushOutcome::Dispose {
                 entry: CachedMarsSession::Client(client),
                 rx_probe: None,
             },
+            disp_for_push.as_ref().map(|disp| CachePushDisposal {
+                disp,
+                session: sess_for_push.as_ref(),
+                classified_epochs: epochs_for_push,
+                expected_cg: cg_for_push,
+            }),
         );
-        finish.completed = true;
+        finish.disarmed = true;
         drop(finish);
     }
 

@@ -1370,6 +1370,41 @@ impl TdsClient {
             .is_some_and(NetworkTransport::unread_has_fatal_error)
     }
 
+    /// Evaluates check-in disposition *before* `prepare_for_mars_cache` clears
+    /// state, returning `(verdict, inspected_epochs)` where `inspected_epochs`
+    /// is strictly the pre-classification watermark (for `Clean`/`Reject`/
+    /// `DeferCleanOrphan`) or the exact `(enqueued, dequeued)` epochs observed
+    /// under `entry.core` during fatal scanning (for `Invalidate`), never a
+    /// post-classification read (`#2`).
+    pub(crate) fn classify_for_mars_cache_with_epochs(
+        &self,
+    ) -> (MarsClientCheckin, Option<(u64, u64)>) {
+        let session = self
+            .transport
+            .as_network()
+            .and_then(NetworkTransport::smp_session_weak)
+            .and_then(|w| w.upgrade());
+        // Sample pre-classification watermark BEFORE running any checks (`#2`).
+        let pre_epochs = session
+            .as_deref()
+            .map(crate::connection::transport::smp::SmpSession::payload_epochs);
+        let verdict = self.classify_for_mars_cache();
+        #[cfg(test)]
+        if let Some(disp) = self.mars_disposition() {
+            disp.maybe_pause_after_classify_for_test();
+        }
+        if verdict == MarsClientCheckin::Invalidate
+            && let (Some(sess), Some(disp)) = (session.as_deref(), self.mars_disposition())
+        {
+            let (_, _, fatal, _, exact_epochs) = disp.inspect_queue_and_exact_epochs(Some(sess));
+            if fatal {
+                return (MarsClientCheckin::Retire, exact_epochs.or(pre_epochs));
+            }
+            return (MarsClientCheckin::Invalidate, exact_epochs.or(pre_epochs));
+        }
+        (verdict, pre_epochs)
+    }
+
     /// Evaluates check-in disposition *before* `prepare_for_mars_cache` clears state.
     pub(crate) fn classify_for_mars_cache(&self) -> MarsClientCheckin {
         let settlement = self

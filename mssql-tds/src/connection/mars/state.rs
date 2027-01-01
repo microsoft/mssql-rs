@@ -317,6 +317,11 @@ struct DispositionPhase {
     /// distinguishing already-reconciled non-fatal class-16 bytes (`#7`) from
     /// newly arrived post-disposal/post-cache bytes (`#5115587153`).
     reconciled_epochs: Option<(u64, u64)>,
+    /// True while an asynchronous `SmpReadCell::verify_rx_or_defer` check is
+    /// still outstanding for this checkout (including when child disposal
+    /// finished BEFORE `ResetCarrierGuard::drop` while the cell was busy,
+    /// `#10`), keeping `ResetCarrierGuard::drop` fenced until the verifier runs.
+    rx_verification_pending: bool,
     /// Monotonic counter bumped on every `feed_inbound_chunk`, `sync_fatal_scanner`,
     /// and `mark_fatal_inbound` update under `phase`, so `with_rearm_allowed`
     /// detects any late mirror/re-arm advance made by the child between
@@ -388,6 +393,8 @@ pub(crate) struct MarsClientDisposition {
     #[cfg(test)]
     pause_before_defer: Mutex<PauseHook>,
     #[cfg(test)]
+    pause_after_classify: Mutex<PauseHook>,
+    #[cfg(test)]
     panic_in_disposal: AtomicBool,
 }
 
@@ -454,9 +461,10 @@ impl MarsClientDisposition {
         }
     }
 
-    /// Marks `disposal = Done` and records `reconciled_epochs` while keeping
-    /// any pending `deferred_rearm` fenced on `phase` until a deferred
-    /// `SmpReadCell` RX verification resolves (`#9`).
+    /// Marks `disposal = Done`, records `reconciled_epochs`, and sets
+    /// `rx_verification_pending = true` so ANY subsequent or already-deferred
+    /// `ResetCarrierGuard::drop` stays fenced until the registered
+    /// `SmpReadCell::verify_rx_or_defer` resolves (`#9`, `#10`).
     pub(super) fn finish_disposal_deferring_rx(
         &self,
         reconciled_epochs: Option<(u64, u64)>,
@@ -466,6 +474,7 @@ impl MarsClientDisposition {
         if let Some(ep) = reconciled_epochs {
             phase.reconciled_epochs = Some(ep);
         }
+        phase.rx_verification_pending = true;
         if phase.invalidation != DisposalStage::InProgress {
             phase.deferred_rearm
         } else {
@@ -473,16 +482,25 @@ impl MarsClientDisposition {
         }
     }
 
+    pub(super) fn clear_rx_verification_pending(&self) {
+        self.phase
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .rx_verification_pending = false;
+    }
+
     /// Called when a deferred `SmpReadCell` RX check resolves `dirty == false`
-    /// after a transient busy-cell rollback (`#9`): under `lifecycle -> phase`,
-    /// releases `deferred_rearm` if it still matches `mode` and no fatal error
-    /// or active disposal/invalidation took over meanwhile.
+    /// after a transient busy-cell rollback or child-first busy drop (`#9`, `#10`):
+    /// clears `rx_verification_pending` under `lifecycle -> phase`, and releases
+    /// any matching `deferred_rearm` if no fatal error or active disposal /
+    /// invalidation took over meanwhile.
     pub(super) fn complete_deferred_rx_rearm(
         &self,
-        mode: ResetConnectionMode,
+        mode: Option<ResetConnectionMode>,
         on_rearm: impl FnOnce(ResetConnectionMode),
     ) -> bool {
         let mut phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
+        phase.rx_verification_pending = false;
         if self.fatal_inbound.load(Ordering::Acquire)
             || phase.fatal_scanner.found
             || phase.disposal == DisposalStage::InProgress
@@ -490,9 +508,14 @@ impl MarsClientDisposition {
         {
             return false;
         }
-        if phase.deferred_rearm == Some(mode) {
+        let matching = match (mode, phase.deferred_rearm) {
+            (Some(expected), Some(actual)) if expected == actual => Some(actual),
+            (None, Some(actual)) => Some(actual),
+            _ => None,
+        };
+        if let Some(m) = matching {
             phase.deferred_rearm = None;
-            on_rearm(mode);
+            on_rearm(m);
             true
         } else {
             false
@@ -582,6 +605,7 @@ impl MarsClientDisposition {
             session_epochs.is_some_and(|(session, observed)| session.payload_epochs() != observed);
         if phase.disposal == DisposalStage::InProgress
             || phase.invalidation == DisposalStage::InProgress
+            || phase.rx_verification_pending
             || (phase.disposal == DisposalStage::Open
                 && (observed_sync_gen.is_some_and(|g| phase.scanner_sync_gen != g) || late_payload))
         {
@@ -623,6 +647,9 @@ impl MarsClientDisposition {
         }
         if phase.disposal != DisposalStage::Done || allow_when_done {
             phase.deferred_rearm = Some(mode);
+            if allow_when_done {
+                phase.rx_verification_pending = true;
+            }
             Some(false)
         } else {
             None
@@ -633,6 +660,7 @@ impl MarsClientDisposition {
         let mut phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
         if phase.disposal == DisposalStage::InProgress
             || phase.invalidation == DisposalStage::InProgress
+            || phase.rx_verification_pending
         {
             phase.deferred_rearm = Some(mode);
             return CarrierDropAction::DeferredToDisposal;
@@ -654,6 +682,31 @@ impl MarsClientDisposition {
             .pause_in_disposal
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some((entered, resume));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_pause_after_classify_for_test(
+        &self,
+        entered: std::sync::mpsc::Sender<()>,
+        resume: std::sync::mpsc::Receiver<()>,
+    ) {
+        *self
+            .pause_after_classify
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((entered, resume));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn maybe_pause_after_classify_for_test(&self) {
+        let hook = self
+            .pause_after_classify
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some((entered, resume)) = hook {
+            let _ = entered.send(());
+            let _ = resume.recv_timeout(Duration::from_secs(5));
+        }
     }
 
     #[cfg(test)]
@@ -913,6 +966,18 @@ impl MarsClientDisposition {
         &self,
         session: Option<&crate::connection::transport::smp::SmpSession>,
     ) -> (bool, bool, bool, u64) {
+        let (in_flight, has_queued, fatal, sync_gen, _) =
+            self.inspect_queue_and_exact_epochs(session);
+        (in_flight, has_queued, fatal, sync_gen)
+    }
+
+    /// As [`Self::inspect_queue_and_epoch`], also returning the exact
+    /// synchronized `(enqueued_payload_epoch, dequeued_payload_epoch)` snapshot
+    /// observed under the same `entry.core` lock as the queue scan (`#2`).
+    pub(crate) fn inspect_queue_and_exact_epochs(
+        &self,
+        session: Option<&crate::connection::transport::smp::SmpSession>,
+    ) -> (bool, bool, bool, u64, Option<(u64, u64)>) {
         let (synced_before, mut scanner, already_fatal, sync_gen) = {
             let phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
             (
@@ -923,15 +988,15 @@ impl MarsClientDisposition {
             )
         };
         let Some(session) = session else {
-            return (false, false, already_fatal, sync_gen);
+            return (false, false, already_fatal, sync_gen, None);
         };
-        session.inspect_recv_queue_with_epoch(|epoch, recv_queue| {
+        session.inspect_recv_queue_with_exact_epochs(|exact_epochs, recv_queue| {
             let has_queued = recv_queue.iter().any(|f| !f.is_empty());
             if already_fatal {
-                return (false, has_queued, true, sync_gen);
+                return (false, has_queued, true, sync_gen, Some(exact_epochs));
             }
-            if epoch != synced_before {
-                return (true, has_queued, false, sync_gen);
+            if exact_epochs.1 != synced_before {
+                return (true, has_queued, false, sync_gen, Some(exact_epochs));
             }
             for frame in recv_queue {
                 scanner.feed(frame);
@@ -939,7 +1004,13 @@ impl MarsClientDisposition {
                     break;
                 }
             }
-            (false, has_queued, scanner.found, sync_gen)
+            (
+                false,
+                has_queued,
+                scanner.found,
+                sync_gen,
+                Some(exact_epochs),
+            )
         })
     }
 
@@ -1011,6 +1082,7 @@ impl MarsClientDisposition {
 
 type AttachedCarrierClient = (
     Option<std::sync::Weak<crate::connection::transport::smp::SmpSession>>,
+    u64,
     Arc<MarsClientDisposition>,
 );
 
@@ -1132,8 +1204,12 @@ impl ResetCarrierGuard {
         session: Option<std::sync::Weak<crate::connection::transport::smp::SmpSession>>,
         disposition: Arc<MarsClientDisposition>,
     ) {
+        let checkout_gen = session
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .map_or(0, |s| s.checkout_generation());
         *self.attached.lock().unwrap_or_else(PoisonError::into_inner) =
-            Some((session, disposition));
+            Some((session, checkout_gen, disposition));
     }
 
     pub(super) fn disarm(&mut self) {
@@ -1163,6 +1239,7 @@ impl Drop for ResetCarrierGuard {
             let mut session_epochs: Option<(
                 Arc<crate::connection::transport::smp::SmpSession>,
                 (u64, u64),
+                u64,
             )> = None;
             let mut wake_session: Option<Arc<crate::connection::transport::smp::SmpSession>> = None;
             if !self.settled_for_rearm {
@@ -1171,7 +1248,7 @@ impl Drop for ResetCarrierGuard {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .clone();
-                if let Some((weak_session, disp)) = attached {
+                if let Some((weak_session, attached_checkout_gen, disp)) = attached {
                     let upgraded_session = weak_session.as_ref().and_then(std::sync::Weak::upgrade);
                     wake_session = upgraded_session.clone();
                     match disp.on_carrier_guard_drop(self.mode) {
@@ -1188,11 +1265,12 @@ impl Drop for ResetCarrierGuard {
                             // Even after child disposal/caching finished, fatal
                             // ERROR DATA or skipped payload can arrive on the
                             // cached/closed SID before the guard drops
-                            // (#5115587153). Inspect newly arrived post-disposal
-                            // data (beyond `reconciled_epochs` from `#7`) without
-                            // rerunning client classification, and retain the
-                            // inspected epochs for under-lifecycle revalidation.
-                            if let Some(ref sess) = upgraded_session {
+                            // (#5115587153). Only inspect if the SID still
+                            // belongs to this checkout generation (`#1`), and
+                            // use exact scanned epochs (`#2`).
+                            if let Some(ref sess) = upgraded_session
+                                && sess.checkout_generation() == attached_checkout_gen
+                            {
                                 let reconciled = disp.reconciled_epochs();
                                 // Monotonic tier order (#6): probe `io.rx` BEFORE `entry.core`.
                                 let rx_probe = sess.mux_rx_holds_payload();
@@ -1200,22 +1278,27 @@ impl Drop for ResetCarrierGuard {
                                     self.mars.mark_unrecoverable();
                                     return;
                                 }
-                                let cur_epochs = sess.payload_epochs();
-                                if reconciled != Some(cur_epochs) {
-                                    let (_, has_queued, fatal, _) =
-                                        disp.inspect_queue_and_epoch(Some(sess.as_ref()));
-                                    if fatal {
-                                        self.mars.mark_unrecoverable();
-                                        return;
-                                    }
-                                    if has_queued || cur_epochs != reconciled.unwrap_or((0, 0)) {
-                                        self.mars.invalidate_skipped_response();
-                                        if self.mars.is_dead() {
+                                let (_, has_queued, fatal, _, exact_epochs) =
+                                    disp.inspect_queue_and_exact_epochs(Some(sess.as_ref()));
+                                let cur_epochs =
+                                    exact_epochs.unwrap_or_else(|| sess.payload_epochs());
+                                if sess.checkout_generation() == attached_checkout_gen {
+                                    if reconciled != Some(cur_epochs) {
+                                        if fatal {
+                                            self.mars.mark_unrecoverable();
                                             return;
                                         }
+                                        if has_queued || cur_epochs != reconciled.unwrap_or((0, 0))
+                                        {
+                                            self.mars.invalidate_skipped_response();
+                                            if self.mars.is_dead() {
+                                                return;
+                                            }
+                                        }
                                     }
+                                    session_epochs =
+                                        Some((Arc::clone(sess), cur_epochs, attached_checkout_gen));
                                 }
-                                session_epochs = Some((Arc::clone(sess), cur_epochs));
                             }
                             disp_for_rearm = Some(disp);
                         }
@@ -1319,7 +1402,7 @@ impl Drop for ResetCarrierGuard {
                                 disp.maybe_pause_before_rearm_lifecycle_for_test();
                                 observed_sync_gen = Some(sync_gen);
                                 if let (Some(sess), Some(ep)) = (session, pre_epochs) {
-                                    session_epochs = Some((sess, ep));
+                                    session_epochs = Some((sess, ep, attached_checkout_gen));
                                 }
                                 disp_for_rearm = Some(disp);
                             }
@@ -1360,7 +1443,10 @@ impl Drop for ResetCarrierGuard {
                     Some(disp) => disp.with_rearm_allowed(
                         self.mode,
                         observed_sync_gen,
-                        session_epochs.as_ref().map(|(s, ep)| (s.as_ref(), *ep)),
+                        session_epochs
+                            .as_ref()
+                            .filter(|(s, _, cg)| s.checkout_generation() == *cg)
+                            .map(|(s, ep, _)| (s.as_ref(), *ep)),
                         || self.seal_undispatched_carrier(refused_unstamped),
                         apply_rearm,
                     ),
@@ -1372,14 +1458,14 @@ impl Drop for ResetCarrierGuard {
                 // Monotonic tier order (#6): sample `io.rx` (`SmpReadCell`)
                 // FIRST, THEN `entry.core` (`has_late_payload_since`) BEFORE
                 // releasing `lifecycle` so bytes moving `io.rx -> entry.core`
-                // can never slip unseen between tiers. Use `reconciled_epochs`
-                // (when disposal finished cleanly/non-fatally per `#7`) so
-                // already-reconciled class-16 bytes are not over-retired while
-                // any genuinely post-disposal bytes still fail closed (#5115587153).
+                // can never slip unseen between tiers. Guard by per-checkout
+                // ownership generation (`#1`) so re-checked-out SIDs are never
+                // attributed back to an old guard.
                 let mut defer_rx_verify = None;
                 if rearmed
                     && !retired
-                    && let Some((ref sess, obs_epochs)) = session_epochs
+                    && let Some((ref sess, obs_epochs, expected_checkout_gen)) = session_epochs
+                    && sess.checkout_generation() == expected_checkout_gen
                 {
                     let effective_obs = reconciled_epochs
                         .map(|rec| (obs_epochs.0.max(rec.0), obs_epochs.1.max(rec.1)))
@@ -1389,9 +1475,11 @@ impl Drop for ResetCarrierGuard {
                     if let Some(disp) = disp_for_rearm.as_deref() {
                         disp.maybe_pause_between_rearm_tiers_for_test();
                     }
-                    let late_payload = sess.has_late_payload_since(effective_obs);
-                    let confirmed_late = late_payload || late_rx == Some(true);
-                    let unscannable = !confirmed_late && sess.rx_probe_is_unscannable(late_rx);
+                    let still_owned = sess.checkout_generation() == expected_checkout_gen;
+                    let late_payload = still_owned && sess.has_late_payload_since(effective_obs);
+                    let confirmed_late = still_owned && (late_payload || late_rx == Some(true));
+                    let unscannable =
+                        still_owned && !confirmed_late && sess.rx_probe_is_unscannable(late_rx);
                     if confirmed_late || unscannable {
                         match disp_for_rearm.as_deref().and_then(|disp| {
                             disp.rollback_rearm_to_deferred(self.mode, unscannable)
@@ -1406,8 +1494,12 @@ impl Drop for ResetCarrierGuard {
                                 }
                                 rearmed = false;
                                 if unscannable && let Some(disp) = disp_for_rearm.as_ref() {
-                                    defer_rx_verify =
-                                        Some((Arc::clone(sess), effective_obs, Arc::clone(disp)));
+                                    defer_rx_verify = Some((
+                                        Arc::clone(sess),
+                                        effective_obs,
+                                        expected_checkout_gen,
+                                        Arc::clone(disp),
+                                    ));
                                 }
                             }
                             Some(true) => {
@@ -1443,15 +1535,29 @@ impl Drop for ResetCarrierGuard {
             drop(detached);
             // If re-arm rolled back solely due to a transiently busy empty
             // `SmpReadCell` (`#9`), register a Dekker release verifier outside
-            // all locks so sibling admission unblocks immediately upon cell
-            // handoff without hanging until clean child disposal!
-            if let Some((sess, obs_epochs, disp)) = defer_rx_verify {
+            // all locks; callback revalidates monotonically under `lifecycle`
+            // before publishing `Armed` (`#5`).
+            if let Some((sess, obs_epochs, expected_checkout_gen, disp)) = defer_rx_verify {
                 let mars_arc = Arc::clone(&self.mars);
-                let mode = self.mode;
-                if !sess.verify_rx_or_defer(obs_epochs, move |dirty| {
-                    mars_arc.resolve_inconclusive_rearm_rx(&disp, mode, dirty);
+                let sess_for_cb = Arc::clone(&sess);
+                let disp_for_cb = Arc::clone(&disp);
+                let mode = Some(self.mode);
+                if !sess.verify_rx_or_defer(obs_epochs, expected_checkout_gen, move |dirty| {
+                    mars_arc.resolve_inconclusive_rearm_rx(
+                        &disp_for_cb,
+                        &sess_for_cb,
+                        obs_epochs,
+                        expected_checkout_gen,
+                        mode,
+                        dirty,
+                    );
                 }) {
-                    self.mars.mark_unrecoverable();
+                    disp.clear_rx_verification_pending();
+                    if !sess.mux_terminal_rx_finalized_clean()
+                        || sess.has_late_payload_since(obs_epochs)
+                    {
+                        self.mars.mark_unrecoverable();
+                    }
                 }
             }
             // Wake any orphaned sender parked on `send_window_notify` (outside
@@ -1491,7 +1597,10 @@ pub(super) fn settle_carrier_guard(client: &mut TdsClient, guard: &mut Option<Re
                 client.disarm_mars_drop();
                 guard.mars.dispose_classified_client(
                     client,
-                    Some(crate::connection::tds_client::MarsClientCheckin::Retire),
+                    Some((
+                        crate::connection::tds_client::MarsClientCheckin::Retire,
+                        None,
+                    )),
                 );
                 guard.disarm();
             }
@@ -1513,7 +1622,7 @@ pub(super) fn settle_carrier_guard(client: &mut TdsClient, guard: &mut Option<Re
         let _ = client.transport.as_writer().take_settled_reset_dispatched();
         client.clear_mars_refused_reset_state();
         if let Some(mut guard) = guard.take() {
-            let verdict = client.classify_for_mars_cache();
+            let (verdict, pre_epochs) = client.classify_for_mars_cache_with_epochs();
             match verdict {
                 crate::connection::tds_client::MarsClientCheckin::Clean
                 | crate::connection::tds_client::MarsClientCheckin::Reject => {
@@ -1523,10 +1632,13 @@ pub(super) fn settle_carrier_guard(client: &mut TdsClient, guard: &mut Option<Re
                 | crate::connection::tds_client::MarsClientCheckin::Invalidate
                 | crate::connection::tds_client::MarsClientCheckin::Retire => {
                     // Run shared invalidation or retirement strictly ONCE using
-                    // the chosen `verdict` while still holding `ResetPhase::InFlight`,
-                    // disarming duplicate disposal on later `drop(client)`.
+                    // the chosen `verdict` and pre-classification epoch watermark
+                    // while still holding `ResetPhase::InFlight`, disarming
+                    // duplicate disposal on later `drop(client)`.
                     client.disarm_mars_drop();
-                    guard.mars.dispose_classified_client(client, Some(verdict));
+                    guard
+                        .mars
+                        .dispose_classified_client(client, Some((verdict, pre_epochs)));
                     if guard.mars.is_dead() {
                         guard.disarm();
                     } else {
@@ -2100,6 +2212,20 @@ pub(super) enum CachedMarsSession {
 }
 
 impl CachedMarsSession {
+    pub(super) fn advance_checkout_generation(&self) {
+        let session = match self {
+            Self::Client(client) => client
+                .transport
+                .as_network()
+                .and_then(NetworkTransport::smp_session_weak)
+                .and_then(|w| w.upgrade()),
+            Self::Transport(net) => net.smp_session_weak().and_then(|w| w.upgrade()),
+        };
+        if let Some(sess) = session {
+            sess.advance_checkout_generation();
+        }
+    }
+
     pub(super) fn smp_settlement(
         &self,
     ) -> crate::connection::transport::network_transport::SmpSettlement {

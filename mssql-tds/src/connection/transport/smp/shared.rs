@@ -304,6 +304,10 @@ pub(crate) struct SmpSessionEntry {
     /// `2` = refused cleanly without writing wire bytes, `3` = refused dirty
     /// due to inbound payload bytes).
     tracked_send: Arc<AtomicU64>,
+    /// Monotonic ownership generation bumped on every `MarsConnection`
+    /// checkout/re-checkout so a stale finisher or carrier guard from a prior
+    /// checkout never blames a new checkout's legitimate traffic on itself (`#1`).
+    checkout_generation: AtomicU64,
     #[cfg(test)]
     before_state_lock: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
@@ -334,6 +338,7 @@ impl SmpSessionEntry {
             enqueued_payload_epoch: AtomicU64::new(0),
             dequeued_payload_epoch: AtomicU64::new(0),
             tracked_send: Arc::new(AtomicU64::new(TRACKED_SEND_NONE)),
+            checkout_generation: AtomicU64::new(0),
             #[cfg(test)]
             before_state_lock: Mutex::new(None),
             #[cfg(test)]
@@ -354,6 +359,14 @@ impl SmpSessionEntry {
             self.enqueued_payload_epoch.load(Ordering::Acquire),
             self.dequeued_payload_epoch.load(Ordering::Acquire),
         )
+    }
+
+    pub(crate) fn checkout_generation(&self) -> u64 {
+        self.checkout_generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn advance_checkout_generation(&self) -> u64 {
+        self.checkout_generation.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     #[cfg(test)]
@@ -504,6 +517,7 @@ impl Drop for SendCreditGuard {
 /// the leaf `cmd_gate` lock before pushing into `cmd_tx`.
 pub(crate) enum CmdSendError<T> {
     Closed(T),
+    CarrierReleased(T),
     Cancelled(T),
     TimedOut(T),
 }
@@ -606,6 +620,10 @@ pub(crate) struct SmpShared {
     before_see_arrived_epoch_check: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     before_cmd_tx_send: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    before_cmd_gate_lock: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    before_close_cmd_gate: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// Bits of [`SmpShared::stream_state`] counting streaming sessions, more than
@@ -661,6 +679,10 @@ impl SmpShared {
             before_see_arrived_epoch_check: Mutex::new(None),
             #[cfg(test)]
             before_cmd_tx_send: Mutex::new(None),
+            #[cfg(test)]
+            before_cmd_gate_lock: Mutex::new(None),
+            #[cfg(test)]
+            before_close_cmd_gate: Mutex::new(None),
         }
     }
 
@@ -725,6 +747,46 @@ impl SmpShared {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_before_cmd_gate_lock(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .before_cmd_gate_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    fn run_before_cmd_gate_lock(&self) {
+        let hook = self
+            .before_cmd_gate_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_before_close_cmd_gate(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .before_close_cmd_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    fn run_before_close_cmd_gate(&self) {
+        let hook = self
+            .before_close_cmd_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn lock_cmd_gate_for_test(&self) -> std::sync::MutexGuard<'_, bool> {
         self.cmd_gate.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -777,15 +839,21 @@ impl SmpShared {
     }
 
     /// As [`Self::try_send_cmd`], rechecking liveness, cancellation, and
-    /// deadline strictly under `cmd_gate` before pushing so contention on
-    /// `cmd_gate` can never push expired or cancelled bytes into `cmd_rx`.
+    /// deadline strictly under `cmd_gate` BEFORE claiming `dispatch_gate`
+    /// (`CARRIER_OPEN -> CARRIER_DISPATCHED`) and binding `stamp_track`, so an
+    /// expired/cancelled/closed send never flips `CARRIER_DISPATCHED` (`#8`)
+    /// and never pushes expired/cancelled bytes into `cmd_rx` (`#2`).
     pub(crate) fn try_send_cmd_checked<T>(
         &self,
         cmd_tx: &tokio::sync::mpsc::UnboundedSender<T>,
         cmd: T,
         deadline: Option<tokio::time::Instant>,
         cancel: Option<&crate::core::CancelHandle>,
+        dispatch_gate: Option<&CarrierDispatchGate>,
+        stamp_track: Option<&TrackedSendHandle>,
     ) -> Result<(), CmdSendError<T>> {
+        #[cfg(test)]
+        self.run_before_cmd_gate_lock();
         let closed = self.cmd_gate.lock().unwrap_or_else(PoisonError::into_inner);
         if *closed || self.is_stopping_or_dead() {
             return Err(CmdSendError::Closed(cmd));
@@ -796,6 +864,14 @@ impl SmpShared {
         if deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl) {
             return Err(CmdSendError::TimedOut(cmd));
         }
+        if let Some(gate_state) = dispatch_gate {
+            if !gate_state.try_claim_dispatch() {
+                return Err(CmdSendError::CarrierReleased(cmd));
+            }
+            if let Some(track) = stamp_track {
+                gate_state.set_stamp_track(Some(track.clone()));
+            }
+        }
         #[cfg(test)]
         self.run_before_cmd_tx_send();
         self.cmd_queued();
@@ -803,6 +879,9 @@ impl SmpShared {
             Ok(()) => Ok(()),
             Err(err) => {
                 self.cmd_taken();
+                if let Some(gate_state) = dispatch_gate {
+                    gate_state.rollback_dispatch();
+                }
                 Err(CmdSendError::Closed(err.0))
             }
         }
@@ -827,6 +906,8 @@ impl SmpShared {
     /// [`Self::try_send_cmd`] push to finish before `drain_remaining_cmds`
     /// closes `cmd_rx` and drains with `try_recv()`.
     pub(crate) fn close_cmd_gate(&self) {
+        #[cfg(test)]
+        self.run_before_close_cmd_gate();
         *self.cmd_gate.lock().unwrap_or_else(PoisonError::into_inner) = true;
     }
 

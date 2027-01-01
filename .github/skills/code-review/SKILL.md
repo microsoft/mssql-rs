@@ -1055,6 +1055,28 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   whether a stalled partial TDS packet holding a complete verified fatal `ERROR(>=20)` on `Pending`
   retires and surfaces the SQL diagnostic instead of hanging. Require deterministic poll/hook tests
   (never `sleep` + `!is_finished`) covering each axis and falsifying each guard.
+- **Checkout-generation ownership, pre-classification watermarks, unified stream-cell Dekker loops,
+  and precommit vs. postcommit send boundaries.**
+  Whenever a reusable session returns to a cache or defers cleanup to an asynchronous callback, ask
+  whether disposal completes atomically under the cache-publication lock and whether every deferred
+  finisher, verifier, and callback gates on a per-checkout ownership generation so a subsequent
+  checkout of the same session is never blamed on an old guard; whether baseline payload epochs are
+  captured *before* classification and exact scanned epochs under the queue lock; whether a
+  reversible partial-header marker lives under the stream cell and immediate `Ready` graceful
+  shutdown applies the same bounded partial-header policy as `Pending`; whether every stream-cell
+  holder unlocks through one RAII guard running a post-unlock `SeqCst` Dekker loop over *both*
+  deferred terminal hooks and deferred verifiers; whether deferred clean callbacks revalidate
+  monotonic `RX -> queue` state under the lifecycle lock before waking siblings, compare epochs
+  rather than unconditional queue non-emptiness against reconciled baselines, keep busy-RX
+  verification active after non-fatal queue reconciliation and across child-first busy drops (holding
+  a strong session handle until resolved while preserving finalized-clean idle recovery on weak-cell
+  misses); whether outbound dispatch claims happen strictly under the command gate *after*
+  liveness/deadline/cancel checks; whether normal packet writes forward precommit deadline and
+  cancellation strictly separately from any postcommit driver stall watchdog; whether early
+  partial-fatal exposure clears registered read-wait demand before returning; and whether live
+  post-EOF graceful shutdown returns an error instead of `Ok` before terminal death. Require
+  deterministic hook-synchronized tests (plus clean controls) and independent mutant falsification
+  for each guard.
 - **A configuration knob tested alone hides its interactions.** For each new or changed
   knob, list the other knobs acting on the same response or frame path and look for a
   cross-product test asserting both effects, or a documented exclusion that fails

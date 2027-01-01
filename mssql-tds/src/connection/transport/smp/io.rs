@@ -99,6 +99,7 @@ type RxVerifierCallback = Box<dyn FnOnce(bool) + Send>;
 struct DeferredRxVerifier {
     entry: Arc<SmpSessionEntry>,
     observed_epochs: (u64, u64),
+    expected_checkout_gen: u64,
     on_resolved: RxVerifierCallback,
 }
 
@@ -197,14 +198,11 @@ impl SmpIoGuard<'_> {
             }
             if let Some(hook) = self.cell.claim_under_lock(&mut io, shared) {
                 out.deposit(hook);
-                drop(io);
-                if self.wake_driver_on_drop {
-                    self.cell.notify_driver_if_wanted(shared);
-                }
-                return out;
             }
         }
         // Step 2: unlock `SmpIo` and notify any driver that set `task_wanted`.
+        #[cfg(test)]
+        tests::run_between_step1_and_unlock();
         drop(io);
         if self.wake_driver_on_drop
             && let Some(shared) = shared.as_ref()
@@ -213,21 +211,28 @@ impl SmpIoGuard<'_> {
         }
         #[cfg(test)]
         tests::run_after_io_guard_unlock();
-        // Step 3: SeqCst Dekker re-check after unlock. Never claim while
-        // unlocked: re-acquire exclusive `SmpIo` ownership via `try_lock_io`
-        // first. If `try_lock_io` fails, the current owner holds the cell and is
-        // guaranteed to observe the pending flag before or after it unlocks.
-        fence(Ordering::SeqCst);
-        let need_terminal = self.cell.terminal_hook_deferred.load(Ordering::Acquire);
-        let need_verifiers = self.cell.has_pending_rx_verifiers.load(Ordering::Acquire);
-        if (need_terminal || need_verifiers)
-            && let Some(mut io) = try_lock_io(&self.cell.io)
-        {
+        // Step 3: SeqCst Dekker re-check loop after unlock (`#4`). Loop until
+        // both `terminal_hook_deferred` and `has_pending_rx_verifiers` stay
+        // clear after unlock (or another `SmpIoGuard` holder owns `io` and will
+        // run this exact loop on its own unlock).
+        loop {
+            fence(Ordering::SeqCst);
+            let need_terminal = self.cell.terminal_hook_deferred.load(Ordering::Acquire);
+            let need_verifiers = self.cell.has_pending_rx_verifiers.load(Ordering::Acquire);
+            if !(need_terminal || need_verifiers) {
+                break;
+            }
+            let Some(mut io) = try_lock_io(&self.cell.io) else {
+                break;
+            };
             self.cell.drain_rx_verifiers_under_lock(&io, &mut out);
-            if let Some(shared) = shared.as_ref()
-                && let Some(hook) = self.cell.claim_under_lock(&mut io, shared)
-            {
-                out.deposit(hook);
+            if let Some(shared) = shared.as_ref() {
+                if shared.is_dead() {
+                    io.stopped = true;
+                }
+                if let Some(hook) = self.cell.claim_under_lock(&mut io, shared) {
+                    out.deposit(hook);
+                }
             }
             drop(io);
             if self.wake_driver_on_drop
@@ -265,6 +270,12 @@ pub(crate) struct SmpIo {
     pub(crate) fatal: Option<FatalSmpError>,
     /// The transport failed or is shutting down: nobody reads the stream again.
     pub(crate) stopped: bool,
+    /// True while `SmpDriver`'s incremental `ShutdownRxDiscardScanner` holds
+    /// an unresolved partial SMP header or payload after advancing `rx` (reset
+    /// to `false` as soon as a split control frame completes cleanly), so direct
+    /// `mux.abort()` and held-cell finalizers never classify an incomplete
+    /// buffered header as clean empty RX (`#3`).
+    pub(crate) shutdown_rx_partial: bool,
     /// The outbound write in progress, shared with senders writing inline
     /// ([`write_inline`]), which start one only from `Idle`.
     pub(crate) write: WriteState,
@@ -278,6 +289,12 @@ impl SmpIo {
     /// Read-only view of buffered inbound bytes.
     pub(crate) fn rx(&self) -> &BytesMut {
         &self.rx
+    }
+
+    /// True if either `rx` holds undispatched bytes OR the incremental shutdown
+    /// RX scanner currently holds an unresolved partial header/payload.
+    pub(crate) fn has_unfinalized_rx(&self) -> bool {
+        !self.rx.is_empty() || self.shutdown_rx_partial
     }
 
     /// Consumes `cnt` bytes from the front of `rx` without reallocating,
@@ -338,6 +355,7 @@ impl SmpReadCell {
                 rx_initialized: None,
                 fatal: None,
                 stopped: false,
+                shutdown_rx_partial: false,
                 write: WriteState::Idle,
                 batch_done: Vec::new(),
                 coalesce_buf: Vec::new(),
@@ -434,29 +452,31 @@ impl SmpReadCell {
             std::mem::take(&mut *q)
         };
         for v in verifiers {
-            // Monotonic tier order: check `io.rx` BEFORE `entry.core` so bytes
-            // moving `io.rx -> entry.core` can never slip unseen between tiers.
-            let dirty = holds_payload_for(io.rx(), v.entry.sid)
-                || v.entry.payload_epochs() != v.observed_epochs
-                || v.entry
-                    .core
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .has_queued_recv_bytes();
+            // If this logical session has already been cleanly re-checked-out
+            // by a newer generation, never attribute its new traffic to the old
+            // verifier (`#1`). Otherwise check monotonically (`io.rx` BEFORE
+            // `entry.core` epochs) without flagging already-reconciled queue
+            // bytes at equal `observed_epochs` (`#6`).
+            let dirty = if v.entry.checkout_generation() != v.expected_checkout_gen {
+                false
+            } else {
+                holds_payload_for(io.rx(), v.entry.sid)
+                    || v.entry.payload_epochs() != v.observed_epochs
+            };
             out.rx_callbacks.push((v.on_resolved, dirty));
         }
     }
 
     /// Registers a one-shot RX/epoch verification on this cell using a `SeqCst`
-    /// Dekker handshake: if the cell is currently free, runs immediately under
-    /// `try_lock_io` and invokes `on_resolved(dirty)` after unlock; if contended
-    /// (even by the current thread!), the active [`SmpIoGuard::drop`] evaluates
-    /// `io.rx` -> `entry.core` upon release and fires `on_resolved(dirty)`
-    /// strictly outside all locks.
+    /// Dekker handshake routed through [`Self::try_lock_io`] (`SmpIoGuard`) so
+    /// both `pending_rx_verifiers` and `terminal_hook_deferred` share the exact
+    /// same drain/unlock/recheck loop (`#4`) and callbacks always fire strictly
+    /// outside all locks.
     pub(crate) fn verify_rx_or_defer(
         &self,
         entry: Arc<SmpSessionEntry>,
         observed_epochs: (u64, u64),
+        expected_checkout_gen: u64,
         on_resolved: impl FnOnce(bool) + Send + 'static,
     ) {
         {
@@ -467,28 +487,19 @@ impl SmpReadCell {
             q.push(DeferredRxVerifier {
                 entry,
                 observed_epochs,
+                expected_checkout_gen,
                 on_resolved: Box::new(on_resolved),
             });
             self.has_pending_rx_verifiers.store(true, Ordering::SeqCst);
         }
         fence(Ordering::SeqCst);
-        // Dekker re-check: if the cell just unlocked before seeing
-        // `has_pending_rx_verifiers`, acquire it now and drain immediately.
-        let mut out = DeferredFailureHook::none();
-        if let Some(mut io) = try_lock_io(&self.io) {
-            self.drain_rx_verifiers_under_lock(&io, &mut out);
-            let shared = self.shared.as_ref().and_then(Weak::upgrade);
-            if let Some(shared) = shared.as_ref()
-                && let Some(hook) = self.claim_under_lock(&mut io, shared)
-            {
-                out.deposit(hook);
-            }
-            drop(io);
-            if let Some(shared) = shared.as_ref() {
-                self.notify_driver_if_wanted(shared);
-            }
+        // Dekker re-check through `SmpIoGuard` (never raw mutex!): if the cell
+        // just unlocked before seeing `has_pending_rx_verifiers`, `SmpIoGuard::drop`
+        // drains both verifiers and any concurrent `terminal_hook_deferred` in
+        // one common post-unlock recheck loop and fires callbacks unlocked.
+        if let Some(guard) = self.try_lock_io() {
+            drop(guard);
         }
-        out.fire();
     }
 
     /// Claims `terminal_hook_deferred` strictly under exclusive `SmpIo`
@@ -500,7 +511,7 @@ impl SmpReadCell {
     ) -> Option<DeferredFailureHook> {
         if self.terminal_hook_deferred.swap(false, Ordering::AcqRel) {
             io.stopped = true;
-            shared.finalize_terminal_rx(!io.rx.is_empty());
+            shared.finalize_terminal_rx(io.has_unfinalized_rx());
             Some(DeferredFailureHook {
                 shared: Some(Arc::clone(shared)),
                 rx_callbacks: Vec::new(),
@@ -523,19 +534,30 @@ impl SmpReadCell {
     /// this cell (paired with [`SmpIoGuard::release_deferring_hook_inner`]).
     /// Must only be called when no outer `MarsConnection` locks are held.
     pub(crate) fn publish_terminal_hook(&self, shared: &SmpShared) {
-        // Store deferred FIRST, then SeqCst fence, then try_lock: either this
-        // try_lock claims exclusive ownership (and wakes the driver if wanted
-        // on unlock), or the current `SmpIoGuard` holder sees `deferred == true`
-        // before or after it unlocks and claims it under exclusive ownership.
+        // Store deferred FIRST, then SeqCst fence, then acquire through
+        // `SmpIoGuard` (so both `terminal_hook_deferred` and any concurrent
+        // `pending_rx_verifiers` share one common drain/unlock/recheck loop,
+        // `#4`). For unit-test `SmpReadCell::new` cells without a `shared`
+        // back-ref, fall back directly on the provided `shared`.
         self.terminal_hook_deferred.store(true, Ordering::Release);
         fence(Ordering::SeqCst);
+        if self.shared.is_some() {
+            if let Some(guard) = self.try_lock_io() {
+                #[cfg(test)]
+                tests::run_inside_publish_terminal_hook();
+                drop(guard);
+            }
+            return;
+        }
         let mut claimed = false;
+        let mut out = DeferredFailureHook::none();
         if let Some(mut io) = try_lock_io(&self.io) {
             #[cfg(test)]
             tests::run_inside_publish_terminal_hook();
+            self.drain_rx_verifiers_under_lock(&io, &mut out);
             if self.terminal_hook_deferred.swap(false, Ordering::AcqRel) {
                 io.stopped = true;
-                shared.finalize_terminal_rx(!io.rx.is_empty());
+                shared.finalize_terminal_rx(io.has_unfinalized_rx());
                 claimed = true;
             }
             drop(io);
@@ -544,6 +566,7 @@ impl SmpReadCell {
         if claimed {
             shared.fire_physical_failure_hook();
         }
+        out.fire();
     }
 
     /// Whether the underlying stream preserves write boundaries (TLS records or
@@ -720,7 +743,7 @@ fn record_inline_fatal(io: &mut SmpIo, shared: &SmpShared, failure: FatalSmpErro
     // (+ `TRUNCATED_RX` iff `!io.rx.is_empty()`) in one atomic `fetch_or` so no
     // reader observes `terminal_rx_finalized` before `failure_pending` or vice versa.
     io.stopped = true;
-    shared.stage_fatal_failure_with_rx(failure.clone(), !io.rx.is_empty());
+    shared.stage_fatal_failure_with_rx(failure.clone(), io.has_unfinalized_rx());
     io.fatal.get_or_insert(failure);
 }
 
@@ -1080,6 +1103,9 @@ pub(crate) enum InlineWrite {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct WriteGate<'a> {
     pub(crate) deadline: Option<Instant>,
+    /// Postcommit driver write-stall watchdog deadline (strictly `None` for
+    /// ordinary queries so local query timeouts never abort shared physical I/O).
+    pub(crate) watchdog_deadline: Option<Instant>,
     pub(crate) cancel: Option<&'a CancelHandle>,
     pub(crate) require_drained: bool,
     /// Optional carrier dispatch gate (`CARRIER_OPEN -> CARRIER_DISPATCHED` +
@@ -1120,6 +1146,7 @@ pub(crate) fn write_inline(
 ) -> InlineWrite {
     let WriteGate {
         deadline,
+        watchdog_deadline,
         cancel,
         require_drained,
         dispatch_gate,
@@ -1196,7 +1223,7 @@ pub(crate) fn write_inline(
     header.encode(&mut raw);
     buf.extend_from_slice(&raw);
     buf.extend_from_slice(payload);
-    let outcome = match write_frame_held(io, shared, driver, buf, deadline) {
+    let outcome = match write_frame_held(io, shared, driver, buf, watchdog_deadline) {
         FrameWrite::Written => InlineWrite::Written,
         FrameWrite::HandedOver | FrameWrite::Failed => InlineWrite::HandedOver(write_waiter(io)),
     };
@@ -1511,6 +1538,12 @@ impl ShutdownRxDiscardScanner {
             || self.payload_remaining > 0
     }
 
+    /// True while the cursor holds an incomplete SMP header or payload (cleared
+    /// as soon as a split control frame finishes cleanly).
+    pub(crate) fn has_partial_frame(&self) -> bool {
+        self.header_len > 0 || self.payload_remaining > 0
+    }
+
     /// True iff shutdown-read draining observed non-empty `DATA` payload bytes,
     /// malformed SMP framing, an incomplete trailing header/payload, or
     /// uninspected residual bytes in `io.rx` (complete `ACK`/`FIN`/0-byte `DATA`
@@ -1742,7 +1775,8 @@ pub(crate) fn dispatch_frame(
 #[cfg(test)]
 pub(crate) use tests::{
     set_after_io_guard_unlock, set_before_probe_rx_unlock_for_test,
-    set_before_write_inline_core_lock, set_inside_publish_terminal_hook,
+    set_before_write_inline_core_lock, set_between_step1_and_unlock,
+    set_inside_publish_terminal_hook,
 };
 
 #[cfg(test)]
@@ -1784,6 +1818,22 @@ mod tests {
 
     pub(super) fn run_before_probe_rx_unlock() {
         let hook = BEFORE_PROBE_RX_UNLOCK.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    thread_local! {
+        static BETWEEN_STEP1_AND_UNLOCK: RefCell<Option<Box<dyn FnOnce()>>> =
+            const { RefCell::new(None) };
+    }
+
+    pub(crate) fn set_between_step1_and_unlock(hook: impl FnOnce() + 'static) {
+        BETWEEN_STEP1_AND_UNLOCK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn run_between_step1_and_unlock() {
+        let hook = BETWEEN_STEP1_AND_UNLOCK.with(|slot| slot.borrow_mut().take());
         if let Some(hook) = hook {
             hook();
         }
@@ -3320,6 +3370,7 @@ mod tests {
                 b"payload",
                 WriteGate {
                     deadline: Some(dl),
+                    watchdog_deadline: Some(dl),
                     ..WriteGate::default()
                 },
             ) {
@@ -3371,6 +3422,7 @@ mod tests {
                 b"hello",
                 WriteGate {
                     deadline: Some(dl),
+                    watchdog_deadline: Some(dl),
                     ..WriteGate::default()
                 },
             ) {

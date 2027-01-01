@@ -566,6 +566,45 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   across orphan disposal and reset handoff, reconciled non-fatal vs post-cache fatal
   `DisposalFinished` and deferred-finisher arrivals, and stalled separate-frame partial-packet
   fatal `Pending` vs incomplete/non-fatal controls, falsifying every guard.
+- Scope every deferred finisher, cache admission, and release-callback check to a monotonic
+  per-checkout ownership generation (completing disposal atomically inside the same lifecycle lock
+  that publishes a reusable session to the cache so a subsequent checkout cannot be blamed on an
+  earlier finisher); capture pre-classification payload watermarks *before* running classification
+  and snapshot scanned epochs under the same queue lock (never sampling baseline epochs after
+  classification or after a scan); keep reversible partial-frame state under the stream cell and
+  apply the same bounded partial-header classification policy when graceful shutdown finishes
+  `Ready` on its first poll as on `Pending` yields; route every stream-cell holder through one
+  shared RAII guard whose post-unlock `SeqCst` Dekker loop rechecks *both* deferred terminal hooks
+  and deferred RX verifiers; revalidate monotonic `stream RX -> session queue` state under the
+  lifecycle lock inside every deferred clean callback before releasing a reset barrier, compare
+  deferred verifiers against reconciled epoch baselines rather than unconditional queue
+  non-emptiness, independently enforce busy-RX verification after non-fatal queue reconciliation
+  and across child-first busy drops (retaining a strong session handle and pending-verification
+  fence until the cell unlocks while preserving finalized-clean idle recovery on weak-cell misses);
+  claim outbound dispatch commitment strictly under the command-queue gate *after* liveness,
+  cancellation, and deadline checks; forward precommit deadline and cancellation to normal packet
+  sends while keeping the postcommit driver write-stall watchdog strictly disabled for ordinary
+  query timeouts; clear registered read-wait demand before any early partial-fatal return; and
+  distinguish live post-EOF graceful-shutdown rejection from already-dead idempotence. *Audit
+  question:* can a stale finisher misattribute a re-checked-out session's traffic, can arrivals
+  between classification and epoch capture or after a non-fatal scan hide behind stale baselines,
+  can a direct abort or immediate `Ready` shutdown miss a partial header, can a raw cell lock or
+  early return strand a concurrent terminal hook or second verifier, can a deferred clean callback
+  publish before under-lifecycle revalidation or over-retire equal-epoch reconciled bytes, can
+  child-first busy disposal drop its session handle and skip verification or clobber finalized-clean
+  idle recovery on a weak-cell miss, can an uncommitted send claim dispatch before the command gate
+  or drop precommit deadline/cancel on normal sends, or can early fatal exposure or post-EOF
+  graceful shutdown leak read-wait demand or return `Ok` before death? *Required test shape:*
+  deterministic hook-synchronized tests covering same-session re-checkout across paused cache push
+  (with and without transactions), post-classification and post-scan arrivals, 4-byte `DATA` vs
+  split `FIN` direct abort, immediate `Ready` vs `Pending` 2/4-byte shutdown refusal parity,
+  late driver drop and second verifier during held verifier guard, post-unlock fatal arrival before
+  callback lifecycle lock, equal-epoch non-fatal vs new fatal deferred verification, busy cell after
+  non-fatal queue advance, child-first busy drop (same-session prefix, empty, unrelated session),
+  weak-cell miss after finalized-clean vs dirty exit, pre-gate arrival sync with real carrier guard
+  rejection, normal packet-writer inline/queued precommit timeout/cancel plus `deadline: None`
+  postcommit handover, early partial-fatal zero-read-waiter check before handle drop, and post-EOF
+  pre-dead graceful shutdown `Err` vs post-dead idempotent `Ok`, falsifying each guard independently.
   *Audit question:* can a guard release a reset barrier while disposal/invalidation is `InProgress`
   (including during `checkin_client` classification, while waiting on `lifecycle`, or between the
   `phase` check and `Armed` write, or violating the strict `phase` leaf-lock invariant), can

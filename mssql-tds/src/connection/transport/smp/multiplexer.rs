@@ -306,6 +306,11 @@ impl SmpMultiplexer {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_before_cmd_gate_lock_for_test(&self, hook: impl FnOnce() + Send + 'static) {
+        self.shared.set_before_cmd_gate_lock(hook);
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_before_data_enqueued_callback_for_test(
         &self,
         hook: impl FnOnce() + Send + 'static,
@@ -399,6 +404,11 @@ impl SmpMultiplexer {
             self.send_teardown_cmd(cmd)
         };
         if res.is_err() {
+            // Distinguish already-dead idempotence from a live post-EOF
+            // rejection while pre-EOF work is still draining (`#14`).
+            if graceful && !self.is_dead() {
+                return Err(self.dead_error());
+            }
             return Ok(());
         }
         match done_rx.await {
@@ -499,6 +509,9 @@ pub(crate) struct SendOptions {
     /// Record a stamp-time refusal on the session so a sender dropped after
     /// queueing can still reconcile that nothing reached the wire.
     pub(crate) track_stamp_refusal: bool,
+    /// Postcommit driver write-stall watchdog deadline (`None` for ordinary
+    /// queries so local query timeouts never abort shared physical I/O, `#9`).
+    pub(crate) watchdog_deadline: Option<Instant>,
 }
 
 impl SmpSession {
@@ -511,6 +524,14 @@ impl SmpSession {
     /// acquiring `entry.core`.
     pub(crate) fn payload_epochs(&self) -> (u64, u64) {
         self.entry.payload_epochs()
+    }
+
+    pub(crate) fn checkout_generation(&self) -> u64 {
+        self.entry.checkout_generation()
+    }
+
+    pub(crate) fn advance_checkout_generation(&self) -> u64 {
+        self.entry.advance_checkout_generation()
     }
 
     /// Synchronizes with `dispatch_frame`'s `entry.core` lock and reports
@@ -695,19 +716,42 @@ impl SmpSession {
         self.mux.shared.terminal_rx_finalized_clean()
     }
 
+    /// Inspects `recv_queue` and exact synchronized `(enqueued, dequeued)`
+    /// payload epochs under a single `entry.core` lock so callers record only
+    /// epochs actually covered by the scan (`#2`).
+    pub(crate) fn inspect_recv_queue_with_exact_epochs<R>(
+        &self,
+        f: impl FnOnce((u64, u64), &std::collections::VecDeque<Bytes>) -> R,
+    ) -> R {
+        let core = self
+            .entry
+            .core
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let epochs = self.entry.payload_epochs();
+        f(epochs, core.recv_queue())
+    }
+
     /// Registers a deferred RX/epoch verification on `SmpReadCell` using a
-    /// `SeqCst` Dekker handshake (`io.rx` -> `entry.core`). Returns `true` if
-    /// registered or resolved immediately, or `false` if the physical transport
-    /// cell is already torn down.
+    /// `SeqCst` Dekker handshake (`io.rx` -> `entry.core`), guarded by
+    /// `expected_checkout_gen` so a re-checked-out SID never blames new traffic
+    /// on an old checkout (`#1`). Returns `true` if registered or resolved
+    /// immediately, or `false` if the physical transport cell is already torn down.
     pub(crate) fn verify_rx_or_defer(
         &self,
         observed_epochs: (u64, u64),
+        expected_checkout_gen: u64,
         on_resolved: impl FnOnce(bool) + Send + 'static,
     ) -> bool {
         let Some(cell) = self.mux.io.upgrade() else {
             return false;
         };
-        cell.verify_rx_or_defer(Arc::clone(&self.entry), observed_epochs, on_resolved);
+        cell.verify_rx_or_defer(
+            Arc::clone(&self.entry),
+            observed_epochs,
+            expected_checkout_gen,
+            on_resolved,
+        );
         true
     }
 
@@ -831,6 +875,7 @@ impl SmpSession {
                 inline,
                 require_drained: false,
                 track_stamp_refusal: false,
+                watchdog_deadline: deadline,
             },
             None,
             move |_| on_enqueued(),
@@ -855,9 +900,11 @@ impl SmpSession {
             inline,
             require_drained,
             track_stamp_refusal,
+            watchdog_deadline,
         } = options;
         let gate = WriteGate {
             deadline,
+            watchdog_deadline,
             cancel,
             require_drained,
             dispatch_gate,
@@ -1043,6 +1090,7 @@ impl SmpSession {
     ) -> TdsResult<Enqueued> {
         let WriteGate {
             deadline,
+            watchdog_deadline,
             cancel,
             require_drained,
             dispatch_gate,
@@ -1090,14 +1138,6 @@ impl SmpSession {
                 peer: core.awaits_peer_credit(),
             });
         }
-        if let Some(gate_state) = dispatch_gate
-            && !gate_state.try_claim_dispatch()
-        {
-            core.release_reserved_send();
-            return Err(Error::ConnectionClosed(
-                "MARS reset carrier guard was dropped before dispatch".to_string(),
-            ));
-        }
         // The payload's only copy: the driver stamps the header slot in place and
         // writes this buffer as is, then hands it back for a later frame.
         let mut frame = self
@@ -1120,7 +1160,7 @@ impl SmpSession {
         let cmd = SmpDriverCmd::Data {
             entry: Arc::clone(&self.entry),
             frame,
-            deadline,
+            deadline: watchdog_deadline,
             credit: SendCreditGuard::new(Arc::clone(&self.entry)),
             done_tx,
             require_drained_epoch,
@@ -1128,13 +1168,25 @@ impl SmpSession {
         };
         #[cfg(test)]
         self.mux.shared.run_before_data_queued();
-        if let Err(send_err) =
-            self.mux
-                .shared
-                .try_send_cmd_checked(&self.mux.cmd_tx, cmd, deadline, cancel)
-        {
+        // Claim `CARRIER_OPEN -> CARRIER_DISPATCHED` and bind `stamp_track`
+        // strictly under `cmd_gate` AFTER rechecking liveness/cancel/deadline
+        // so an expired or cancelled send never flips `CARRIER_DISPATCHED` (`#8`).
+        if let Err(send_err) = self.mux.shared.try_send_cmd_checked(
+            &self.mux.cmd_tx,
+            cmd,
+            deadline,
+            cancel,
+            dispatch_gate,
+            stamp_track.as_ref(),
+        ) {
             let (returned_cmd, err) = match send_err {
                 super::shared::CmdSendError::Closed(c) => (c, self.mux.dead_error()),
+                super::shared::CmdSendError::CarrierReleased(c) => (
+                    c,
+                    Error::ConnectionClosed(
+                        "MARS reset carrier guard was dropped before dispatch".to_string(),
+                    ),
+                ),
                 super::shared::CmdSendError::Cancelled(c) => (
                     c,
                     Error::OperationCancelledError(
@@ -1154,22 +1206,12 @@ impl SmpSession {
                 credit.disarm();
             }
             core.release_reserved_send();
-            if let Some(gate_state) = dispatch_gate {
-                gate_state.rollback_dispatch();
-            }
             if let Some(track) = stamp_track {
                 self.entry.finish_tracked_send(track.generation(), true);
             }
             drop(core);
             self.entry.send_window_notify.notify_waiters();
             return Err(err);
-        }
-        // Publish the generation-specific refusal handle mechanically into
-        // `CarrierDispatchGate` BEFORE releasing `entry.core` (no user callback
-        // under lock!) so a clean peer `FIN` + `ResetCarrierGuard::drop` racing
-        // before `on_enqueued` still sees `was_refused_unstamped() == true`.
-        if let Some(gate_state) = dispatch_gate {
-            gate_state.set_stamp_track(stamp_track.clone());
         }
         drop(core);
         #[cfg(test)]

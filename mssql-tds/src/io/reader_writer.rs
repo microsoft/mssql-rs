@@ -16,7 +16,22 @@ pub(crate) trait NetworkWriter: Send + Sync + TransportSslHandler {
     async fn send_until(
         &mut self,
         data: &[u8],
-        _deadline: Option<tokio::time::Instant>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> TdsResult<()> {
+        self.send_bounded(data, deadline, deadline, None).await
+    }
+
+    /// Sends one packet with separate precommit gating (`precommit_deadline`,
+    /// `cancel`, checked before committing to the stream/command queue) and
+    /// postcommit driver stall watchdog (`watchdog_deadline`, strictly `None`
+    /// for ordinary query timeouts so they never abort a shared physical
+    /// connection, `#9`).
+    async fn send_bounded(
+        &mut self,
+        data: &[u8],
+        _precommit_deadline: Option<tokio::time::Instant>,
+        _watchdog_deadline: Option<tokio::time::Instant>,
+        _cancel: Option<&crate::core::CancelHandle>,
     ) -> TdsResult<()> {
         self.send(data).await
     }

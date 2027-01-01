@@ -1692,7 +1692,27 @@ impl NetworkWriter for NetworkTransport {
         Self: 'async_trait,
     {
         if matches!(self.stream, Some(TransportIo::Smp(_))) {
-            Box::pin(self.send_smp_until(data, deadline))
+            Box::pin(self.send_smp_bounded(data, deadline, deadline, None))
+        } else {
+            Box::pin(self.send_direct(data))
+        }
+    }
+
+    fn send_bounded<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 mut self,
+        data: &'life1 [u8],
+        precommit_deadline: Option<tokio::time::Instant>,
+        watchdog_deadline: Option<tokio::time::Instant>,
+        cancel: Option<&'life2 crate::core::CancelHandle>,
+    ) -> Pin<Box<dyn Future<Output = TdsResult<()>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        if matches!(self.stream, Some(TransportIo::Smp(_))) {
+            Box::pin(self.send_smp_bounded(data, precommit_deadline, watchdog_deadline, cancel))
         } else {
             Box::pin(self.send_direct(data))
         }
@@ -2633,6 +2653,9 @@ impl NetworkTransport {
                     // (leaves incomplete ERROR, class 16, and complete packets
                     // completely untouched).
                     if self.try_expose_retired_fatal_partial_packet(base_offset, bytes_available) {
+                        if let Some(TransportIo::Smp(smp)) = self.stream.as_ref() {
+                            smp.session.end_read_wait();
+                        }
                         self.mark_connection_broken();
                         self.note_smp_framed_payload_bytes(bytes_available);
                         return Ok(Some(bytes_available));
