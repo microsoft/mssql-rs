@@ -790,6 +790,28 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   second empty hold class-16 vs fatal/prefix, and iterative retry paused across holder drain of
   `ConfirmedRxPrefix` + intervening dispatch vs empty control, falsifying every guard
   independently.
+- On op-first reset-guard drop, compare the atomic `(unscannable, late)` check against *post-scan*
+  `exact_epochs` (never pre-scan epochs) and separate genuinely unscannable RX from a changed
+  post-scan epoch (handing post-scan advances to the generation-checked phase/disposal barrier
+  that honors concurrent `Done`); on weak-cell misses for deferred outgoing drops, clear only the
+  active token and preserve recoverable `BrokenIdle` for finalized-clean unchanged idle sessions
+  (retiring only on partial/dirty RX, late epochs, active requests, or `InFlight` reset); refresh
+  inconclusive RX probes directly before `Discard`/`Close` reconciliation so a now-free cell
+  rescans nonfatal advances instead of aborting on stale `None`; bind any still-deferred matching
+  `Drop` entry to its disposition under `lifecycle` even if a later probe on the same session saw
+  a free cell across a two-hold split; and clone the current `multiplexer` `Arc` *before* every
+  final RX/epoch snapshot under `lifecycle` so commit checks read `is_stopping_or_dead()`
+  lock-free without blocking on `self.multiplexer` after validation. *Audit question:* can op-first
+  guard drop retire healthy siblings on a nonfatal epoch change, can a finalized-clean weak-cell
+  miss on an ordinary child destroy recoverable `BrokenIdle`, can `Close` settlement reuse a stale
+  `None` probe on a now-free cell, can a two-hold split leave an unversioned `Drop` deferral that
+  spawns a dual verifier, or can a blocking `multiplexer` mutex lock sit between final RX/epoch
+  validation and committing `Armed`/`Drop`? *Required test shape:* guard drop paused after
+  `pre_epochs` and after queue scan (`16+FIN` no-txn vs `20`/txn), both weak-miss sites with
+  ordinary child on finalized-clean `BrokenIdle` vs partial/dirty/active/`InFlight`, `Close`
+  settlement after stale `None` with free-cell `16` vs `20`/txn/prefix, two-hold split on rejected
+  reset client `B`, and held `self.multiplexer` across `Clean` and dirty single-owner verifier
+  snapshots with concurrent `16` vs `20`/txn, falsifying every guard independently.
   *Audit question:* can a guard release a reset barrier while disposal/invalidation is `InProgress`
   (including during `checkin_client` classification, while waiting on `lifecycle`, or between the
   `phase` check and `Armed` write, or violating the strict `phase` leaf-lock invariant), can

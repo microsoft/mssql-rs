@@ -419,6 +419,10 @@ pub(crate) struct MarsClientDisposition {
     #[cfg(test)]
     pause_after_finisher_scan: Mutex<PauseHook>,
     #[cfg(test)]
+    pause_after_pre_epochs_in_guard: Mutex<PauseHook>,
+    #[cfg(test)]
+    pause_after_guard_queue_scan: Mutex<PauseHook>,
+    #[cfg(test)]
     panic_in_disposal: AtomicBool,
 }
 
@@ -847,6 +851,56 @@ impl MarsClientDisposition {
             .pause_after_open_in_guard
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some((entered, resume));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_pause_after_pre_epochs_in_guard_for_test(
+        &self,
+        entered: std::sync::mpsc::Sender<()>,
+        resume: std::sync::mpsc::Receiver<()>,
+    ) {
+        *self
+            .pause_after_pre_epochs_in_guard
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((entered, resume));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn maybe_pause_after_pre_epochs_in_guard_for_test(&self) {
+        let hook = self
+            .pause_after_pre_epochs_in_guard
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some((entered, resume)) = hook {
+            let _ = entered.send(());
+            let _ = resume.recv();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_pause_after_guard_queue_scan_for_test(
+        &self,
+        entered: std::sync::mpsc::Sender<()>,
+        resume: std::sync::mpsc::Receiver<()>,
+    ) {
+        *self
+            .pause_after_guard_queue_scan
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((entered, resume));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn maybe_pause_after_guard_queue_scan_for_test(&self) {
+        let hook = self
+            .pause_after_guard_queue_scan
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some((entered, resume)) = hook {
+            let _ = entered.send(());
+            let _ = resume.recv();
+        }
     }
 
     #[cfg(test)]
@@ -1429,12 +1483,18 @@ impl Drop for ResetCarrierGuard {
                             let pre_epochs = session
                                 .as_deref()
                                 .map(crate::connection::transport::smp::SmpSession::payload_epochs);
+                            #[cfg(test)]
+                            disp.maybe_pause_after_pre_epochs_in_guard_for_test();
                             let (
                                 in_flight_dequeue,
                                 has_queued_bytes,
                                 fatal_in_mirror_or_queue,
                                 sync_gen,
-                            ) = disp.inspect_queue_and_epoch(session.as_deref());
+                                exact_epochs,
+                            ) = disp.inspect_queue_and_exact_epochs(session.as_deref());
+                            let scanned_epochs = exact_epochs.or(pre_epochs);
+                            #[cfg(test)]
+                            disp.maybe_pause_after_guard_queue_scan_for_test();
                             // Confirmed positive terminal evidence (same-SID
                             // `io.rx` prefix or fatal scanner match) ALWAYS
                             // retires immediately rather than deferring to child
@@ -1472,26 +1532,29 @@ impl Drop for ResetCarrierGuard {
                                     disp.is_dirty_inbound() || refused_dirty || has_queued_bytes;
                                 if dirty {
                                     // Reverse drop order (`drop(op)` before `drop(client)`) on a
-                                    // dirty carrier: fail closed on any contended open-SID
-                                    // `io.rx` prefix (reusing `rx_probe` with zero double
-                                    // probing); otherwise run once-only shared invalidation
-                                    // while `InFlight` still holds the reset barrier.
-                                    let rx_unscannable_or_late = rx_probe.is_some_and(|probe| {
-                                        session.as_deref().is_some_and(|s| {
-                                            if let Some(ep) = pre_epochs {
-                                                let (u, l) =
-                                                    s.rx_unscannable_and_late_since(probe, ep);
-                                                u || l
-                                            } else {
-                                                s.rx_probe_is_unscannable(probe)
-                                            }
+                                    // dirty carrier (`Round-27 #1`): evaluate `(unscannable,
+                                    // post_scan_late)` atomically against the *post-scan*
+                                    // `scanned_epochs`. Retire only on genuinely unscannable
+                                    // RX; if another frame arrived after the queue scan
+                                    // (`post_scan_late`), skip blind invalidation/retirement and
+                                    // hand off to `with_rearm_allowed` (which fences `InFlight`
+                                    // until child disposal if `Open` and honors concurrent `Done`).
+                                    let (rx_unscannable, post_scan_late) = rx_probe
+                                        .and_then(|probe| {
+                                            session.as_deref().map(|s| {
+                                                if let Some(ep) = scanned_epochs {
+                                                    s.rx_unscannable_and_late_since(probe, ep)
+                                                } else {
+                                                    (s.rx_probe_is_unscannable(probe), false)
+                                                }
+                                            })
                                         })
-                                    });
-                                    if rx_unscannable_or_late {
+                                        .unwrap_or((false, false));
+                                    if rx_unscannable {
                                         self.mars.mark_unrecoverable();
                                         return;
                                     }
-                                    if disp.claim_invalidation() {
+                                    if !post_scan_late && disp.claim_invalidation() {
                                         struct FinishInv<'a> {
                                             mars: &'a MarsConnection,
                                             disp: &'a MarsClientDisposition,
@@ -1522,7 +1585,7 @@ impl Drop for ResetCarrierGuard {
                                 #[cfg(test)]
                                 disp.maybe_pause_before_rearm_lifecycle_for_test();
                                 observed_sync_gen = Some(sync_gen);
-                                if let (Some(sess), Some(ep)) = (session, pre_epochs) {
+                                if let (Some(sess), Some(ep)) = (session, scanned_epochs) {
                                     session_epochs = Some((sess, ep, attached_checkout_gen));
                                 }
                                 disp_for_rearm = Some(disp);

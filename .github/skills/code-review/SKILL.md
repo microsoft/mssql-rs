@@ -1187,6 +1187,17 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   uncached entries scan fatal/txn first and re-defer on a second empty hold; and that
   `drain_rx_verifiers_under_lock` claims verifier ownership under the stream cell lock so
   iterative retry cannot reclaim and downgrade a drained `ConfirmedRxPrefix`.
+- **Post-scan guard-drop epochs, `BrokenIdle`-preserving weak misses, refreshed `Close` RX probes,
+  two-hold `Drop` binding, and lock-free post-snapshot mux dead checks.**
+  Check that op-first reset-guard drop compares `(unscannable, late)` against *post-scan*
+  `exact_epochs` and hands post-scan epoch advances to `with_rearm_allowed` rather than retiring
+  healthy siblings; that deferred-drop weak-cell misses clear only the active token and preserve
+  recoverable `BrokenIdle` for finalized-clean ordinary children while retiring partial/dirty/active/
+  `InFlight` deaths; that `Discard`/`Close` refreshes stale `None` RX probes before checking
+  `pre_unscannable`; that a matching deferred `Drop` entry is bound to its disposition under
+  `lifecycle` even if a later probe saw a free cell; and that `self.multiplexer` is cloned *before*
+  every final RX/epoch snapshot under `lifecycle` so commit reads `is_stopping_or_dead()` without
+  blocking on `self.multiplexer` after validation.
 - **A configuration knob tested alone hides its interactions.** For each new or changed
   knob, list the other knobs acting on the same response or frame path and look for a
   cross-product test asserting both effects, or a documented exclusion that fails

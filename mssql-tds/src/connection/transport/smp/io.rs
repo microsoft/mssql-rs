@@ -529,6 +529,8 @@ impl SmpReadCell {
             drop(guard);
             return Some(outcome);
         }
+        #[cfg(test)]
+        tests::run_before_try_verify_enqueue();
         let reclaimed = Arc::new(AtomicBool::new(false));
         {
             let mut q = self
@@ -1895,8 +1897,9 @@ pub(crate) fn dispatch_frame(
 #[cfg(test)]
 pub(crate) use tests::{
     set_after_io_guard_unlock, set_before_probe_rx_unlock_for_test,
-    set_before_try_verify_retry_for_test, set_before_write_inline_core_lock,
-    set_between_step1_and_unlock, set_inside_publish_terminal_hook,
+    set_before_try_verify_enqueue_for_test, set_before_try_verify_retry_for_test,
+    set_before_write_inline_core_lock, set_between_step1_and_unlock,
+    set_inside_publish_terminal_hook,
 };
 
 #[cfg(test)]
@@ -1927,6 +1930,18 @@ mod tests {
         static AFTER_IO_GUARD_UNLOCK: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static INSIDE_PUBLISH_TERMINAL_HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static BEFORE_TRY_VERIFY_RETRY: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static BEFORE_TRY_VERIFY_ENQUEUE: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn set_before_try_verify_enqueue_for_test(hook: impl FnOnce() + 'static) {
+        BEFORE_TRY_VERIFY_ENQUEUE.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn run_before_try_verify_enqueue() {
+        let hook = BEFORE_TRY_VERIFY_ENQUEUE.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     pub(crate) fn set_before_try_verify_retry_for_test(hook: impl FnOnce() + 'static) {
