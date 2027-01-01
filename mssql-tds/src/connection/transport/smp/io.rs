@@ -83,6 +83,8 @@ pub(crate) struct SmpReadCell {
     before_driver_cell_lock: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     after_driver_lock_failed: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    before_stamp_cmd_core_lock: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// Physical-failure hook whose execution was deferred so a caller that probed
@@ -315,6 +317,28 @@ impl SmpReadCell {
             before_driver_cell_lock: Mutex::new(None),
             #[cfg(test)]
             after_driver_lock_failed: Mutex::new(None),
+            #[cfg(test)]
+            before_stamp_cmd_core_lock: Mutex::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_before_stamp_cmd_core_lock(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .before_stamp_cmd_core_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_before_stamp_cmd_core_lock(&self) {
+        let hook = self
+            .before_stamp_cmd_core_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(hook) = hook {
+            hook();
         }
     }
 
@@ -582,6 +606,11 @@ pub(crate) enum InlineRead {
     Budget,
 }
 
+fn record_inline_fatal(io: &mut SmpIo, shared: &SmpShared, failure: FatalSmpError) {
+    shared.stage_fatal_failure(failure.clone());
+    io.fatal.get_or_insert(failure);
+}
+
 /// Reads the stream and dispatches its frames (`MC-SMP 3.1.5`) on a session
 /// reader's thread, until a `DATA` payload or `FIN` for session `own` arrives, the
 /// stream would block, or `budget` frames are dispatched.
@@ -765,14 +794,14 @@ fn read_held(
                     match dispatched {
                         Ok(for_own) => own_ready |= for_own,
                         Err(err) => {
-                            io.fatal = Some(FatalSmpError::protocol(err));
+                            record_inline_fatal(io, shared, FatalSmpError::protocol(err));
                             return InlineRead::Stopped;
                         }
                     }
                 }
                 Ok(BufferedFrame::Incomplete { needed }) => break needed,
                 Err(err) => {
-                    io.fatal = Some(FatalSmpError::protocol(err));
+                    record_inline_fatal(io, shared, FatalSmpError::protocol(err));
                     return InlineRead::Stopped;
                 }
             }
@@ -796,7 +825,7 @@ fn read_held(
                 if !io.rx.is_empty() {
                     shared.note_truncated_rx_on_failure();
                 }
-                io.fatal = Some(closed_while_reading(&io.rx));
+                record_inline_fatal(io, shared, closed_while_reading(&io.rx));
                 return InlineRead::Stopped;
             }
             Poll::Ready(Ok(_)) => {
@@ -806,7 +835,7 @@ fn read_held(
                 *budget = budget.saturating_sub(1);
             }
             Poll::Ready(Err(err)) => {
-                io.fatal = Some(FatalSmpError::io("SMP read failed", err));
+                record_inline_fatal(io, shared, FatalSmpError::io("SMP read failed", err));
                 return InlineRead::Stopped;
             }
             Poll::Pending => {
@@ -818,7 +847,7 @@ fn read_held(
                     };
                 }
                 if check_dead && io.stream.is_connection_dead() {
-                    io.fatal = Some(closed_while_reading(&io.rx));
+                    record_inline_fatal(io, shared, closed_while_reading(&io.rx));
                     return InlineRead::Stopped;
                 }
                 return if read_would_block(shared, epoch) {
@@ -1007,7 +1036,7 @@ pub(crate) fn write_inline(
     header.encode(&mut raw);
     buf.extend_from_slice(&raw);
     buf.extend_from_slice(payload);
-    let outcome = match write_frame_held(io, driver, buf, deadline) {
+    let outcome = match write_frame_held(io, shared, driver, buf, deadline) {
         FrameWrite::Written => InlineWrite::Written,
         FrameWrite::HandedOver | FrameWrite::Failed => InlineWrite::HandedOver(write_waiter(io)),
     };
@@ -1068,7 +1097,10 @@ pub(crate) fn write_ack_inline(
     let mut raw = [0u8; SMP_HEADER_SIZE];
     header.encode(&mut raw);
     buf.extend_from_slice(&raw);
-    let written = matches!(write_frame_held(io, driver, buf, None), FrameWrite::Written);
+    let written = matches!(
+        write_frame_held(io, shared, driver, buf, None),
+        FrameWrite::Written
+    );
     drop(held);
     if !written {
         shared.wake_driver();
@@ -1098,6 +1130,7 @@ enum FrameWrite {
 /// flushed mid-write); a failure is kept for the task to publish.
 fn write_frame_held(
     io: &mut SmpIo,
+    shared: &SmpShared,
     driver: &Waker,
     buf: Vec<u8>,
     deadline: Option<Instant>,
@@ -1135,15 +1168,14 @@ fn write_frame_held(
                 return FrameWrite::HandedOver;
             }
         };
-        io.fatal.get_or_insert(failure);
+        record_inline_fatal(io, shared, failure);
         return FrameWrite::Failed;
     }
     io.coalesce_buf = buf;
     match Pin::new(&mut *io.stream).poll_flush(&mut cx) {
         Poll::Ready(Ok(())) => FrameWrite::Written,
         Poll::Ready(Err(err)) => {
-            io.fatal
-                .get_or_insert(FatalSmpError::io("SMP flush failed", err));
+            record_inline_fatal(io, shared, FatalSmpError::io("SMP flush failed", err));
             FrameWrite::Failed
         }
         Poll::Pending => {

@@ -397,117 +397,154 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   `InFlight`); never forget a positive `Some(true)` `io.rx` probe across disposal/check-in
   boundaries (revalidating under a later lock such as `lifecycle` or `session_cache` is valid only
   if inner push — including grown-session evictions — returns a typed outcome carrying any
-  positive `Some(true)` probe or transport fatal-scanner history straight to retirement,
-  publishing `BrokenUnrecoverable`, clearing the cache, and setting a lock-free/callback-free
-  multiplexer stop gate *under the existing `lifecycle` lock* before releasing it so neither
-  concurrent admission nor a pre-admitted sibling checkout can open a fresh `SYN` on a known-bad
-  mux, while never disabling session recovery for a clean physically-dead transport with zero
-  unread/active payload and always settling real disposal disqualifiers *before* firing a deferred
-  failure hook so `BrokenIdle` is never published alongside `session_recovery_disabled() == true`;
-  retiring immediately on confirmed same-SID `Some(true)` prefixes across clean/no-send/cache-eviction
-  and late under-`lifecycle`/`session_cache` push paths without over-retiring clean sessions on
-  contended `None`, applying open-SID contended-`None` fail-closed uniformly across reverse drop,
-  explicit settlement, child disposal, and rejected-cache disposal while never over-retiring
-  contended `FinReceived` sessions, and synchronizing terminal failure publication directly with
+  positive `Some(true)` probe or transport fatal-scanner history straight to retirement, and
+  `finish_cache_push` reconciles dirty `Dispose` skipped-response invalidation and active-txn /
+  unscannable / unsettled / dead-mux retirement *under the existing `lifecycle` lock* before
+  releasing it — publishing `BrokenUnrecoverable`, clearing the cache, and setting a
+  lock-free/callback-free multiplexer stop gate — so neither concurrent admission nor a
+  pre-admitted sibling checkout can pop a newly cached session carrying a stale active transaction
+  or open a fresh `SYN` on a known-bad mux, while sharing a single clean-physically-dead
+  no-skipped-response predicate (`is_mux_dead() && !mux_had_truncated_rx_on_failure() &&
+  !has_unread_or_fatal_smp_data()`, paired with finalized clean terminal RX evidence so a dropped
+  `Weak<SmpReadCell>` after `driver_ended` never overrides a proven-empty terminal snapshot)
+  across both rejected-cache disposal and child `classify_for_mars_cache`, and always upgrading
+  `BrokenIdle -> BrokenUnrecoverable` inside `invalidate_skipped_response` so `awaits_recovery()
+  && session_recovery_disabled()` is structurally impossible; retiring immediately on confirmed
+  same-SID `Some(true)` prefixes across clean/no-send/cache-eviction and late under-`lifecycle`/
+  `session_cache` push paths without over-retiring clean sessions on contended `None`, applying
+  open-SID contended-`None` fail-closed uniformly across reverse drop, explicit settlement, child
+  disposal, and rejected-cache disposal while never over-retiring contended `FinReceived` sessions
+  or finalized clean dead transports, and synchronizing terminal failure publication directly with
   `SmpReadCell` ownership — rather than a separate `rx_non_empty` mirror — across polled EOF,
-  inline read EOF, `Terminal::ShutDown` errors, `SmpDriver::drop`, and direct `abort`: publish the
-  callback-free `request_abort()` stop gate *before* `io.stream.abort()` in both `poll_loop` and
-  `SmpDriver::drop`, claim `terminal_hook_deferred`, set `io.stopped = true`, and snapshot
-  `!io.rx().is_empty()` strictly *under exclusive `SmpIo` ownership* (never swapping `deferred`
-  unlocked on a stale pre-unlock snapshot and never bypassing `SmpIoGuard` with a raw guard in
-  `SmpDriver::drop`), run the `ReleaseNotice` / `task_wanted` driver-wake handshake after *every*
-  non-driver cell unlock (including `publish_terminal_hook`), recheck shared abort/death inside
-  `SmpDriver::poll_loop` *after* acquiring `SmpReadCell` and before dequeuing/stamping each new
-  write frame in `poll_writes`/`start_batch`, pass a caller-owned `&mut DeferredFailureHook` sink
-  declared *before* outer `MarsConnection` locks (`lifecycle`, `session_cache`) directly into
-  `SmpIoGuard` so even a panic unwind inside `poll_read` or inner cache probes deposits the
-  claimed hook and fires `on_physical_transport_failure` strictly *after* outer locks drop without
-  self-deadlock, and preserve failure-time disqualifiers (`active_requests > 0`,
-  `ResetPhase::InFlight` including deferred `finish_disposal_and_rearm` /
-  `finish_invalidation_and_rearm` while keeping `phase` a strict leaf lock, active `txn_state`,
-  non-recoverable `shared_recovery`) whenever `mux.is_dead()` is already true while
-  `lifecycle == Live`); maintain one continuous byte-0-aligned incremental fatal scanner on the
-  SMP transport (zero instructions on non-MARS row decode; recognizing EOM `DONE_SRVERROR`,
-  non-terminal `DONE_SRVERROR`, and structurally valid message-prefix class-20+ `ERROR` per
-  `MS-TDS 2.2.7.10` across chunk splits, multi-RPC prefixes such as `RETURNSTATUS` `0x79`,
-  `ENVCHANGE 0x0F` `PromoteTransaction` external `L_VARBYTE` framing per `MS-TDS 2.2.7.9`, buffer
-  compactions, `ENVCHANGE 18` acknowledgements, and `ATTENTION` sends while stopping at
-  `COLMETADATA`/`ROW`, re-arming `inbound_fatal_scanner.prefix` directly at every proven sync and
-  async complete-token and wire-row-end exit — including `receive_token`, `consume_buffered_token`,
+  inline read/write EOF/errors, `Terminal::ShutDown`, `SmpDriver::drop`, and direct `abort`:
+  stage the original `FatalSmpError` (first writer wins, preserving `Io(ErrorKind)` / `Protocol`
+  over any concurrent `mux.abort()` generic `Closed`) and flip a callback-free `failure_pending`
+  stop gate *before* `io.stream.abort()`, before cell unlock on every terminal arm (`Failed`,
+  `ShutDown`, `SmpDriver::drop`), and immediately when inline read/write sets `io.fatal` (keeping
+  `io.fatal` ahead of `abort` in `poll_io`), claim `terminal_hook_deferred`, set `io.stopped =
+  true`, and snapshot `!io.rx().is_empty()` strictly *under exclusive `SmpIo` ownership* (never
+  swapping `deferred` unlocked on a stale pre-unlock snapshot and never bypassing `SmpIoGuard`
+  with a raw guard in `SmpDriver::drop`), run the `ReleaseNotice` / `task_wanted` driver-wake
+  handshake after *every* non-driver cell unlock (including `publish_terminal_hook`), recheck
+  shared abort/death inside `SmpDriver::poll_loop` *after* acquiring `SmpReadCell`, at the top of
+  `WriteState::Idle` (before graceful FIN fan-out, `poll_shutdown`, or command dequeue), inside
+  FIN fan-out and every `stamp_cmd` arm (`SYN`/`DATA`/`ACK`/`FIN`) *under `entry.core.lock()`*,
+  unconditionally in `start_batch` (even when `coalesce_writes()` is false), and before
+  `poll_write`/`poll_shutdown`, pass a caller-owned `&mut DeferredFailureHook` sink declared
+  *before* outer `MarsConnection` locks (`lifecycle`, `session_cache`) directly into `SmpIoGuard`
+  so even a panic unwind inside `poll_read` or inner cache probes deposits the claimed hook and
+  fires `on_physical_transport_failure` strictly *after* outer locks drop without self-deadlock,
+  and preserve failure-time disqualifiers (`active_requests > 0`, `ResetPhase::InFlight` including
+  deferred `finish_disposal_and_rearm` / `finish_invalidation_and_rearm` while keeping `phase` a
+  strict leaf lock, active `txn_state`, non-recoverable `shared_recovery`) whenever
+  `mux.is_stopping_or_dead()` is already true while `lifecycle == Live`); maintain one continuous
+  byte-0-aligned incremental fatal scanner gated on `TransportIo::Smp` (checking `TransportIo::Smp`
+  first before touching `RowPauseState` or `NBCROW` bitmaps so non-MARS transports avoid row-end
+  scanning, tracking `wire_row_end_rearmed` per row on `SmpTransportIo` and `prefix_dropped` on
+  the scanner so multi-NULL `NBCROW` pulls and packed control-token streams stay O(1) without
+  `O(N^2)` rescanning, recognizing EOM `DONE_SRVERROR`, non-terminal `DONE_SRVERROR`, and
+  structurally valid message-prefix class-20+ `ERROR` per `MS-TDS 2.2.7.10` across chunk splits,
+  multi-RPC prefixes such as `RETURNSTATUS` `0x79`, `ENVCHANGE 0x0F` `PromoteTransaction` external
+  `L_VARBYTE` framing per `MS-TDS 2.2.7.9`, buffer compactions, `ENVCHANGE 18` acknowledgements,
+  and `ATTENTION` sends while stopping at `COLMETADATA`/`ROW`, re-arming
+  `inbound_fatal_scanner.prefix` directly at every proven sync and async complete-token and
+  wire-row-end exit — including `receive_token`, `consume_buffered_token`,
   `receive_data_classification`, `RowWritten`, all-NULL `NBCROW` cursor positioning and trailing
   bitmap-NULL wire-row completion via `wire_row_complete()`, and buffered/async last-column PLP
-  `reached_end` — plus latching parsed fatal tokens via `note_smp_parsed_token()` so late
-  post-`ATTENTION` `ERROR(20)`s, 1-byte-progress (`0xAA`) or post-severity dropped reads, raw
-  `receive_token` consumed `ERROR(20)`s, and `Drop`/`close`/`abort`/`settle_smp_session` exits all
-  retire cleanly while stopping in O(1) on `0xD1`/`0xD2` `ROW`/`NBCROW` so raw `try_read_*` /
-  dropped `read_row_column` never false-fire, enforcing it across unparsed `ATTENTION` drains on
-  entry, partial-packet stalls, and complete packets without read-ahead tail reseeding, and gating
-  `carrier_disposition` scanning strictly on attached reset carriers so ordinary children never
-  misframe split binary continuations and validated withdrawals detach `carrier_disposition` in
-  parity with `ENVCHANGE 18` ACK); scope stale-dirty refusal tracking per request start
-  (`start_epoch` snapshotted before credit wait and `tracked_send_start_epoch` at enqueue,
-  consulting the tracked handle's dirty bit on awaited `ConnectionClosed` refusals before clearing
-  rollback state, and clearing stale-dirty history once a prior request verifies cleanly); treat
-  zero-length `DATA` (`MC-SMP 2.2.5`) + `FIN` as zero skipped bytes consistently across refusal,
-  cached disposal, `settle_smp_session` no-skip provenance, withdrawal, and idle EOF; and pause
-  Tokio time (asserting positive window growth) in window-growth cache-eviction tests.
+  `reached_end` — retiring the shared `[MC-SMP]` connection immediately via
+  `mark_connection_broken()` and mirroring both parsed fatal latches (`note_smp_parsed_token` /
+  `note_smp_buffered_control_token`) and re-armed prefix state into `carrier_disposition` whenever
+  attached so reverse-order `ResetCarrierGuard::drop`, late post-`ATTENTION` `ERROR(20)`s,
+  1-byte-progress (`0xAA`) or post-severity dropped reads, raw `receive_token` consumed
+  `ERROR(20)`s, and `Drop`/`close`/`abort`/`settle_smp_session` exits all retire cleanly while
+  stopping in O(1) on `0xD1`/`0xD2` `ROW`/`NBCROW` without scanning `pending_bytes`/`smp.pending`
+  so raw `try_read_*` / dropped `read_row_column` never false-fire, enforcing it across unparsed
+  `ATTENTION` drains on entry, partial-packet stalls, and complete packets without read-ahead tail
+  reseeding, and gating `carrier_disposition` scanning strictly on attached reset carriers so
+  ordinary children never misframe split binary continuations and validated withdrawals detach
+  `carrier_disposition` in parity with `ENVCHANGE 18` ACK); scope stale-dirty refusal tracking per
+  request start (`start_epoch` snapshotted before credit wait and `tracked_send_start_epoch` at
+  enqueue, consulting the tracked handle's dirty bit on awaited `ConnectionClosed` refusals before
+  clearing rollback state, and clearing stale-dirty history once a prior request verifies cleanly);
+  treat zero-length `DATA` (`MC-SMP 2.2.5`) + `FIN` as zero skipped bytes consistently across
+  refusal, cached disposal, `settle_smp_session` no-skip provenance, withdrawal, and idle EOF; and
+  pause Tokio time (asserting positive window growth) in window-growth cache-eviction tests.
   *Audit question:* can a guard release a reset barrier while disposal/invalidation is `InProgress`
   (including during `checkin_client` classification, while waiting on `lifecycle`, or between the
   `phase` check and `Armed` write, or violating the strict `phase` leaf-lock invariant), can
   double classification, forgetting a positive inner `io.rx` probe, or releasing `lifecycle`
-  before publishing `BrokenUnrecoverable` + a lock-free stop gate on inner `Retire` (including
-  grown-session cache evictions) downgrade `Retire`, let a pre-admitted sibling emit `SYN`, or
-  strand `InFlight`, can an unwinding disposal guard re-arm a deferred carrier, can a deferred
-  terminal failure hook self-deadlock under `lifecycle`/`session_cache` (on normal return *or*
-  panic unwind before probe return), get lost when `SmpDriver::drop` races `abort()`, get stolen
-  by a prior guard's stale unlocked snapshot, drop a `task_wanted` driver wake, let `SmpDriver`
-  stamp/write a frame after `abort()` (pre-lock or mid-turn after Frame A's flush), skip
-  `!io.rx().is_empty()` on `Terminal::ShutDown` errors, leave `BrokenIdle` alongside
-  `session_recovery_disabled() == true` after a cache-probe abort, or turn an active-request /
-  deferred-rearm / active-txn failure (including during `io.stream.abort()`) into `BrokenIdle`,
-  can a non-reset start whose stale `DATA` was drained before `FIN` (or during credit wait) freeze
-  as clean, can an unfed or undetached carrier scanner misframe a split binary continuation or
-  poison a post-withdrawal clean-`FIN` refusal, can `ENVCHANGE 18`, `ENVCHANGE 0x0F`,
-  `RETURNSTATUS`, `DATACLASSIFICATION`, `consume_buffered_token`, all-NULL or trailing-NULL
-  `NBCROW` wire-row completion, streamed PLP last-column `reached_end`, exact-packet-end
-  `COLMETADATA`, zero-progress or 1-byte (`0xAA`)/post-severity dropped `next_row_cursor`, raw
-  `receive_token` consumed `ERROR(20)`, raw `try_read_*` / `read_*` into binary rows, raw
-  `Drop`/`close`/`abort`/`settle_smp_session`, or late/split post-`ATTENTION` continuations
-  (including stalled suffixes or read-ahead splits) drop or false-fire `DONE_SRVERROR` or
-  class-20+ `ERROR` or wake siblings ahead of retirement, or can `settle_smp_session` drop no-skip
-  provenance on zero-length `DATA` + `FIN`? *Required test shape:* deterministic per-instance
-  hook-synchronized (never bare `sleep` or process-global hooks) disposal-first, guard-first,
+  before reconciling dirty `Dispose` disqualifiers or publishing `BrokenUnrecoverable` + a
+  lock-free stop gate on inner `Retire` (including grown-session cache evictions with fatal,
+  prefix, or active-txn skipped payload) downgrade `Retire`, let a pre-admitted sibling check out
+  a newly cached session carrying a stale txn or emit `SYN`, or strand `InFlight`, can an
+  unwinding disposal guard re-arm a deferred carrier, can a deferred terminal failure hook
+  self-deadlock under `lifecycle`/`session_cache` (on normal return *or* panic unwind before probe
+  return), get lost when `SmpDriver::drop` races `abort()`, get stolen by a prior guard's stale
+  unlocked snapshot, drop a `task_wanted` driver wake, let `SmpDriver` stamp/write a frame or
+  enter graceful FIN fan-out / `poll_shutdown` after `abort()` (pre-lock, mid-turn after Frame A /
+  FIN A flush, under `entry.core.lock()`, or on a non-coalescing stream in `start_batch`), skip
+  `!io.rx().is_empty()` on `Terminal::ShutDown` errors, mask the original `Io(ErrorKind)` /
+  `Protocol` error via early `request_abort()`, leave `BrokenIdle` alongside
+  `session_recovery_disabled() == true` after a cache-probe or post-unlock abort, falsely mark a
+  clean idle transport or child unrecoverable after `driver_ended` drops `Weak<SmpReadCell>`, or
+  turn an active-request / deferred-rearm / active-txn failure (during `io.stream.abort()`,
+  `Terminal::ShutDown`, or inline `io.fatal` before driver poll) into `BrokenIdle`, can a
+  non-reset start whose stale `DATA` was drained before `FIN` (or during credit wait) freeze as
+  clean, can an unfed, unmirrored, or undetached carrier scanner misframe a split binary
+  continuation, miss a post-`COLMETADATA` fatal suffix on reverse `op`-before-`child` drop, or
+  poison a post-withdrawal clean-`FIN` refusal, can non-MARS row decode scan `NBCROW` bitmaps or
+  packed `DONE` / multi-NULL `NBCROW` streams rescan quadratically, can `ENVCHANGE 18`,
+  `ENVCHANGE 0x0F`, `RETURNSTATUS`, `DATACLASSIFICATION`, `consume_buffered_token`, all-NULL or
+  trailing-NULL `NBCROW` wire-row completion, streamed PLP last-column `reached_end`,
+  exact-packet-end `COLMETADATA`, zero-progress or 1-byte (`0xAA`)/post-severity dropped
+  `next_row_cursor`, raw `receive_token` consumed `ERROR(20)`, raw `try_read_*` / `read_*` into
+  binary rows, raw `Drop`/`close`/`abort`/`settle_smp_session`, or late/split post-`ATTENTION`
+  continuations (including stalled suffixes or read-ahead splits) drop or false-fire
+  `DONE_SRVERROR` or class-20+ `ERROR` or wake siblings ahead of retirement, or can
+  `settle_smp_session` drop no-skip provenance on zero-length `DATA` + `FIN`? *Required test
+  shape:* deterministic per-instance hook-synchronized (never bare `sleep`, process-global hooks,
+  or signaling readiness while still holding `SmpReadCell`) disposal-first, guard-first,
   blocked-on-`lifecycle` late-claim, `phase`-held-across-`Armed`,
   `checkin_client`-classification-pause, double-classification, double-probe (`Some(true) -> None`),
-  late-cache-push & grown-session eviction with pre-cache-lock handshake, concurrent + pre-admitted
-  sibling refusal (zero `SYN`) during post-push pause, and post-push I/O contention, and
-  `catch_unwind` disposal-panic tests; deferred-hook tests under held `admit_request_until`
-  (`lifecycle`, normal + `poll_read` panic unwind) and inner cache-push (`lifecycle` +
-  `session_cache`, asserting `!session_recovery_disabled()` on clean dead transport vs
-  `BrokenUnrecoverable` on queued payload), `SmpDriver::drop` `stream.abort()` vs `mux.abort()`,
-  `try_prepare_reset(false)` during paused `stream.abort()`, prior-guard post-unlock vs
-  active-reader partial-read handoff, `publish_terminal_hook` driver `task_wanted` wake (asserting
-  hook entry and both failed `lock_for_driver` attempts), pre-lock `SmpDriver` abort race (with
-  `on_enqueued` confirmation) and mid-turn Frame-A flush abort race (zero Frame-B bytes),
-  active-op drop, deferred `finish_disposal_and_rearm`/`finish_invalidation_and_rearm`, &
+  late-cache-push & grown-session eviction (both `io.rx`-prefix and nonfatal dirty rollback with
+  active txn) with pre-cache-lock handshake, concurrent + pre-admitted sibling refusal (asserting
+  both `Err(ConnectionClosed)` and zero `SYN` wire bytes) during post-push pause, and post-push
+  I/O contention, and `catch_unwind` disposal-panic tests; deferred-hook tests under held
+  `admit_request_until` (`lifecycle`, normal + `poll_read` panic unwind) and inner cache-push
+  (`lifecycle` + `session_cache`, asserting `!session_recovery_disabled()` on clean dead transport
+  before and after `driver_ended` and on bare child check-in/drop vs `BrokenUnrecoverable` on
+  queued payload across both during-probe and during-`after_cache_push_for_test` aborts),
+  `SmpDriver::drop` `stream.abort()` vs `mux.abort()`, `try_prepare_reset(false)` during paused
+  `stream.abort()`, failing `poll_shutdown` post-unlock, and `current_thread` inline EOF/I/O error
+  before driver poll (plus preserving original `Io(ConnectionReset)` / `Protocol` error during and
+  after paused `stream.abort()` against concurrent `mux.abort()`), prior-guard post-unlock vs
+  active-reader partial-read handoff, `publish_terminal_hook` driver `task_wanted` wake (waiting
+  for cell unlock before installing hooks, asserting hook entry and both failed `lock_for_driver`
+  attempts), pre-lock `SmpDriver` abort race, mid-turn Frame-A flush, 2-SID graceful FIN-A flush
+  (zero FIN B / zero `poll_shutdown`), and blocked-`entry.core` `stamp_cmd` abort race (zero B
+  bytes, zero seq advance, failed completion), active-op drop (both deferred death and inline EOF
+  before driver poll), deferred `finish_disposal_and_rearm`/`finish_invalidation_and_rearm`, &
   active-txn `try_prepare_reset(false)` during deferred-death pause, and `Terminal::ShutDown`
   error with buffered `io.rx` vs post-discard `Pending`; non-reset consumed-before-`FIN` and
   credit-wait pre-enqueue rollback (including isolated pre-`FIN` drain and zero outgoing request
   bytes) vs 0-byte controls; no-send and paused-time grown-session cache-eviction (asserting
   `granted_growth() > 0`) same-SID vs sibling `io.rx`-prefix tests; all-four-order open-SID
   `io.rx`-prefix tests without an active transaction (with bounded timeouts); real `COLMETADATA` +
-  binary `ROW` split continuation vs real split `DONE_SRVERROR`, `ENVCHANGE 18` + buffered fatal
+  binary `ROW` split continuation vs real split `DONE_SRVERROR`, reverse-order `op`-before-`child`
+  drop on post-`COLMETADATA` `ERROR(20)` (same packet and split `recv_queue`) asserting waiting
+  sibling fails before child disposal vs class-16 control, `ENVCHANGE 18` + buffered fatal
   (including exact-packet-end `COLMETADATA` + packet-2 `ERROR(20)`) sibling-wake test before
   check-in, `ATTENTION` + read-ahead split inside packet 2 payload + class-20 `ERROR` before
-  `DONE_ATTN`, late/split post-`ATTENTION` continuations after parsed `COLMETADATA`, and stalled
-  suffixes, `checkin_session` consumed class-20 `ERROR` (raw bytes & `receive_token` after
-  `COLMETADATA`), queued, consumed, and `ENVCHANGE`-prefixed class-20 vs class-16 matrix,
-  `ENVCHANGE 0x0F` embedded `ERROR(20)` vs trailing `DONE_SRVERROR`, `RETURNSTATUS` + `DONEPROC` +
-  `ERROR(20)` / non-terminal `DONE_SRVERROR`, post-`COLMETADATA` (same-EOM, exact-packet-end
-  two-packet with `FIN`, zero-progress dropped `next_row_cursor`, and 1-byte `0xAA` /
-  post-severity dropped `next_row_cursor`), `DATACLASSIFICATION` V1/V2, async & sync
-  `try_next_row_cursor` post-`DONE(MORE)`, all-NULL `NBCROW` position-only and trailing bitmap-NULL
-  wire-row end, buffered & async last-column PLP `reached_end`, and raw
+  `DONE_ATTN`, late/split post-`ATTENTION` continuations after parsed `COLMETADATA` (joining peer
+  tasks cleanly), and stalled suffixes, `checkin_session` consumed class-20 `ERROR` (raw bytes &
+  `receive_token` after `COLMETADATA` and raw-read `ROW`), queued, consumed, and
+  `ENVCHANGE`-prefixed class-20 vs class-16 matrix, `ENVCHANGE 0x0F` embedded `ERROR(20)` vs
+  trailing `DONE_SRVERROR`, `RETURNSTATUS` + `DONEPROC` + `ERROR(20)` / non-terminal
+  `DONE_SRVERROR`, post-`COLMETADATA` (same-EOM, exact-packet-end two-packet with `FIN`,
+  zero-progress dropped `next_row_cursor`, and 1-byte `0xAA` / post-severity dropped
+  `next_row_cursor`), `DATACLASSIFICATION` V1/V2, async & sync `try_next_row_cursor`
+  post-`DONE(MORE)`, all-NULL `NBCROW` position-only and trailing bitmap-NULL wire-row end,
+  buffered & async last-column PLP `reached_end`, and raw
   `Drop`/`close`/`abort`/`settle_smp_session` (`!EOM` + verified `ATTENTION` + `DONE_ATTN`)
   `ERROR(20)` vs class-16, real binary `ROW`, non-NULL `NBCROW` binary suffix, raw
   `try_read_slice`/`read_uint24`, and externally dropped `read_row_column` with `ERROR(20)`-shaped

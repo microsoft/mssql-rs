@@ -1426,7 +1426,8 @@ impl TdsClient {
             || self.transport.as_network().is_some_and(|net| {
                 net.has_unapplied_attention_settlement()
                     || (net.smp_settlement().skips_response()
-                        && !net.is_clean_peer_fin_without_payload_with_rx_probe(rx_probe))
+                        && !net.is_clean_peer_fin_without_payload_with_rx_probe(rx_probe)
+                        && !net.is_clean_physically_dead_without_payload())
             });
         if skips_response {
             if self

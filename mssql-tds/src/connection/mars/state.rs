@@ -707,6 +707,35 @@ impl MarsClientDisposition {
             );
     }
 
+    pub(crate) fn mark_fatal_inbound(&self) {
+        self.dirty_inbound.store(true, Ordering::Release);
+        self.fatal_inbound.store(true, Ordering::Release);
+        self.phase
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .fatal_scanner
+            .found = true;
+    }
+
+    /// Mirrors a verified boundary re-arm from `SmpTransportIo::inbound_fatal_scanner`
+    /// into this carrier disposition so reverse-order `ResetCarrierGuard::drop`
+    /// (`op` dropped before child) catches post-`COLMETADATA` / post-row fatal
+    /// tokens (including split suffixes still in `session.recv_queue`).
+    pub(crate) fn sync_fatal_scanner(
+        &self,
+        scanner: &crate::connection::transport::network_transport::UnframedTdsServerErrorScanner,
+    ) {
+        let found = {
+            let mut phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
+            phase.fatal_scanner = scanner.clone();
+            phase.fatal_scanner.found
+        };
+        if found {
+            self.dirty_inbound.store(true, Ordering::Release);
+            self.fatal_inbound.store(true, Ordering::Release);
+        }
+    }
+
     pub(crate) fn mark_dirty_inbound(&self) {
         self.dirty_inbound.store(true, Ordering::Release);
     }

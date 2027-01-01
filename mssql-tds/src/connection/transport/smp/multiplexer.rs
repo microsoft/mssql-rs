@@ -308,6 +308,12 @@ impl SmpMultiplexer {
         self.shared.is_dead()
     }
 
+    /// True once the multiplexer is dead, aborting, or has a staged/unpublished
+    /// physical failure waiting for driver publication (never peeks the socket).
+    pub(crate) fn is_stopping_or_dead(&self) -> bool {
+        self.shared.is_stopping_or_dead()
+    }
+
     pub(crate) fn had_truncated_rx_on_failure(&self) -> bool {
         self.shared.truncated_rx_on_failure()
     }
@@ -586,17 +592,33 @@ impl SmpSession {
         self.mux_rx_holds_payload() == Some(true)
     }
 
+    /// True when the physical multiplexer itself is dead or aborting.
+    pub(crate) fn is_mux_dead(&self) -> bool {
+        self.mux.is_dead()
+    }
+
+    /// True if physical transport failure recorded truncated/undispatched bytes
+    /// in `io.rx`.
+    pub(crate) fn mux_had_truncated_rx_on_failure(&self) -> bool {
+        self.mux.had_truncated_rx_on_failure()
+    }
+
     /// Evaluates whether an already-collected [`Self::mux_rx_holds_payload`]
     /// probe leaves an unscannable inbound payload possible for this session:
     /// an actual `DATA` prefix (`Some(true)`), or a contended I/O cell (`None`)
-    /// while the session is still open (`!FinReceived`). Once `FinReceived`,
-    /// `MC-SMP 3.1.5.1.3` forbids further `DATA` for this SID, so `recv_queue`
-    /// and the incremental scanner are complete even under contention.
+    /// while the session is still open (`!FinReceived`) and the physical
+    /// transport has not already finalized a clean empty terminal RX snapshot.
+    /// Once `FinReceived`, `MC-SMP 3.1.5.1.3` forbids further `DATA` for this
+    /// SID, and once the physical transport's terminal RX snapshot finalized
+    /// cleanly, a dropped `Weak<SmpReadCell>` proves zero partial bytes existed.
     pub(crate) fn rx_probe_is_unscannable(&self, probe: Option<bool>) -> bool {
         match probe {
             Some(true) => true,
             Some(false) => false,
-            None => self.state() != SmpSessionState::FinReceived,
+            None => {
+                self.state() != SmpSessionState::FinReceived
+                    && !self.mux.shared.terminal_rx_finalized_clean()
+            }
         }
     }
 
@@ -1358,6 +1380,16 @@ impl SmpSession {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .recv_queue_len()
+    }
+
+    /// The highest stamped outbound `DATA` sequence number on this session.
+    #[cfg(test)]
+    pub(crate) fn seq_num_for_send(&self) -> u32 {
+        self.entry
+            .core
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .seq_num_for_send()
     }
 
     /// The peer's send window, the highest sequence number its `ACK`s granted

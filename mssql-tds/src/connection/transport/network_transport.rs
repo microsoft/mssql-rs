@@ -3638,9 +3638,7 @@ impl NetworkTransport {
                 nbc_null_bitmap: None,
                 decryptor: decryptor.clone(),
             };
-            if pause_state.wire_row_complete() {
-                self.rearm_smp_fatal_scanner_at_token_boundary();
-            }
+            self.note_smp_row_started(&pause_state);
             return Ok(Some(pause_state));
         }
 
@@ -3671,9 +3669,7 @@ impl NetworkTransport {
             nbc_null_bitmap: Some(bitmap),
             decryptor: decryptor.clone(),
         };
-        if pause_state.wire_row_complete() {
-            self.rearm_smp_fatal_scanner_at_token_boundary();
-        }
+        self.note_smp_row_started(&pause_state);
         Ok(Some(pause_state))
     }
 
@@ -3694,9 +3690,6 @@ impl NetworkTransport {
             .as_ref()
             .is_some_and(|bitmap| bitmap[target / 8] & (1 << (target % 8)) != 0)
         {
-            if pause_state.wire_row_complete_from(target + 1) {
-                self.rearm_smp_fatal_scanner_at_token_boundary();
-            }
             return Ok(Some(ColumnValues::Null));
         }
         if pause_state.decryptor.is_some() {
@@ -3710,9 +3703,7 @@ impl NetworkTransport {
             return Ok(None);
         };
         self.tds_read_buffer.consume_bytes(used)?;
-        if pause_state.wire_row_complete_from(target + 1) {
-            self.rearm_smp_fatal_scanner_at_token_boundary();
-        }
+        self.maybe_rearm_smp_at_wire_row_end(pause_state, target + 1);
         Ok(Some(value))
     }
 
@@ -3733,9 +3724,6 @@ impl NetworkTransport {
             .as_ref()
             .is_some_and(|bitmap| bitmap[target / 8] & (1 << (target % 8)) != 0)
         {
-            if pause_state.wire_row_complete_from(target + 1) {
-                self.rearm_smp_fatal_scanner_at_token_boundary();
-            }
             return Ok(Some((ColumnValues::Null, None)));
         }
         if metadata.data_type != TdsDataType::SsVariant {
@@ -3753,9 +3741,7 @@ impl NetworkTransport {
             return Ok(None);
         };
         self.tds_read_buffer.consume_bytes(used)?;
-        if pause_state.wire_row_complete_from(target + 1) {
-            self.rearm_smp_fatal_scanner_at_token_boundary();
-        }
+        self.maybe_rearm_smp_at_wire_row_end(pause_state, target + 1);
         Ok(Some((value, base)))
     }
 
@@ -3782,8 +3768,8 @@ impl NetworkTransport {
             return Ok(None);
         };
         self.tds_read_buffer.consume_bytes(used)?;
-        if stream.is_none() && pause_state.wire_row_complete_from(target + 1) {
-            self.rearm_smp_fatal_scanner_at_token_boundary();
+        if stream.is_none() {
+            self.maybe_rearm_smp_at_wire_row_end(pause_state, target + 1);
         }
         Ok(Some(stream))
     }
@@ -3812,9 +3798,7 @@ impl NetworkTransport {
         };
         let Some(mut stream) = stream else {
             self.tds_read_buffer.consume_bytes(header_used)?;
-            if pause_state.wire_row_complete_from(target + 1) {
-                self.rearm_smp_fatal_scanner_at_token_boundary();
-            }
+            self.maybe_rearm_smp_at_wire_row_end(pause_state, target + 1);
             return Ok(Some(None));
         };
         let Some(remaining) = buffered.get(header_used..) else {
@@ -3830,9 +3814,7 @@ impl NetworkTransport {
         let known_total = stream.known_len();
         let total_read = stream.total_read();
         self.tds_read_buffer.consume_bytes(total_used)?;
-        if pause_state.wire_row_complete_from(target + 1) {
-            self.rearm_smp_fatal_scanner_at_token_boundary();
-        }
+        self.maybe_rearm_smp_at_wire_row_end(pause_state, target + 1);
         Ok(Some(Some((written, known_total, total_read))))
     }
 
@@ -3855,8 +3837,11 @@ impl NetworkTransport {
                 .try_read_buffered(self.tds_read_buffer.get_buffered_slice(), out)?
             {
                 self.tds_read_buffer.consume_bytes(used)?;
-                if plp_state.reached_end() && plp_state.row_pause_state.wire_row_complete() {
-                    self.rearm_smp_fatal_scanner_at_token_boundary();
+                if plp_state.reached_end() {
+                    self.maybe_rearm_smp_at_wire_row_end(
+                        &plp_state.row_pause_state,
+                        plp_state.row_pause_state.next_column_index,
+                    );
                 }
                 return Ok(Some(written));
             }
@@ -3942,8 +3927,8 @@ impl NetworkTransport {
             outcome
         };
         self.tds_read_buffer.consume_bytes(consumed)?;
-        if matches!(outcome, Ok(true)) && pause_state.wire_row_complete() {
-            self.rearm_smp_fatal_scanner_at_token_boundary();
+        if matches!(outcome, Ok(true)) {
+            self.maybe_rearm_smp_at_wire_row_end(pause_state, pause_state.next_column_index);
         }
         outcome.map(|complete| {
             complete
@@ -4164,10 +4149,8 @@ impl NetworkTransport {
                     Ok(RowReadResult::RowWritten) => {
                         self.rearm_smp_fatal_scanner_at_token_boundary();
                     }
-                    Ok(RowReadResult::RowPaused(pause_state))
-                        if pause_state.wire_row_complete() =>
-                    {
-                        self.rearm_smp_fatal_scanner_at_token_boundary();
+                    Ok(RowReadResult::RowPaused(pause_state)) => {
+                        self.note_smp_row_started(pause_state);
                     }
                     _ => {}
                 }
@@ -4237,8 +4220,8 @@ impl NetworkTransport {
                         self.note_smp_parsed_token(token);
                         self.rearm_smp_fatal_scanner_at_token_boundary();
                     }
-                    Ok(RowHeader::Positioned(pause_state)) if pause_state.wire_row_complete() => {
-                        self.rearm_smp_fatal_scanner_at_token_boundary();
+                    Ok(RowHeader::Positioned(pause_state)) => {
+                        self.note_smp_row_started(pause_state);
                     }
                     _ => {}
                 }
@@ -4315,10 +4298,11 @@ impl NetworkTransport {
                     Ok(RowReadResult::RowWritten) => {
                         self.rearm_smp_fatal_scanner_at_token_boundary();
                     }
-                    Ok(RowReadResult::RowPaused(pause_state))
-                        if pause_state.wire_row_complete() =>
-                    {
-                        self.rearm_smp_fatal_scanner_at_token_boundary();
+                    Ok(RowReadResult::RowPaused(pause_state)) => {
+                        self.maybe_rearm_smp_at_wire_row_end(
+                            pause_state,
+                            pause_state.next_column_index,
+                        );
                     }
                     _ => {}
                 }
@@ -4385,11 +4369,11 @@ impl NetworkTransport {
         };
         let (error, boundary) = match outcome {
             InterruptibleRead::Completed(result) => {
-                if result.is_ok()
-                    && plp_state.reached_end()
-                    && plp_state.row_pause_state.wire_row_complete()
-                {
-                    self.rearm_smp_fatal_scanner_at_token_boundary();
+                if result.is_ok() && plp_state.reached_end() {
+                    self.maybe_rearm_smp_at_wire_row_end(
+                        &plp_state.row_pause_state,
+                        plp_state.row_pause_state.next_column_index,
+                    );
                 }
                 return result;
             }

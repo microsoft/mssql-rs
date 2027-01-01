@@ -174,11 +174,6 @@ impl RowPauseState {
             (next_col..cols).all(|col| bitmap[col / 8] & (1 << (col % 8)) != 0)
         })
     }
-
-    /// As [`Self::wire_row_complete_from`] starting at `self.next_column_index`.
-    pub(crate) fn wire_row_complete(&self) -> bool {
-        self.wire_row_complete_from(self.next_column_index)
-    }
 }
 
 /// Active PLP stream state captured when row decoding is paused at a PLP column.

@@ -425,6 +425,11 @@ impl SmpSessionCore {
     }
 
     #[cfg(test)]
+    pub(crate) fn seq_num_for_send(&self) -> u32 {
+        self.seq_num_for_send
+    }
+
+    #[cfg(test)]
     pub(crate) fn high_water_for_send(&self) -> u32 {
         self.high_water_for_send
     }

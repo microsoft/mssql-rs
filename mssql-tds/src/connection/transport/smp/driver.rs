@@ -246,18 +246,29 @@ impl SmpDriver {
             if !io.rx().is_empty() {
                 self.shared.note_truncated_rx_on_failure();
             }
-            if let Terminal::Failed { .. } = terminal {
-                // Publish a callback-free stop gate BEFORE `io.stream.abort()`
-                // so a concurrent `try_prepare_reset(false)` or token drop
-                // cannot observe a live mux and wipe active-transaction /
-                // recovery disqualifiers while `stream.abort()` runs.
-                self.shared.request_abort();
-                // Any graceful shutdown under way when the task failed hears why,
-                // even when an explicit ungraceful Shutdown owns `active_tx`.
-                if let WriteState::ShuttingDown { done_tx } = &mut io.write {
-                    self.orphaned_done.extend(done_tx.take());
+            // Stage the original fatal error FIRST (preserving `Io(ErrorKind)`
+            // / `Protocol` over any concurrent `mux.abort()` generic `Closed`)
+            // and flip the callback-free stop gate BEFORE `io.stream.abort()`
+            // or cell unlock across EVERY terminal arm (`Failed` AND `ShutDown`),
+            // so concurrent `try_prepare_reset(false)` / active-token drops
+            // cannot clear disqualifiers and concurrent reads see the exact error.
+            match terminal {
+                Terminal::Failed { error, .. } => {
+                    self.shared.stage_fatal_failure(error.clone());
+                    self.shared.request_abort();
+                    // Any graceful shutdown under way when the task failed hears why,
+                    // even when an explicit ungraceful Shutdown owns `active_tx`.
+                    if let WriteState::ShuttingDown { done_tx } = &mut io.write {
+                        self.orphaned_done.extend(done_tx.take());
+                    }
+                    io.stream.abort();
                 }
-                io.stream.abort();
+                Terminal::ShutDown { .. } => {
+                    self.shared.stage_fatal_failure(FatalSmpError::Closed(
+                        "SMP connection closed".to_string(),
+                    ));
+                    self.shared.request_abort();
+                }
             }
             self.orphaned_done.append(&mut io.batch_done);
         }
@@ -277,6 +288,13 @@ impl SmpDriver {
     /// One turn with the stream held. Returns whether to poll again at once; a
     /// turn that ends the task records why in `terminal`.
     fn poll_io(&mut self, cx: &mut Context<'_>, io: &mut SmpIo, abort: bool) -> bool {
+        // Prefer an already-recorded inline `io.fatal` over a later `abort` so
+        // physical `Io(ErrorKind)` / `Protocol` causes are preserved (`publish`
+        // still upgrades to `Retired` when `retire_requested()` is true).
+        if let Some(error) = io.fatal.take() {
+            self.fail_and_abort(error);
+            return false;
+        }
         // Checked before any I/O: an abort must preempt a write the stream holds
         // pending, which a queued command would never reach. A retirement turns
         // the error into `Retired` where it is published.
@@ -284,10 +302,6 @@ impl SmpDriver {
             self.fail_and_abort(FatalSmpError::Closed(
                 "SMP transport connection aborted".to_string(),
             ));
-            return false;
-        }
-        if let Some(error) = io.fatal.take() {
-            self.fail_and_abort(error);
             return false;
         }
         let mut need_self_wake = false;
@@ -385,6 +399,17 @@ impl SmpDriver {
         loop {
             match &mut io.write {
                 WriteState::Idle => {
+                    // Recheck shared abort/death at `Idle` entry BEFORE
+                    // graceful FIN fan-out, `poll_shutdown` transition, or
+                    // command dequeue so a concurrent `mux.abort()` during an
+                    // earlier frame's flush never stamps a second frame or
+                    // enters `poll_shutdown`.
+                    if self.shared.is_dead() || self.shared.poll_abort_requested(cx) {
+                        self.fail_and_abort(FatalSmpError::Closed(
+                            "SMP transport connection aborted".to_string(),
+                        ));
+                        return LoopStep::Done;
+                    }
                     if dequeued >= MAX_FRAMES_PER_POLL || write_ops >= MAX_FRAMES_PER_POLL {
                         return LoopStep::BudgetReached;
                     }
@@ -399,22 +424,40 @@ impl SmpDriver {
                         while dequeued < MAX_FRAMES_PER_POLL
                             && (buf.is_empty() || self.cell.coalesce_writes())
                         {
+                            if self.shared.is_dead() || self.shared.poll_abort_requested(cx) {
+                                io.coalesce_buf = buf;
+                                self.fail_and_abort(FatalSmpError::Closed(
+                                    "SMP transport connection aborted".to_string(),
+                                ));
+                                return LoopStep::Done;
+                            }
                             let Some(entry) = self.shutdown_sessions.pop_front() else {
                                 break;
                             };
                             dequeued += 1;
-                            let (stamped, drop_unstamped) = {
+                            let (aborted, stamped, drop_unstamped) = {
                                 let mut core =
                                     entry.core.lock().unwrap_or_else(PoisonError::into_inner);
-                                core.mark_closing();
-                                // MC-SMP 3.1.5.1: never emit FIN for a session whose SYN
-                                // never reached the wire (e.g., opened behind Shutdown).
-                                if core.is_syn_stamped() {
-                                    (core.stamp_fin(), false)
+                                if self.shared.is_dead() {
+                                    (true, None, false)
                                 } else {
-                                    (None, true)
+                                    core.mark_closing();
+                                    // MC-SMP 3.1.5.1: never emit FIN for a session whose SYN
+                                    // never reached the wire (e.g., opened behind Shutdown).
+                                    if core.is_syn_stamped() {
+                                        (false, core.stamp_fin(), false)
+                                    } else {
+                                        (false, None, true)
+                                    }
                                 }
                             };
+                            if aborted {
+                                io.coalesce_buf = buf;
+                                self.fail_and_abort(FatalSmpError::Closed(
+                                    "SMP transport connection aborted".to_string(),
+                                ));
+                                return LoopStep::Done;
+                            }
                             if drop_unstamped {
                                 self.remove_and_wake_sid(&entry);
                             }
@@ -442,16 +485,6 @@ impl SmpDriver {
                             done_tx: Some(done_tx),
                         };
                         continue;
-                    }
-
-                    // Recheck shared abort/death before dequeuing or stamping
-                    // each new command so a concurrent `mux.abort()` during an
-                    // earlier frame's flush never stamps a second frame.
-                    if self.shared.is_dead() {
-                        self.fail_and_abort(FatalSmpError::Closed(
-                            "SMP transport connection aborted".to_string(),
-                        ));
-                        return LoopStep::Done;
                     }
 
                     match self.poll_next_cmd(cx) {
@@ -488,6 +521,12 @@ impl SmpDriver {
                     reusable,
                 } => {
                     while *cursor < buf.len() {
+                        if self.shared.is_dead() || self.shared.poll_abort_requested(cx) {
+                            self.fail_and_abort(FatalSmpError::Closed(
+                                "SMP transport connection aborted".to_string(),
+                            ));
+                            return LoopStep::Done;
+                        }
                         if write_ops >= MAX_FRAMES_PER_POLL {
                             return LoopStep::BudgetReached;
                         }
@@ -532,6 +571,12 @@ impl SmpDriver {
                     Poll::Pending => return LoopStep::Pending,
                 },
                 WriteState::ShuttingDown { done_tx } => {
+                    if self.shared.is_dead() || self.shared.poll_abort_requested(cx) {
+                        self.fail_and_abort(FatalSmpError::Closed(
+                            "SMP transport connection aborted".to_string(),
+                        ));
+                        return LoopStep::Done;
+                    }
                     match Pin::new(&mut *io.stream).poll_shutdown(cx) {
                         Poll::Ready(result) => {
                             self.terminal = Some(Terminal::ShutDown {
@@ -571,11 +616,29 @@ impl SmpDriver {
                 (buf, true)
             }
         };
+        // Recheck unconditionally (including write-delimiting / non-coalescing
+        // streams!) so an abort landing during `stamp_cmd` never writes `buf`.
+        if self.shared.is_dead() {
+            if reusable {
+                io.coalesce_buf = buf;
+            } else {
+                self.shared.recycle_frame(buf);
+            }
+            self.fail_and_abort(FatalSmpError::Closed(
+                "SMP transport connection aborted".to_string(),
+            ));
+            return true;
+        }
         while self.cell.coalesce_writes()
             && *dequeued < MAX_FRAMES_PER_POLL
             && buf.len() < MAX_COALESCED_BYTES
         {
             if self.shared.is_dead() {
+                if reusable {
+                    io.coalesce_buf = buf;
+                } else {
+                    self.shared.recycle_frame(buf);
+                }
                 self.fail_and_abort(FatalSmpError::Closed(
                     "SMP transport connection aborted".to_string(),
                 ));
@@ -810,7 +873,18 @@ impl SmpDriver {
             SmpDriverCmd::Syn { entry } => {
                 let hdr = {
                     let mut core = entry.core.lock().unwrap_or_else(PoisonError::into_inner);
-                    core.stamp_syn()
+                    if self.shared.is_dead() {
+                        None
+                    } else {
+                        Some(core.stamp_syn())
+                    }
+                };
+                let Some(hdr) = hdr else {
+                    self.drop_unstamped_session(&entry);
+                    self.fail_and_abort(FatalSmpError::Closed(
+                        "SMP transport connection aborted".to_string(),
+                    ));
+                    return CmdOutcome::Exit;
                 };
                 trace!(sid = hdr.sid, wndw = hdr.wndw, "SMP TX SYN");
                 CmdOutcome::Frame(OutFrame::header(hdr, None))
@@ -825,7 +899,9 @@ impl SmpDriver {
                 stamp_track,
             } => {
                 let payload_len = frame.len() - SMP_HEADER_SIZE;
-                let (stamped, frees_quota) = {
+                #[cfg(test)]
+                self.cell.run_before_stamp_cmd_core_lock();
+                let (stamped, frees_quota, aborted) = {
                     let mut core = entry.core.lock().unwrap_or_else(PoisonError::into_inner);
                     // Stamping keeps `seq_num_for_send + reserved_sends` constant, so on
                     // success the only sender it can unblock is one waiting on a full
@@ -833,37 +909,45 @@ impl SmpDriver {
                     let frees_quota = core.reserved_sends() >= MAX_LOCAL_INFLIGHT_SENDS_PER_SID;
                     // Disarm before consuming the reservation so Drop cannot double-release.
                     credit.disarm();
-                    // Reject queued, buffered, or already-dequeued inbound payload
-                    // before stamping (see `smp::io::holds_payload_for` for what
-                    // passes unseen: the driver stamps its writes before it reads).
-                    let dirty_refusal = require_drained_epoch.is_some_and(|epoch| {
-                        core.recv_payload_epoch() != epoch
-                            || core.has_queued_recv_bytes()
-                            || holds_payload_for(rx, entry.sid)
-                    });
-                    let stamped = if dirty_refusal {
+                    if self.shared.is_dead() {
                         core.release_reserved_send();
-                        Err(Error::ProtocolError(format!(
-                            "SMP session {} received payload bytes before its next request was sent",
-                            entry.sid
-                        )))
-                    } else if core.is_syn_stamped() {
-                        core.stamp_data(payload_len)
-                    } else {
-                        core.release_reserved_send();
-                        Err(Error::ProtocolError(format!(
-                            "Cannot send SMP DATA on session {} before SYN (MC-SMP 3.1.5.1)",
-                            entry.sid
-                        )))
-                    };
-                    if let Some(generation) = stamp_track {
-                        if dirty_refusal {
-                            entry.finish_tracked_send_dirty(generation);
-                        } else {
-                            entry.finish_tracked_send(generation, stamped.is_err());
+                        if let Some(generation) = stamp_track {
+                            entry.finish_tracked_send(generation, true);
                         }
+                        (Err(self.shared.dead_error()), frees_quota, true)
+                    } else {
+                        // Reject queued, buffered, or already-dequeued inbound payload
+                        // before stamping (see `smp::io::holds_payload_for` for what
+                        // passes unseen: the driver stamps its writes before it reads).
+                        let dirty_refusal = require_drained_epoch.is_some_and(|epoch| {
+                            core.recv_payload_epoch() != epoch
+                                || core.has_queued_recv_bytes()
+                                || holds_payload_for(rx, entry.sid)
+                        });
+                        let stamped = if dirty_refusal {
+                            core.release_reserved_send();
+                            Err(Error::ProtocolError(format!(
+                                "SMP session {} received payload bytes before its next request was sent",
+                                entry.sid
+                            )))
+                        } else if core.is_syn_stamped() {
+                            core.stamp_data(payload_len)
+                        } else {
+                            core.release_reserved_send();
+                            Err(Error::ProtocolError(format!(
+                                "Cannot send SMP DATA on session {} before SYN (MC-SMP 3.1.5.1)",
+                                entry.sid
+                            )))
+                        };
+                        if let Some(generation) = stamp_track {
+                            if dirty_refusal {
+                                entry.finish_tracked_send_dirty(generation);
+                            } else {
+                                entry.finish_tracked_send(generation, stamped.is_err());
+                            }
+                        }
+                        (stamped, frees_quota, false)
                     }
-                    (stamped, frees_quota)
                 };
                 if frees_quota || stamped.is_err() {
                     entry.send_window_notify.notify_waiters();
@@ -891,22 +975,38 @@ impl SmpDriver {
                         })
                     }
                     Err(err) => {
+                        self.shared.recycle_frame(frame);
                         if let Some(tx) = done_tx {
                             let _ = tx.send(Err(err));
                         }
-                        CmdOutcome::Handled
+                        if aborted {
+                            self.fail_and_abort(FatalSmpError::Closed(
+                                "SMP transport connection aborted".to_string(),
+                            ));
+                            CmdOutcome::Exit
+                        } else {
+                            CmdOutcome::Handled
+                        }
                     }
                 }
             }
             SmpDriverCmd::Ack { entry } => {
-                let maybe_hdr = {
+                let (aborted, maybe_hdr) = {
                     let mut core = entry.core.lock().unwrap_or_else(PoisonError::into_inner);
-                    if core.is_syn_stamped() {
-                        core.stamp_ack_if_needed()
+                    if self.shared.is_dead() {
+                        (true, None)
+                    } else if core.is_syn_stamped() {
+                        (false, core.stamp_ack_if_needed())
                     } else {
-                        None
+                        (false, None)
                     }
                 };
+                if aborted {
+                    self.fail_and_abort(FatalSmpError::Closed(
+                        "SMP transport connection aborted".to_string(),
+                    ));
+                    return CmdOutcome::Exit;
+                }
                 match maybe_hdr {
                     Some(hdr) => {
                         trace!(
@@ -921,17 +1021,28 @@ impl SmpDriver {
                 }
             }
             SmpDriverCmd::Fin { entry, done_tx } => {
-                let (stamped, drop_unstamped_sid) = {
+                let (aborted, stamped, drop_unstamped_sid) = {
                     let mut core = entry.core.lock().unwrap_or_else(PoisonError::into_inner);
-                    core.mark_closing();
-                    // MC-SMP 3.1.5.1: never emit FIN for a session whose SYN never
-                    // reached the wire.
-                    if core.is_syn_stamped() {
-                        (core.stamp_fin(), false)
+                    if self.shared.is_dead() {
+                        (true, None, false)
                     } else {
-                        (None, true)
+                        core.mark_closing();
+                        // MC-SMP 3.1.5.1: never emit FIN for a session whose SYN never
+                        // reached the wire.
+                        if core.is_syn_stamped() {
+                            (false, core.stamp_fin(), false)
+                        } else {
+                            (false, None, true)
+                        }
                     }
                 };
+                if aborted {
+                    let _ = done_tx.send(Err(self.shared.dead_error()));
+                    self.fail_and_abort(FatalSmpError::Closed(
+                        "SMP transport connection aborted".to_string(),
+                    ));
+                    return CmdOutcome::Exit;
+                }
                 if drop_unstamped_sid {
                     self.remove_and_wake_sid(&entry);
                 }
@@ -1244,9 +1355,16 @@ impl SmpDriver {
 impl Drop for SmpDriver {
     fn drop(&mut self) {
         if !self.published {
-            // Publish the callback-free stop gate BEFORE acquiring the cell or
-            // running `stream.abort()` so a concurrent `try_prepare_reset(false)`
-            // cannot clear active-transaction / recovery disqualifiers mid-abort.
+            let staged_error = match &self.terminal {
+                Some(Terminal::Failed { error, .. }) => error.clone(),
+                Some(Terminal::ShutDown { .. }) => {
+                    FatalSmpError::Closed("SMP connection closed".to_string())
+                }
+                None => FatalSmpError::Closed("SMP driver task stopped".to_string()),
+            };
+            // Stage the original fatal error FIRST and publish the callback-free
+            // stop gate BEFORE acquiring the cell or running `stream.abort()`.
+            self.shared.stage_fatal_failure(staged_error);
             self.shared.request_abort();
             if let Some(mut io) = self.cell.try_lock_io() {
                 io.stopped = true;

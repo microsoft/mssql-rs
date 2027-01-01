@@ -359,6 +359,12 @@ pub(crate) struct SmpShared {
     /// A session retired the connection ([`Self::request_retire`]), possibly
     /// after a failure was published.
     retire_requested: AtomicBool,
+    /// Set as soon as an inline read/write records `io.fatal` or the driver
+    /// begins terminal teardown (`stream.abort()` / `Terminal::ShutDown` /
+    /// `SmpDriver::drop`). Kept distinct from `abort_requested` so inline
+    /// failures still publish their original `io.fatal` error while
+    /// `MarsConnection` already observes that physical failure is pending.
+    failure_pending: AtomicBool,
     /// Waker of the driver task, woken by an abort request and by inline I/O.
     driver_waker: AtomicWaker,
     /// Sessions a response is being streamed to ([`Self::set_session_streaming`])
@@ -436,6 +442,7 @@ impl SmpShared {
             on_physical_failure: Mutex::new(None),
             abort_requested: AtomicBool::new(false),
             retire_requested: AtomicBool::new(false),
+            failure_pending: AtomicBool::new(false),
             driver_waker: AtomicWaker::new(),
             stream_state: AtomicU64::new(0),
             read_waiters: AtomicUsize::new(0),
@@ -785,11 +792,52 @@ impl SmpShared {
         self.retire_requested.load(Ordering::Acquire)
     }
 
+    /// Stages the original physical failure error (first writer wins, preserving
+    /// `Io(ErrorKind)` / `Protocol` over any later generic `Closed` from a
+    /// concurrent `mux.abort()`) and flips the callback-free `failure_pending`
+    /// stop gate immediately — before `io.stream.abort()`, before cell unlock,
+    /// and before driver publication — so `MarsConnection` never clears active
+    /// disqualifiers and concurrent session reads observe the original error.
+    pub(crate) fn stage_fatal_failure(&self, error: FatalSmpError) {
+        let error = if self.retire_requested() {
+            FatalSmpError::Retired(RETIRED_MESSAGE.to_string())
+        } else {
+            error
+        };
+        self.fatal_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert(error);
+        self.failure_pending.store(true, Ordering::Release);
+    }
+
+    /// True once an inline read/write recorded `io.fatal` or driver teardown
+    /// staged a terminal failure awaiting publication.
+    pub(crate) fn is_failure_pending(&self) -> bool {
+        self.failure_pending.load(Ordering::Acquire)
+    }
+
+    /// True once the physical transport's terminal RX snapshot has already
+    /// finalized cleanly (`dead && hook_fired && !truncated_rx_on_failure`),
+    /// proving zero undispatched partial bytes existed at death even after the
+    /// driver dropped its `SmpReadCell`.
+    pub(crate) fn terminal_rx_finalized_clean(&self) -> bool {
+        self.dead.load(Ordering::Acquire)
+            && self.hook_fired.load(Ordering::Acquire)
+            && !self.truncated_rx_on_failure()
+    }
+
     /// Dead once the driver failed, and already once an abort is requested, so
     /// nothing is sent, and no session is opened or closed with a `FIN`, while the
     /// driver catches up.
     pub(crate) fn is_dead(&self) -> bool {
         self.dead.load(Ordering::Acquire) || self.abort_requested.load(Ordering::Acquire)
+    }
+
+    /// True once the multiplexer is dead, aborting, or has an unpublished inline
+    /// `io.fatal` waiting for the driver to publish it.
+    pub(crate) fn is_stopping_or_dead(&self) -> bool {
+        self.is_dead() || self.is_failure_pending()
     }
 
     pub(crate) fn dead_error(&self) -> Error {
