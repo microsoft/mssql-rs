@@ -635,48 +635,47 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   pairs a lock-free fast-path pre-check or try-lock with an under-lock recheck or post-fence
   retry, ask whether deleting the recheck or retry still leaves every test passing; require a
   deterministic hook exercising the pre-lock/pre-retry race window and falsifying the recheck.
-- **Teardown fan-out and partial-I/O loops inside a budgeted poll driver or inline stream helper
-  can bypass fairness, and peer EOF at a command-budget boundary can preempt a queued graceful
-  shutdown.**
-  When a driver or inline stream-borrowing helper enforces a per-poll frame budget and coalescing
-  byte cap on normal commands, ask whether graceful shutdown fan-out, driver or inline partial
-  `poll_read`/`poll_write` loops (with counters hoisted outside the outer poll loop and incomplete
-  inline reads charged against the shared budget without advancing catch-up state), or repeated
-  `Interrupted` retries check and charge that same per-poll budget while holding the stream lock,
-  whether the write-stall watchdog runs only on genuine `Poll::Pending` stalls rather than fairness
-  `BudgetReached` yields on immediately-ready partial writes, and whether peer EOF observed when
-  `cmd_rx` still holds uninspected commands past the poll budget can abort a queued graceful
-  shutdown before it is reached — whether recording deferred EOF also stops inline I/O so an
-  intervening inline read cannot turn persistent peer EOF into a fatal error before shutdown runs,
-  whether any staged-queue predicate queried per poll under the stream lock is `O(1)` via an
-  incremental counter rather than a linear scan, and whether peer-EOF deferral is bounded to the
-  command-channel length snapshot at EOF so continuous post-EOF traffic cannot starve EOF; require
-  multi-poll teardown tests (> 2× cap), driver and inline single- and multi-frame partial-read/write
-  + repeated `Interrupted` budget tests (checking handoff/self-wake, cancellation fairness, and
-  unmodified catch-up state, and using `#[tokio::test(start_paused = true)]` +
-  `tokio::time::advance` for any synchronous `Sleep`/watchdog poll rather than real-clock
-  `Instant::now() - 1ms`), and a graceful-shutdown past-budget + half-closed-peer EOF test
-  (including an intervening inline read) paired with both a drained non-shutdown control and a
-  continuous-enqueue post-EOF control.
+- **An I/O driver or inline stream helper can bypass fairness, lose a graceful shutdown to peer EOF,
+  or wedge in teardown** (full rules and test shapes in
+  [`mssql-tds.instructions.md`](../../instructions/mssql-tds.instructions.md)):
+  - *Per-poll budget:* when a driver or inline stream-borrowing helper enforces a per-poll frame
+    budget and coalescing byte cap on normal commands, do graceful-shutdown fan-out, driver and
+    inline partial `poll_read`/`poll_write` loops (counters hoisted outside the outer poll loop,
+    incomplete inline reads charged against the shared budget without advancing catch-up state), and
+    repeated `Interrupted` retries check and charge that same budget while holding the stream lock?
+    Does the write-stall watchdog run only on genuine `Poll::Pending` stalls, not on fairness
+    `BudgetReached` yields during immediately-ready partial writes? Is any staged-queue predicate
+    queried per poll under the stream lock `O(1)` via an incremental counter, not a linear scan?
+  - *Peer EOF past that budget:* can peer EOF abort a graceful shutdown still uninspected in
+    `cmd_rx` when the poll budget runs out, including when it is next? Does recording deferred EOF
+    also stop inline I/O, so an intervening inline read cannot turn persistent EOF into a fatal
+    error before shutdown runs? Is the deferral bounded to the command-channel length snapshot at
+    EOF, so continuous post-EOF traffic cannot starve EOF?
+  - *Budget tests:* require multi-poll teardown (> 2× cap); driver and inline single- and
+    multi-frame partial reads/writes plus repeated `Interrupted` against the budget (checking
+    handoff/self-wake, cancellation fairness, and unmodified catch-up state, under
+    `#[tokio::test(start_paused = true)]` + `tokio::time::advance` for any synchronous
+    `Sleep`/watchdog poll rather than real-clock `Instant::now() - 1ms`); and past-budget graceful
+    shutdown with a half-closed peer, including an intervening inline read, paired with both a
+    drained non-shutdown control and a continuous-enqueue post-EOF control.
+  - *Teardown, with or without a budget:* when a background I/O driver stops reading on graceful
+    shutdown, stages commands during active writes, or skips `cmd_rx` during pending writes or
+    graceful teardown (such as by polling it only in `Idle`), can a peer blocked writing its
+    response deadlock shutdown? Can peer EOF abort outbound teardown while graceful shutdown is
+    staged behind a pending write or flush (such as when staged shutdowns stay in normal read
+    mode)? Can dropping the last command sender during a pending no-deadline write or flush wedge
+    the task forever? Can an explicit ungraceful shutdown preempt a wedged teardown write, flush, or
+    `poll_shutdown` (failing both shutdown waiters without treating sender drop as fatal)?
+  - *Teardown tests:* for any such driver, require a small-duplex backpressured peer at shutdown;
+    peer half-close with shutdown staged behind both pending `Writing` and `Flushing` (checking FIFO
+    order); last-sender drop during wedged `Writing` and `Flushing`; and ungraceful escalation
+    during wedged teardown `Writing`, `Flushing`, and `ShuttingDown`.
 - **Teardown sweeps over a shared session table can emit follow-up frames before open commits.**
   When sessions are registered in a shared table before their opening handshake frame reaches the
   wire, ask whether a graceful-shutdown sweep or direct control/data command can emit a teardown
   or follow-up frame for an entity whose opening frame is still queued behind shutdown or unsent;
   require a test queuing shutdown before a concurrent open plus direct unstamped commands,
   asserting zero wire frames for the unstamped ID and falsifying each open-committed guard.
-- **Full-duplex graceful shutdown deadlocks backpressured peers if physical reads stop early,
-  aborts on peer half-close if staged shutdowns stay in normal read mode, and active-write or
-  graceful-teardown states hang if `cmd_rx` is polled only in `Idle`.** When a background I/O
-  driver stops reading on graceful shutdown, stages commands during active writes, or skips
-  `cmd_rx` during pending writes or graceful teardown, ask whether a peer blocked writing its
-  response deadlocks shutdown, whether peer EOF while graceful shutdown is staged behind a pending
-  write or flush aborts outbound teardown, whether dropping the last command sender during a
-  pending no-deadline write or flush wedges the task forever, and whether an explicit ungraceful
-  shutdown can preempt a wedged teardown write, flush, or `poll_shutdown` (failing both shutdown
-  waiters without treating sender drop as fatal); require a small-duplex backpressured-peer
-  shutdown test, peer half-close tests for staged shutdown behind both pending `Writing` and
-  `Flushing` (checking FIFO order), last-sender-drop tests during wedged `Writing` and `Flushing`,
-  and ungraceful-escalation tests during wedged teardown `Writing`, `Flushing`, and `ShuttingDown`.
 - **Coalesced duplicate close commands and rejected/drained unstamped-entry cleanups must release
   table registrations by session instance identity, not recycled numeric ID.** When a batching
   driver attaches a duplicate close waiter to the active batch flush, rejects a late open command
@@ -736,61 +735,65 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   retry loops, check that a deadline stop is not reported as exhaustion — compare exact diagnostics
   before, between, and during attempts against an exhausted control — and confirm the test fails
   if the same timeout returns after an over-budget retry delay.
-- **A test server must be a strict oracle by default in both directions, and every
-  caller and exit must enforce it.** For each rule the spec puts on the peer (including
-  message grammar), check that the mock validates it without silent fallbacks
-  (`unwrap_or(default)`, permissive `bool` option-directory parsers, option-range checks that omit
-  pairwise payload non-overlap, unreferenced gaps/trailing bytes, unknown tokens, option-header
-  status bits, or per-option lengths and client value domains, or multi-packet reassemblers that
-  silently clear an unfinished request on a packet-type change) or answer-only error arms,
-  preserves unread buffered bytes across protocol-phase handoffs (including during delayed
-  handshakes so mid-delay readers do not misparse next-phase framing), enforces configured
-  protocol versions (such as `< TDS 7.4` rules) on both multiplexed and non-multiplexed paths,
-  publishes per-frame telemetry via `O(1)` incremental deltas rather than cloning full histories,
-  records violations in one place, separates spec-valid unimplemented features (`UnsupportedByMock`,
-  validating trailing wire structure and recording zero client violations) from actual malformed
-  tails (`Protocol`), and applies the spec-named reaction (close or reject); a rule whose reaction
-  is unverified is recorded and answered as before. Check that every normal emitting site — timers
-  and background tasks included — stays conformant (e.g., negotiated packet size, response ordering)
-  in every state and under holds, stalls, and delays unless an explicit per-test or
-  fault-injection knob opts out. Every conformant-client check (tests, fuzz fixtures,
-  smoke runs, and benchmarks reading mock telemetry) must assert zero recorded
-  violations after waiting (with a timeout) for every detached connection handler to
-  report transport closure, and bindings exposing telemetry must expose the violation
-  list. When a binding or FFI wrapper registers mock fixtures, check that it validates
-  wire metadata limits (`B_VARCHAR` UTF-16 code-unit width including surrogate pairs,
-  reserved column-count sentinels like `0xFFFF`) before mutating state so execution
-  cannot panic later. When `mssql-mock-tds` tightens input parsing, bounds wire lengths, splits
-  responses, or exposes a carved knob, audit every connection loop, delayed exit, packet-type arm,
-  and handler against
-  [`mssql-mock-tds.instructions.md`](../../instructions/mssql-mock-tds.instructions.md).
-  Could a malformed next-phase header alias a cancellation type? Require a wrong-length case
-  alongside real cancellation. Does a rejection target ignored padding rather than a defined
-  flag? Check both values of the defined flag with padding set on every sibling request.
-  Could the mock emit the right error number with the wrong class? Check both against measured
-  refusals, including after any leading informational token.
-  Does an optional argument imply opt-in behavior? Require server evidence for omission,
-  `DEFAULT`, `NULL`, zero and explicit values. Check metadata, rows, diagnostics and handles
-  separately, including output flags and names and a sibling using the same slot for user data.
-  Does a wire-width check actually enforce numeric range? Compare a small value at every
-  padded width with both signs at and just beyond the precision limit, directly and nested.
-  Does a doc or comment say the mock answers one request "like" another, or extend a measured
-  outcome by analogy? Ask for a server measurement of each sibling request type and argument
-  form, or for the unmeasured ones to be listed as not modelled.
-  If an incremental delta publisher updates a multi-map store while a connection is active, what
-  happens after `clear()` before disconnect — and does a contended fallback eagerly clone
-  accumulated history before acquiring the lock even when `clear()` wasn't called? Require
-  borrowing histories across the lock `.await`, a contended-without-`clear()` regression proving no
-  eager snapshot crosses the lock wait, and a post-clear live-request test checking every joined
-  view while keeping normal frames `O(1)`.
-  When a test checks a withheld trailing packet or frame, does it time the whole response from
-  request submission? Require reading the non-terminal prefix first, proving the trailing packet is
-  withheld, and measuring the hold after prefix delivery.
-  Does a flag validator borrow a bit mask from a sibling token (such as `COLMETADATA` `fEncrypted`
-  applied to `TVP_COLMETADATA`'s ignored `usReserved`), or mutate handle/transaction state before
-  checking required arity, parameter direction, and injected error keys? Verify each bit against
-  its own section's flag table, resolve injected errors inside the state transition, and test that
-  incomplete-arity and injected-error calls leave live handles and transaction names intact.
+- **A test server must be a strict oracle by default in both directions, and every caller and exit
+  must enforce it.**
+  - *Peer input:* for each rule the spec puts on the peer (including message grammar), check that
+    the mock validates it without silent fallbacks (`unwrap_or(default)`, permissive `bool`
+    option-directory parsers, option-range checks that omit pairwise payload non-overlap,
+    unreferenced gaps/trailing bytes, unknown tokens, option-header status bits, or per-option
+    lengths and client value domains, or multi-packet reassemblers that silently clear an unfinished
+    request on a packet-type change) or answer-only error arms, enforces configured protocol
+    versions (such as `< TDS 7.4` rules) on both multiplexed and non-multiplexed paths, records
+    violations in one place, separates spec-valid unimplemented features (`UnsupportedByMock`,
+    validating trailing wire structure and recording zero client violations) from actual malformed
+    tails (`Protocol`), and applies the spec-named reaction (close or reject); a rule whose reaction
+    is unverified is recorded and answered as before.
+  - *Phase handoffs:* check that the mock preserves unread buffered bytes across protocol-phase
+    handoffs (including during delayed handshakes so mid-delay readers do not misparse next-phase
+    framing). Could a malformed next-phase header alias a cancellation type? Require a wrong-length
+    case alongside real cancellation.
+  - *Flags and state order:* does a rejection target ignored padding rather than a defined flag?
+    Check both values of the defined flag with padding set on every sibling request. Does a flag
+    validator borrow a bit mask from a sibling token (such as `COLMETADATA` `fEncrypted` applied to
+    `TVP_COLMETADATA`'s ignored `usReserved`), or mutate handle/transaction state before checking
+    required arity, parameter direction, and injected error keys? Verify each bit against its own
+    section's flag table, resolve injected errors inside the state transition, and test that
+    incomplete-arity and injected-error calls leave live handles and transaction names intact.
+  - *Value and registration limits:* does a wire-width check actually enforce numeric range? Compare
+    a small value at every padded width with both signs at and just beyond the precision limit,
+    directly and nested. When a binding or FFI wrapper registers mock fixtures, check that it
+    validates wire metadata limits (`B_VARCHAR` UTF-16 code-unit width including surrogate pairs,
+    reserved column-count sentinels like `0xFFFF`) before mutating state so execution cannot panic
+    later.
+  - *Measured outcomes:* could the mock emit the right error number with the wrong class? Check both
+    against measured refusals, including after any leading informational token. Does an optional
+    argument imply opt-in behavior? Require server evidence for omission, `DEFAULT`, `NULL`, zero
+    and explicit values. Check metadata, rows, diagnostics and handles separately, including output
+    flags and names and a sibling using the same slot for user data. Does a doc or comment say the
+    mock answers one request "like" another, or extend a measured outcome by analogy? Ask for a
+    server measurement of each sibling request type and argument form, or for the unmeasured ones to
+    be listed as not modelled.
+  - *Emitted output:* check that every normal emitting site — timers and background tasks included —
+    stays conformant (e.g., negotiated packet size, response ordering) in every state and under
+    holds, stalls, and delays unless an explicit per-test or fault-injection knob opts out.
+  - *Telemetry:* check that the mock publishes per-frame telemetry via `O(1)` incremental deltas
+    rather than cloning full histories. If an incremental delta publisher updates a multi-map store
+    while a connection is active, what happens after `clear()` before disconnect — and does a
+    contended fallback eagerly clone accumulated history before acquiring the lock even when
+    `clear()` wasn't called? Require borrowing histories across the lock `.await`, a
+    contended-without-`clear()` regression proving no eager snapshot crosses the lock wait, and a
+    post-clear live-request test checking every joined view while keeping normal frames `O(1)`.
+  - *Callers and tests:* every conformant-client check (tests, fuzz fixtures, smoke runs, and
+    benchmarks reading mock telemetry) must assert zero recorded violations after waiting (with a
+    timeout) for every detached connection handler to report transport closure, and bindings
+    exposing telemetry must expose the violation list. When a test checks a withheld trailing packet
+    or frame, does it time the whole response from request submission? Require reading the
+    non-terminal prefix first, proving the trailing packet is withheld, and measuring the hold after
+    prefix delivery.
+  - *Every loop and arm:* when `mssql-mock-tds` tightens input parsing, bounds wire lengths, splits
+    responses, or exposes a carved knob, audit every connection loop, delayed exit, packet-type arm,
+    and handler against
+    [`mssql-mock-tds.instructions.md`](../../instructions/mssql-mock-tds.instructions.md).
 - **Line budgets can miss exports after test declarations.** Does the tally stop at the first
   test attribute? Count both sides of each diff hunk, excluding only actual test blocks, and
   reconcile the category totals with the full diff.
@@ -963,7 +966,17 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   the field `optional`, which reads as discretionary. When a rule lists multiple triggers joined
   by `or`, check that each obligation binds only to its matching trigger rather than forcing
   single-purpose skills or instructions to satisfy unrelated clauses; test the wording against
-  an existing single-purpose skill or instruction.
+  an existing single-purpose skill or instruction. When a rule requires evidence, try it on the
+  simplest valid input, such as exact duplicates or an empty list: can that input supply it?
+- **A guidance merge can narrow a rule even when every clause survives.** When a change merges,
+  nests or moves rules in a skill, instruction or doc, what did each old rule cover, required tests
+  included, that the new text no longer does? Check for wording that covers fewer actions, triggers
+  or boundary cases; a condition on a heading now above the rule; an item that left its list without
+  the condition or test oracle the list shared; and examples that became a closed list. Matching
+  clauses one by one can miss all four. Walk one case per distinct obligation through the new text,
+  plus a case only one old rule caught wherever one exists; for exact duplicates, ask why they are
+  equivalent. Where an item kept its list's test oracle, can that oracle observe what the item
+  requires?
 - **Multiplexed transport settlement, stamp-time admission, cancellation re-entry, and liveness**
   (full rules and required test shapes in
   [`mssql-tds.instructions.md`](../../instructions/mssql-tds.instructions.md)):

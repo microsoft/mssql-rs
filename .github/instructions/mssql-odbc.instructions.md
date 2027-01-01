@@ -355,7 +355,10 @@ on the `master` branch.
   audited chokepoint for that pattern. Skip the helper only when an outer
   null check guards expensive work that should be elided on null
   (e.g., looking up a value before writing it).
-- Never dereference a pointer received from C without validating it.
+- Treat every pointer received from C as potentially null, invalid, or
+  misaligned. Validate it before dereferencing it or performing any operation
+  that assumes validity, bounds, provenance, or alignment, such as `ptr.add`,
+  `slice::from_raw_parts`, or creating a reference.
 - **Never assume an application buffer is aligned.** ODBC does not require the
   application to align `ParameterValuePtr`, `TargetValuePtr`, or
   `StrLen_or_IndPtr` for the type being transferred — an app may point at an
@@ -489,7 +492,7 @@ on; these guarantees were verified against msodbcsql's behavior.
   updates and final diagnostics; a copied child-pointer list does not keep
   independently freed statements alive.
 - **Lock ordering**: Always lock parent before child (ENV before DBC, DBC before
-  STMT) to prevent deadlocks. Always acquire the parent lock before the child lock.
+  STMT or DESC) to prevent deadlocks.
 - **DESC is a sibling of STMT, not a child**: a descriptor's parent is the DBC
   (`DescHandle::parent_dbc`), not the statement it happens to be associated
   with — an explicit descriptor can be reassociated across statements, or
@@ -681,8 +684,6 @@ on; these guarantees were verified against msodbcsql's behavior.
   between the sentinels, checked from inside the holder and followed by a
   fresh thread; and a panicking sink on the call that enables tracing.
   Falsify each guard by removing it.
-- Pointer parameters from C must be treated as potentially null, invalid, or
-  misaligned — validate before use.
 - **When an entry point answers the same request in more than one place, route
   the answer through one shared function rather than repeating the rule.**
 
