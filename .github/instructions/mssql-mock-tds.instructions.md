@@ -237,9 +237,10 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   only checking the 2-byte `RequestType` header); permissive acceptance of malformed streams
   requires an explicit fault-injection knob. Ask whether a validator rejects an optional bracketed
   grammar clause as a client violation, and test valid payloads for every request variant (including
-  omitted optional clauses), truncated/partial optional clauses, invalid enum/flag values (across
-  every accepted token width), odd/empty names, forbidden types, and trailing bytes. Spec-valid
-  requests the mock does not execute follow the mock-limitation rule above.
+  omitted optional clauses) asserting zero client violations, truncated/partial optional clauses,
+  invalid enum/flag values (across every accepted token width), odd/empty names, forbidden types,
+  and trailing bytes. Spec-valid requests the mock does not execute follow the mock-limitation rule
+  above.
 - Does a flag check distinguish `FRESERVEDBIT` (ignore on receipt, MS-TDS 2.2.5.1) from reserved
   fields with no specified receiver action? Test `COMMIT` and `ROLLBACK` with the seven reserved
   `XACT_FLAGS` bits set, both values of `fBeginXact`, and malformed follow-up bytes. Label stricter
@@ -343,12 +344,13 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
 - **Publish per-frame telemetry as `O(1)` deltas, and keep incremental stores coherent after a
   mid-connection `clear()` without eager pre-lock copies.** When publishing per-frame telemetry from
   a multiplexing loop to a shared store, append `O(1)` incremental deltas rather than cloning full
-  accumulated histories on every frame, and pin that publication with a socket-level test. An
-  incremental delta publisher appending into a multi-map store while a connection is active can
-  recreate only one map after `clear()` and leave joined views empty or out of sync until disconnect
-  overwrites them; conversely, pre-building an owned fallback snapshot before awaiting the store
-  lock restores quadratic copying whenever another connection or telemetry reader contends on the
-  lock without clearing. If the store is cleared while a live connection is active, does the next
+  accumulated histories on every frame, and pin that publication with a socket-level test asserting
+  immediate EOF or expected response. An incremental delta publisher appending into a multi-map
+  store while a connection is active can recreate only one map after `clear()` and leave joined
+  views empty or out of sync until disconnect overwrites them; conversely, pre-building an owned
+  fallback snapshot before awaiting the store lock restores quadratic copying whenever another
+  connection or telemetry reader contends on the lock without clearing. If the store is cleared
+  while a live connection is active, does the next
   published event borrow the accumulated histories across the lock `.await` and build a full
   snapshot across every joined map only after acquiring the lock and seeing the entry missing?
   Publish on a live connection, test contended publication *without* `clear()` (verifying the

@@ -646,11 +646,11 @@ places a careful pass never examined. Each entry names the spot, not the PR.
     Does the write-stall watchdog run only on genuine `Poll::Pending` stalls, not on fairness
     `BudgetReached` yields during immediately-ready partial writes? Is any staged-queue predicate
     queried per poll under the stream lock `O(1)` via an incremental counter, not a linear scan?
-  - *Peer EOF past that budget:* can peer EOF abort a graceful shutdown queued in `cmd_rx` behind
-    commands the poll budget has not reached? Does recording deferred EOF also stop inline I/O, so
-    an intervening inline read cannot turn persistent EOF into a fatal error before shutdown runs?
-    Is the deferral bounded to the command-channel length snapshot at EOF, so continuous post-EOF
-    traffic cannot starve EOF?
+  - *Peer EOF past that budget:* can peer EOF abort a graceful shutdown still uninspected in
+    `cmd_rx` when the poll budget runs out, including when it is next? Does recording deferred EOF
+    also stop inline I/O, so an intervening inline read cannot turn persistent EOF into a fatal
+    error before shutdown runs? Is the deferral bounded to the command-channel length snapshot at
+    EOF, so continuous post-EOF traffic cannot starve EOF?
   - *Budget tests:* require multi-poll teardown (> 2× cap); driver and inline single- and
     multi-frame partial reads/writes plus repeated `Interrupted` against the budget (checking
     handoff/self-wake, cancellation fairness, and unmodified catch-up state, under
