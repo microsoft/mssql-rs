@@ -291,6 +291,11 @@ impl SmpIo {
         &self.rx
     }
 
+    #[cfg(test)]
+    pub(crate) fn extend_rx_for_test(&mut self, bytes: &[u8]) {
+        self.rx.extend_from_slice(bytes);
+    }
+
     /// True if either `rx` holds undispatched bytes OR the incremental shutdown
     /// RX scanner currently holds an unresolved partial header/payload.
     pub(crate) fn has_unfinalized_rx(&self) -> bool {
@@ -465,6 +470,65 @@ impl SmpReadCell {
             };
             out.rx_callbacks.push((v.on_resolved, dirty));
         }
+    }
+
+    /// Non-blocking registration/probing step for iterative callers
+    /// (`MarsConnection::resolve_inconclusive_rearm_rx`): probes immediately
+    /// without invoking `on_resolved` when the cell is free (returning
+    /// `Some(dirty)` so the caller loops iteratively with zero stack growth),
+    /// or enqueues `on_resolved` for the current holder's `SmpIoGuard::drop`
+    /// and returns `None`. If the holder unlocks right between enqueue and the
+    /// `SeqCst` Dekker retry, reclaims the freshly enqueued entry by `token`
+    /// and returns `Some(dirty)` iteratively without synchronous recursion (`#1`).
+    pub(crate) fn try_verify_rx_or_defer_step(
+        &self,
+        entry: Arc<SmpSessionEntry>,
+        observed_epochs: (u64, u64),
+        expected_checkout_gen: u64,
+        on_resolved: impl FnOnce(bool) + Send + 'static,
+    ) -> Option<bool> {
+        let eval = |io: &SmpIo, e: &SmpSessionEntry| {
+            if e.checkout_generation() != expected_checkout_gen {
+                false
+            } else {
+                holds_payload_for(io.rx(), e.sid) || e.payload_epochs() != observed_epochs
+            }
+        };
+        if let Some(guard) = self.try_lock_io() {
+            let dirty = eval(&guard, &entry);
+            drop(guard);
+            return Some(dirty);
+        }
+        let reclaimed = Arc::new(AtomicBool::new(false));
+        let reclaimed_cb = Arc::clone(&reclaimed);
+        {
+            let mut q = self
+                .pending_rx_verifiers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            q.push(DeferredRxVerifier {
+                entry: Arc::clone(&entry),
+                observed_epochs,
+                expected_checkout_gen,
+                on_resolved: Box::new(move |dirty| {
+                    if !reclaimed_cb.swap(true, Ordering::AcqRel) {
+                        on_resolved(dirty);
+                    }
+                }),
+            });
+            self.has_pending_rx_verifiers.store(true, Ordering::SeqCst);
+        }
+        fence(Ordering::SeqCst);
+        if let Some(guard) = self.try_lock_io() {
+            // Reclaim before `drop(guard)` drains `pending_rx_verifiers` so
+            // `drop(guard)` runs any *other* waiters/terminal hooks without
+            // synchronously recursing into our own `on_resolved` callback!
+            let ours = !reclaimed.swap(true, Ordering::AcqRel);
+            let dirty = ours.then(|| eval(&guard, &entry));
+            drop(guard);
+            return dirty;
+        }
+        None
     }
 
     /// Registers a one-shot RX/epoch verification on this cell using a `SeqCst`
@@ -785,6 +849,32 @@ pub(crate) fn probe_rx_holds_payload_for(
     let probe = probe_rx_holds_payload_for_into(cell, shared, sid, &mut hook);
     hook.fire();
     probe
+}
+
+/// Pure non-I/O memory probe of `io.rx()` used when revalidating a deferred
+/// RX verifier callback under `lifecycle` (`Round-20 #1`): acquires a free cell
+/// via `try_lock_io_with_sink` even while `task_wanted` is set (still waking
+/// the driver via `ReleaseNotice` and `SmpIoGuard::drop` upon unlock) so a
+/// parked driver cannot cause `probe -> Busy -> re-register -> try_lock_io`
+/// synchronous recursion.
+pub(crate) fn probe_rx_holds_payload_direct_into(
+    cell: &Weak<SmpReadCell>,
+    shared: &SmpShared,
+    sid: u16,
+    deferred_sink: &mut DeferredFailureHook,
+) -> Option<bool> {
+    let cell = cell.upgrade()?;
+    let io = cell.try_lock_io_with_sink(Some(deferred_sink))?;
+    let held = InlineIo {
+        io,
+        _notice: ReleaseNotice {
+            cell: &cell,
+            shared,
+        },
+    };
+    let holds = holds_payload_for(held.io.rx(), sid);
+    drop(held);
+    Some(holds)
 }
 
 /// As [`probe_rx_holds_payload_for`], depositing any deferred physical-failure

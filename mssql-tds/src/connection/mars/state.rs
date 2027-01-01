@@ -322,6 +322,11 @@ struct DispositionPhase {
     /// finished BEFORE `ResetCarrierGuard::drop` while the cell was busy,
     /// `#10`), keeping `ResetCarrierGuard::drop` fenced until the verifier runs.
     rx_verification_pending: bool,
+    /// Monotonic token incremented whenever a verifier is registered OR
+    /// superseded by `with_finish_disposal` (`Round-20 #6`), ensuring at most
+    /// one active owner has release/retire authority and stale pre-disposal
+    /// callbacks can never abort a reconciled class-16 session or live sibling.
+    rx_verifier_gen: u64,
     /// Monotonic counter bumped on every `feed_inbound_chunk`, `sync_fatal_scanner`,
     /// and `mark_fatal_inbound` update under `phase`, so `with_rearm_allowed`
     /// detects any late mirror/re-arm advance made by the child between
@@ -395,6 +400,8 @@ pub(crate) struct MarsClientDisposition {
     #[cfg(test)]
     pause_after_classify: Mutex<PauseHook>,
     #[cfg(test)]
+    pause_after_finisher_scan: Mutex<PauseHook>,
+    #[cfg(test)]
     panic_in_disposal: AtomicBool,
 }
 
@@ -438,9 +445,10 @@ impl MarsClientDisposition {
             .reconciled_epochs
     }
 
-    /// Marks `disposal = Done`, records `reconciled_epochs`, and while keeping
-    /// `phase` held (caller holds `lifecycle` — strict `lifecycle -> phase`
-    /// order), runs `on_rearm` if a deferred carrier re-arm is ready to release.
+    /// Marks `disposal = Done`, records `reconciled_epochs`, revokes any
+    /// earlier pre-disposal deferred RX verifier (`Round-20 #6`), and while
+    /// keeping `phase` held (caller holds `lifecycle` — strict `lifecycle ->
+    /// phase` order), runs `on_rearm` if a deferred carrier re-arm is ready.
     pub(super) fn with_finish_disposal(
         &self,
         reconciled_epochs: Option<(u64, u64)>,
@@ -448,6 +456,8 @@ impl MarsClientDisposition {
     ) -> bool {
         let mut phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
         phase.disposal = DisposalStage::Done;
+        phase.rx_verification_pending = false;
+        phase.rx_verifier_gen = phase.rx_verifier_gen.wrapping_add(1);
         if let Some(ep) = reconciled_epochs {
             phase.reconciled_epochs = Some(ep);
         }
@@ -462,45 +472,73 @@ impl MarsClientDisposition {
     }
 
     /// Marks `disposal = Done`, records `reconciled_epochs`, and sets
-    /// `rx_verification_pending = true` so ANY subsequent or already-deferred
-    /// `ResetCarrierGuard::drop` stays fenced until the registered
-    /// `SmpReadCell::verify_rx_or_defer` resolves (`#9`, `#10`).
+    /// `rx_verification_pending = true` with a fresh `rx_verifier_gen` token so
+    /// ANY subsequent or already-deferred `ResetCarrierGuard::drop` stays
+    /// fenced until THIS exact registered verifier resolves (`#9`, `#10`, `Round-20 #6`).
     pub(super) fn finish_disposal_deferring_rx(
         &self,
         reconciled_epochs: Option<(u64, u64)>,
-    ) -> Option<ResetConnectionMode> {
+    ) -> (Option<ResetConnectionMode>, u64) {
         let mut phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
         phase.disposal = DisposalStage::Done;
         if let Some(ep) = reconciled_epochs {
             phase.reconciled_epochs = Some(ep);
         }
         phase.rx_verification_pending = true;
-        if phase.invalidation != DisposalStage::InProgress {
+        phase.rx_verifier_gen = phase.rx_verifier_gen.wrapping_add(1);
+        let verifier_gen = phase.rx_verifier_gen;
+        let mode = if phase.invalidation != DisposalStage::InProgress {
             phase.deferred_rearm
         } else {
             None
-        }
+        };
+        (mode, verifier_gen)
     }
 
-    pub(super) fn clear_rx_verification_pending(&self) {
+    pub(super) fn is_active_rx_verifier(&self, expected_gen: u64) -> bool {
+        let phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
+        phase.rx_verification_pending && phase.rx_verifier_gen == expected_gen
+    }
+
+    pub(super) fn has_pending_rx_verification(&self) -> bool {
         self.phase
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .rx_verification_pending = false;
+            .rx_verification_pending
+    }
+
+    /// Atomically revokes the active RX verifier token if `expected_gen` is
+    /// still current; returns `false` if already superseded by `with_finish_disposal`
+    /// or a newer verifier (`Round-20 #6`).
+    pub(super) fn clear_rx_verification_if_active(&self, expected_gen: u64) -> bool {
+        let mut phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
+        if phase.rx_verification_pending && phase.rx_verifier_gen == expected_gen {
+            phase.rx_verification_pending = false;
+            phase.rx_verifier_gen = phase.rx_verifier_gen.wrapping_add(1);
+            true
+        } else {
+            false
+        }
     }
 
     /// Called when a deferred `SmpReadCell` RX check resolves `dirty == false`
-    /// after a transient busy-cell rollback or child-first busy drop (`#9`, `#10`):
-    /// clears `rx_verification_pending` under `lifecycle -> phase`, and releases
-    /// any matching `deferred_rearm` if no fatal error or active disposal /
+    /// after a transient busy-cell rollback or child-first busy drop (`#9`, `#10`,
+    /// `Round-20 #6`): checks ownership of `expected_gen`, clears
+    /// `rx_verification_pending` under `lifecycle -> phase`, and releases any
+    /// matching `deferred_rearm` if no fatal error or active disposal /
     /// invalidation took over meanwhile.
     pub(super) fn complete_deferred_rx_rearm(
         &self,
+        expected_gen: u64,
         mode: Option<ResetConnectionMode>,
         on_rearm: impl FnOnce(ResetConnectionMode),
     ) -> bool {
         let mut phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
+        if !phase.rx_verification_pending || phase.rx_verifier_gen != expected_gen {
+            return false;
+        }
         phase.rx_verification_pending = false;
+        phase.rx_verifier_gen = phase.rx_verifier_gen.wrapping_add(1);
         if self.fatal_inbound.load(Ordering::Acquire)
             || phase.fatal_scanner.found
             || phase.disposal == DisposalStage::InProgress
@@ -545,7 +583,7 @@ impl MarsClientDisposition {
     pub(crate) fn finish_invalidation(&self) -> Option<ResetConnectionMode> {
         let mut phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
         phase.invalidation = DisposalStage::Done;
-        if phase.disposal == DisposalStage::InProgress {
+        if phase.disposal == DisposalStage::InProgress || phase.rx_verification_pending {
             None
         } else {
             phase.deferred_rearm.take()
@@ -554,7 +592,8 @@ impl MarsClientDisposition {
 
     /// Marks `invalidation = Done` and, while keeping `phase` held (caller
     /// holds `lifecycle` — strict `lifecycle -> phase` order), runs `on_rearm`
-    /// if a deferred carrier re-arm is ready to release.
+    /// if a deferred carrier re-arm is ready to release (keeping it fenced while
+    /// disposal is `InProgress` OR `rx_verification_pending` is set, `#5116323065`).
     pub(super) fn with_finish_invalidation(
         &self,
         on_rearm: impl FnOnce(ResetConnectionMode),
@@ -562,6 +601,7 @@ impl MarsClientDisposition {
         let mut phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
         phase.invalidation = DisposalStage::Done;
         if phase.disposal != DisposalStage::InProgress
+            && !phase.rx_verification_pending
             && let Some(mode) = phase.deferred_rearm.take()
         {
             on_rearm(mode);
@@ -640,17 +680,21 @@ impl MarsClientDisposition {
         &self,
         mode: ResetConnectionMode,
         allow_when_done: bool,
-    ) -> Option<bool> {
+    ) -> Option<(bool, u64)> {
         let mut phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
         if self.fatal_inbound.load(Ordering::Acquire) || phase.fatal_scanner.found {
-            return Some(true);
+            return Some((true, 0));
         }
         if phase.disposal != DisposalStage::Done || allow_when_done {
             phase.deferred_rearm = Some(mode);
-            if allow_when_done {
+            let verifier_gen = if allow_when_done {
                 phase.rx_verification_pending = true;
-            }
-            Some(false)
+                phase.rx_verifier_gen = phase.rx_verifier_gen.wrapping_add(1);
+                phase.rx_verifier_gen
+            } else {
+                0
+            };
+            Some((false, verifier_gen))
         } else {
             None
         }
@@ -682,6 +726,31 @@ impl MarsClientDisposition {
             .pause_in_disposal
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some((entered, resume));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_pause_after_finisher_scan_for_test(
+        &self,
+        entered: std::sync::mpsc::Sender<()>,
+        resume: std::sync::mpsc::Receiver<()>,
+    ) {
+        *self
+            .pause_after_finisher_scan
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((entered, resume));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn maybe_pause_after_finisher_scan_for_test(&self) {
+        let hook = self
+            .pause_after_finisher_scan
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some((entered, resume)) = hook {
+            let _ = entered.send(());
+            let _ = resume.recv_timeout(Duration::from_secs(5));
+        }
     }
 
     #[cfg(test)]
@@ -996,7 +1065,8 @@ impl MarsClientDisposition {
                 return (false, has_queued, true, sync_gen, Some(exact_epochs));
             }
             if exact_epochs.1 != synced_before {
-                return (true, has_queued, false, sync_gen, Some(exact_epochs));
+                // Never certify unscanned epochs as reconciled (`Round-20 #4`).
+                return (true, has_queued, false, sync_gen, None);
             }
             for frame in recv_queue {
                 scanner.feed(frame);
@@ -1484,7 +1554,7 @@ impl Drop for ResetCarrierGuard {
                         match disp_for_rearm.as_deref().and_then(|disp| {
                             disp.rollback_rearm_to_deferred(self.mode, unscannable)
                         }) {
-                            Some(false) => {
+                            Some((false, verifier_gen)) => {
                                 if let ConnectionLifecycleState::Live {
                                     reset: reset @ ResetPhase::Armed(_),
                                     ..
@@ -1498,11 +1568,12 @@ impl Drop for ResetCarrierGuard {
                                         Arc::clone(sess),
                                         effective_obs,
                                         expected_checkout_gen,
+                                        verifier_gen,
                                         Arc::clone(disp),
                                     ));
                                 }
                             }
-                            Some(true) => {
+                            Some((true, _)) => {
                                 *lc = ConnectionLifecycleState::BrokenUnrecoverable;
                                 retired = true;
                                 rearmed = false;
@@ -1537,27 +1608,25 @@ impl Drop for ResetCarrierGuard {
             // `SmpReadCell` (`#9`), register a Dekker release verifier outside
             // all locks; callback revalidates monotonically under `lifecycle`
             // before publishing `Armed` (`#5`).
-            if let Some((sess, obs_epochs, expected_checkout_gen, disp)) = defer_rx_verify {
+            if let Some((sess, obs_epochs, expected_checkout_gen, verifier_gen, disp)) =
+                defer_rx_verify
+            {
                 let mars_arc = Arc::clone(&self.mars);
-                let sess_for_cb = Arc::clone(&sess);
-                let disp_for_cb = Arc::clone(&disp);
-                let mode = Some(self.mode);
+                let ctx = super::connection::DeferredRxContext {
+                    disp: Arc::clone(&disp),
+                    sess: Arc::clone(&sess),
+                    obs_epochs,
+                    expected_checkout_gen,
+                    verifier_gen,
+                    mode: Some(self.mode),
+                };
                 if !sess.verify_rx_or_defer(obs_epochs, expected_checkout_gen, move |dirty| {
-                    mars_arc.resolve_inconclusive_rearm_rx(
-                        &disp_for_cb,
-                        &sess_for_cb,
-                        obs_epochs,
-                        expected_checkout_gen,
-                        mode,
-                        dirty,
-                    );
-                }) {
-                    disp.clear_rx_verification_pending();
-                    if !sess.mux_terminal_rx_finalized_clean()
-                        || sess.has_late_payload_since(obs_epochs)
-                    {
-                        self.mars.mark_unrecoverable();
-                    }
+                    mars_arc.resolve_inconclusive_rearm_rx(&ctx, dirty);
+                }) && disp.clear_rx_verification_if_active(verifier_gen)
+                    && (!sess.mux_terminal_rx_finalized_clean()
+                        || sess.has_late_payload_since(obs_epochs))
+                {
+                    self.mars.mark_unrecoverable();
                 }
             }
             // Wake any orphaned sender parked on `send_window_notify` (outside
@@ -1642,7 +1711,13 @@ pub(super) fn settle_carrier_guard(client: &mut TdsClient, guard: &mut Option<Re
                     if guard.mars.is_dead() {
                         guard.disarm();
                     } else {
-                        guard.release_withdrawn();
+                        // Drop `guard` through normal `ResetCarrierGuard::drop`
+                        // rather than `release_withdrawn()` (`Round-20 #3`) so
+                        // `phase.rx_verification_pending` continues fencing
+                        // `ResetPhase::InFlight` until any busy-cell verifier
+                        // resolves (keeping `release_withdrawn()` strictly for
+                        // validated `EOM | IGNORE` withdrawals).
+                        drop(guard);
                     }
                 }
             }
@@ -2346,6 +2421,35 @@ impl CachedMarsSession {
             Self::Transport(net) => net.smp_granted_growth(),
         }
     }
+
+    pub(super) fn sid(&self) -> Option<u16> {
+        let net = match self {
+            Self::Client(client) => client.transport.as_network()?,
+            Self::Transport(net) => net.as_ref(),
+        };
+        net.smp_session_weak()
+            .and_then(|w| w.upgrade())
+            .map(|s| s.sid())
+    }
+
+    pub(super) fn payload_epochs(&self) -> Option<(u64, u64)> {
+        let net = match self {
+            Self::Client(client) => client.transport.as_network()?,
+            Self::Transport(net) => net.as_ref(),
+        };
+        net.smp_session_weak()
+            .and_then(|w| w.upgrade())
+            .map(|s| s.payload_epochs())
+    }
+
+    pub(super) fn has_pending_rx_verification(&self) -> bool {
+        match self {
+            Self::Client(client) => client
+                .mars_disposition()
+                .is_some_and(|disp| disp.has_pending_rx_verification()),
+            Self::Transport(_) => false,
+        }
+    }
 }
 
 /// How [`MarsSessionCache`] takes in a clean session.
@@ -2371,6 +2475,10 @@ pub(super) enum Admission {
 /// they ran concurrently does not stay split once they idle.
 pub(super) struct MarsSessionCache {
     sessions: Vec<CachedMarsSession>,
+    /// Dispositions with active `rx_verification_pending` keyed by SID so
+    /// [`Self::pop`] keeps unverified sessions inaccessible even after
+    /// `prepare_for_mars_cache()` detaches `client.mars_state` (`Round-20 #5`).
+    pending_rx: Vec<(u16, Arc<MarsClientDisposition>)>,
     capacity: usize,
 }
 
@@ -2397,8 +2505,23 @@ impl MarsSessionCache {
     pub(super) fn new(capacity: usize) -> Self {
         Self {
             sessions: Vec::with_capacity(capacity),
+            pending_rx: Vec::new(),
             capacity,
         }
+    }
+
+    pub(super) fn mark_pending_rx(&mut self, sid: u16, disp: Arc<MarsClientDisposition>) {
+        self.pending_rx
+            .retain(|(s, d)| *s != sid && d.has_pending_rx_verification());
+        self.pending_rx.push((sid, disp));
+    }
+
+    fn is_pending_rx(&self, cached: &CachedMarsSession) -> bool {
+        cached.sid().is_some_and(|sid| {
+            self.pending_rx
+                .iter()
+                .any(|(s, d)| *s == sid && d.has_pending_rx_verification())
+        })
     }
 
     /// The grown session if one is cached, else the most recently cached one,
@@ -2406,14 +2529,33 @@ impl MarsSessionCache {
     /// while the cache is locked, since dropping one can end the connection (see
     /// `NetworkTransport`'s `Drop`).
     pub(super) fn pop(&mut self) -> Option<CachedMarsSession> {
-        match self
+        self.pending_rx
+            .retain(|(_, d)| d.has_pending_rx_verification());
+        // Keep sessions with pending asynchronous RX verification inaccessible
+        // to checkout until their verifier resolves or retires (`Round-20 #5`).
+        if let Some(grown) = self
             .sessions
             .iter()
-            .position(|cached| cached.granted_growth() > 0)
+            .position(|cached| !self.is_pending_rx(cached) && cached.granted_growth() > 0)
         {
-            Some(grown) => Some(self.sessions.remove(grown)),
-            None => self.sessions.pop(),
+            return Some(self.sessions.remove(grown));
         }
+        let pos = self
+            .sessions
+            .iter()
+            .rposition(|cached| !self.is_pending_rx(cached))?;
+        Some(self.sessions.remove(pos))
+    }
+
+    /// Removes and returns the cached entry matching `sid`, if present (used
+    /// when a just-pushed session acquires pending RX verification or late
+    /// inbound payload before `lifecycle` unlocks, `Round-20 #4/#5`).
+    pub(super) fn remove_by_sid(&mut self, sid: u16) -> Option<CachedMarsSession> {
+        let pos = self
+            .sessions
+            .iter()
+            .position(|cached| cached.sid() == Some(sid))?;
+        Some(self.sessions.remove(pos))
     }
 
     /// How a session holding `growth` is taken in: a grown session replaces a
@@ -2604,8 +2746,10 @@ impl MarsSessionCache {
     pub(super) fn clear(&mut self) -> Vec<CachedMarsSession> {
         let Self {
             sessions,
+            pending_rx,
             capacity: _,
         } = self;
+        pending_rx.clear();
         std::mem::take(sessions)
     }
 

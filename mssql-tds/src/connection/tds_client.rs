@@ -1393,16 +1393,49 @@ impl TdsClient {
         if let Some(disp) = self.mars_disposition() {
             disp.maybe_pause_after_classify_for_test();
         }
-        if verdict == MarsClientCheckin::Invalidate
-            && let (Some(sess), Some(disp)) = (session.as_deref(), self.mars_disposition())
-        {
-            let (_, _, fatal, _, exact_epochs) = disp.inspect_queue_and_exact_epochs(Some(sess));
-            if fatal {
-                return (MarsClientCheckin::Retire, exact_epochs.or(pre_epochs));
+        if verdict == MarsClientCheckin::Invalidate {
+            let has_attached_carrier = self
+                .transport
+                .as_network()
+                .is_some_and(NetworkTransport::has_carrier_disposition);
+            if has_attached_carrier
+                && let (Some(sess), Some(disp)) = (session.as_deref(), self.mars_disposition())
+            {
+                let (in_flight, _, fatal, _, exact_epochs) =
+                    disp.inspect_queue_and_exact_epochs(Some(sess));
+                if !in_flight {
+                    if fatal {
+                        return (MarsClientCheckin::Retire, exact_epochs.or(pre_epochs));
+                    }
+                    return (MarsClientCheckin::Invalidate, exact_epochs.or(pre_epochs));
+                }
             }
-            return (MarsClientCheckin::Invalidate, exact_epochs.or(pre_epochs));
+            // Detached/ordinary children (or an attached carrier whose
+            // dequeue mirror is momentarily mid-flight) scan using the
+            // transport's authoritative `inbound_fatal_scanner` under
+            // `entry.core` so unscanned epochs are never certified (`Round-20 #4`).
+            if let Some((fatal, exact_epochs)) = self
+                .transport
+                .as_network()
+                .and_then(NetworkTransport::scan_smp_queue_with_exact_epochs)
+            {
+                if fatal {
+                    return (MarsClientCheckin::Retire, Some(exact_epochs));
+                }
+                return (MarsClientCheckin::Invalidate, Some(exact_epochs));
+            }
+            return (MarsClientCheckin::Invalidate, pre_epochs);
         }
         (verdict, pre_epochs)
+    }
+
+    pub(crate) fn smp_inbound_fatal_scanner_clone(
+        &self,
+    ) -> Option<crate::connection::transport::network_transport::UnframedTdsServerErrorScanner>
+    {
+        self.transport
+            .as_network()
+            .and_then(NetworkTransport::smp_inbound_fatal_scanner_clone)
     }
 
     /// Evaluates check-in disposition *before* `prepare_for_mars_cache` clears state.

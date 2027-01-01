@@ -1373,6 +1373,7 @@ impl NetworkTransport {
                     require_drained: message_start,
                     track_stamp_refusal: message_start,
                     watchdog_deadline,
+                    postcommit_interrupt: false,
                 },
                 dispatch_gate,
                 |stamp_track| {
@@ -2352,6 +2353,26 @@ impl NetworkTransport {
             }
             scanner.found
         })
+    }
+
+    /// Scans this `[MC-SMP]` session's `recv_queue` with the transport's
+    /// authoritative `inbound_fatal_scanner` under a single `entry.core` lock,
+    /// returning `(found_fatal, exact_epochs)` (`Round-20 #4`).
+    pub(crate) fn scan_smp_queue_with_exact_epochs(&self) -> Option<(bool, (u64, u64))> {
+        let TransportIo::Smp(smp) = self.stream.as_ref()? else {
+            return None;
+        };
+        Some(
+            smp.session
+                .scan_recv_queue_with_exact_epochs(&smp.inbound_fatal_scanner),
+        )
+    }
+
+    pub(crate) fn smp_inbound_fatal_scanner_clone(&self) -> Option<UnframedTdsServerErrorScanner> {
+        let TransportIo::Smp(smp) = self.stream.as_ref()? else {
+            return None;
+        };
+        Some(smp.inbound_fatal_scanner.clone())
     }
 
     /// Whether unread buffered or queued state on this transport carries a

@@ -770,7 +770,17 @@ impl<'a> PacketWriter<'a> {
 
         // Restore the cursor position.
         self.payload_cursor.set_position(saved_position);
-        if cancelled {
+        // On atomic packet sends where `send_bounded` keeps cancellation
+        // precommit-only (`Round-20 #2`), a cancellation triggered during
+        // `poll_flush` returns `Ok(())` so `account_committed_packet` above
+        // records EOM/packet_id first; surface cancellation right here.
+        if cancelled
+            || (atomic
+                && self
+                    .cancel_handle
+                    .as_ref()
+                    .is_some_and(|h| h.cancel_token.is_cancelled()))
+        {
             return Err(OperationCancelledError("Request was cancelled".to_string()));
         }
         Ok(())

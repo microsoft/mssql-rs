@@ -605,6 +605,41 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   rejection, normal packet-writer inline/queued precommit timeout/cancel plus `deadline: None`
   postcommit handover, early partial-fatal zero-read-waiter check before handle drop, and post-EOF
   pre-dead graceful shutdown `Err` vs post-dead idempotent `Ok`, falsifying each guard independently.
+- Keep deferred RX-verifier revalidation non-recursive and immune to driver-demand stalls by
+  revalidating with a direct non-I/O stream-cell probe (that inspects a free cell even while driver
+  demand is set, still waking the driver on unlock) and an iterative retry loop rather than
+  synchronously recursing through a `task_wanted`-yielding probe; keep writer-supplied deadline and
+  cancellation checks strictly precommit-only inside the multiplexed transport so the framing
+  writer always accounts committed end-of-message packets before reporting local cancellation or
+  timeout (routing committed cancellations to `ATTENTION` rather than withdrawal); route explicit
+  refusal settlement and invalidation completion through the same `rx_verification_pending` fence
+  (reserving withdrawal-release shortcuts strictly for validated withdrawals) and gate every
+  verifier callback on a monotonic active-verifier generation token so superseded pre-disposal
+  callbacks never abort reconciled non-fatal sessions or live siblings; scan detached/ordinary
+  checkouts with the transport's authoritative fatal scanner (and verified cache boundaries with a
+  fresh byte-zero scanner), never certifying unscanned `in_flight` epochs, never double-incrementing
+  environment version on a single dirty cache rejection, keeping pending-verification cached
+  sessions hidden from cache pop until resolved, and revalidating monotonically against the exact
+  scanned epoch right before releasing deferred re-arms; apply the bounded partial-header scanner on
+  failed active graceful-teardown writes/flushes just as on immediate `Ready` shutdown; and make
+  already-dead graceful shutdown idempotent before driver repoll closes the command gate. *Audit
+  question:* can driver demand cause synchronous verifier recursion on a parked runtime, can a
+  post-commit local cancel inside the transport skip end-of-message accounting and trigger
+  withdrawal over an owed response, can refusal settlement or invalidation completion bypass pending
+  RX verification, can an unmirrored ordinary checkout skip fatal scanning or a stale verifier abort
+  a reconciled session, can a pending-verification cached session be popped ahead of its verifier,
+  can a post-scan fatal frame slip past deferred re-arm publication, can a failed initial teardown
+  write skip bounded partial-header scanning, or can already-dead graceful shutdown fail before
+  command-gate closure? *Required test shape:* parked-runtime real driver-demand failure with zero
+  runtime turns (clean + dirty prefix), inline flush-cancel and queued post-enqueue cancel asserting
+  end-of-message accounting and `ATTENTION` settlement, refusal settlement and invalidation
+  completion while RX verification is pending (prefix + empty), ordinary consumed-reply checkout
+  with late fatal vs non-fatal before next checkout, mid-unlock cache pop against pending
+  verification, superseded stale verifier after reconciled non-fatal check-in vs fatal control,
+  single-increment dirty cache rejection, post-scan seq-2 fatal pause on both direct and cache
+  finishers, failed initial `FIN` write/flush with 2/4-byte and `FIN` controls, pre-repoll
+  already-dead graceful shutdown `Ok`, and controlled paused-clock contention tests (never
+  wall-clock deadlines started before thread spawn), falsifying every guard independently.
   *Audit question:* can a guard release a reset barrier while disposal/invalidation is `InProgress`
   (including during `checkin_client` classification, while waiting on `lifecycle`, or between the
   `phase` check and `Armed` write, or violating the strict `phase` leaf-lock invariant), can

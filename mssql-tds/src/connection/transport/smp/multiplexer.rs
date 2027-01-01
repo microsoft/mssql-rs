@@ -396,6 +396,12 @@ impl SmpMultiplexer {
     /// Gracefully shuts down the SMP connection (`MC-SMP 3.1.4.5`): emits best-effort
     /// `FIN` frames on open sessions and shuts down the underlying stream.
     pub(crate) async fn shutdown(&self, graceful: bool) -> TdsResult<()> {
+        // Already-dead graceful shutdown is idempotent even before the driver
+        // task repolls and closes `cmd_gate` (`Round-20 #10`), while live
+        // post-EOF graceful shutdown (`!is_dead()`) still returns `Err`.
+        if graceful && self.is_dead() {
+            return Ok(());
+        }
         let (done_tx, done_rx) = oneshot::channel();
         let cmd = SmpDriverCmd::Shutdown { graceful, done_tx };
         let res = if graceful {
@@ -512,6 +518,13 @@ pub(crate) struct SendOptions {
     /// Postcommit driver write-stall watchdog deadline (`None` for ordinary
     /// queries so local query timeouts never abort shared physical I/O, `#9`).
     pub(crate) watchdog_deadline: Option<Instant>,
+    /// Whether `send_data_gated` itself applies `deadline` / `cancel` after
+    /// wire commit (inline post-write cancel check and Phase-2 `done_rx` wait).
+    /// `PacketWriter` passes `false` so writer-supplied deadline/cancel stay
+    /// strictly precommit-only inside SMP while the outer `PacketWriter`
+    /// `select!` accounts committed EOM packets before surfacing cancellation
+    /// or timeout (`Round-20 #2`).
+    pub(crate) postcommit_interrupt: bool,
 }
 
 impl SmpSession {
@@ -716,6 +729,28 @@ impl SmpSession {
         self.mux.shared.terminal_rx_finalized_clean()
     }
 
+    /// Scans `recv_queue` using `base_scanner` and returns `(found_fatal,
+    /// exact_epochs)` under a single `entry.core` lock so detached/ordinary
+    /// checkouts and verified cache boundaries never rely on unmirrored
+    /// carrier dequeue epochs (`Round-20 #4`).
+    pub(crate) fn scan_recv_queue_with_exact_epochs(
+        &self,
+        base_scanner: &crate::connection::transport::network_transport::UnframedTdsServerErrorScanner,
+    ) -> (bool, (u64, u64)) {
+        self.inspect_recv_queue_with_exact_epochs(|epochs, recv_queue| {
+            let mut scanner = base_scanner.clone();
+            if !scanner.found {
+                for frame in recv_queue {
+                    scanner.feed(frame);
+                    if scanner.found || scanner.malformed {
+                        break;
+                    }
+                }
+            }
+            (scanner.found, epochs)
+        })
+    }
+
     /// Inspects `recv_queue` and exact synchronized `(enqueued, dequeued)`
     /// payload epochs under a single `entry.core` lock so callers record only
     /// epochs actually covered by the scan (`#2`).
@@ -730,6 +765,43 @@ impl SmpSession {
             .unwrap_or_else(PoisonError::into_inner);
         let epochs = self.entry.payload_epochs();
         f(epochs, core.recv_queue())
+    }
+
+    /// Non-I/O direct RX probe that inspects a free cell even when
+    /// `task_wanted` is set (waking the driver on unlock), used by
+    /// `resolve_inconclusive_rearm_rx` so `task_wanted` never triggers
+    /// `Busy -> re-register -> synchronous callback` recursion (`Round-20 #1`).
+    pub(crate) fn mux_rx_holds_payload_direct_into(
+        &self,
+        deferred_sink: &mut crate::connection::transport::smp::DeferredFailureHook,
+    ) -> Option<bool> {
+        crate::connection::transport::smp::io::probe_rx_holds_payload_direct_into(
+            &self.mux.io,
+            &self.mux.shared,
+            self.entry.sid,
+            deferred_sink,
+        )
+    }
+
+    /// Iterative non-recursive step counterpart to [`Self::verify_rx_or_defer`]
+    /// (`Round-20 #1`): returns `Err(())` if the cell is already torn down,
+    /// `Ok(Some(dirty))` if evaluated immediately (caller loops iteratively),
+    /// or `Ok(None)` if deferred to the current holder's `SmpIoGuard::drop`.
+    pub(crate) fn try_verify_rx_or_defer_step(
+        &self,
+        observed_epochs: (u64, u64),
+        expected_checkout_gen: u64,
+        on_resolved: impl FnOnce(bool) + Send + 'static,
+    ) -> Result<Option<bool>, ()> {
+        let Some(cell) = self.mux.io.upgrade() else {
+            return Err(());
+        };
+        Ok(cell.try_verify_rx_or_defer_step(
+            Arc::clone(&self.entry),
+            observed_epochs,
+            expected_checkout_gen,
+            on_resolved,
+        ))
     }
 
     /// Registers a deferred RX/epoch verification on `SmpReadCell` using a
@@ -876,6 +948,7 @@ impl SmpSession {
                 require_drained: false,
                 track_stamp_refusal: false,
                 watchdog_deadline: deadline,
+                postcommit_interrupt: true,
             },
             None,
             move |_| on_enqueued(),
@@ -901,6 +974,7 @@ impl SmpSession {
             require_drained,
             track_stamp_refusal,
             watchdog_deadline,
+            postcommit_interrupt,
         } = options;
         let gate = WriteGate {
             deadline,
@@ -939,8 +1013,15 @@ impl SmpSession {
                         on_enqueued(None);
                         #[cfg(test)]
                         self.mux.shared.note_data_frame(true);
-                        // As for a queued frame found written, cancellation wins.
-                        if await_write && cancel.is_some_and(|c| c.cancel_token.is_cancelled()) {
+                        // When called directly (not under `PacketWriter`'s outer
+                        // postcommit accounting), cancellation wins as on queued
+                        // frames. Under `PacketWriter` (`postcommit_interrupt ==
+                        // false`), let `PacketWriter` account the committed EOM
+                        // packet first before surfacing cancellation (`Round-20 #2`).
+                        if postcommit_interrupt
+                            && await_write
+                            && cancel.is_some_and(|c| c.cancel_token.is_cancelled())
+                        {
                             return Err(Error::OperationCancelledError(
                                 "SMP send cancelled while flushing frame".to_string(),
                             ));
@@ -1039,8 +1120,26 @@ impl SmpSession {
             return Ok(waited_for_peer);
         };
 
-        // Phase 2: await driver write completion (respecting deadline/cancel).
-        // The driver finishes the atomic SMP frame even if we stop awaiting early.
+        // Phase 2: await driver write completion. When `postcommit_interrupt`
+        // is `false` (called under `PacketWriter`'s outer `select!`), keep
+        // writer-supplied deadline/cancel strictly precommit-only so
+        // `PacketWriter` accounts committed EOM packets before reporting local
+        // cancellation or timeout (`Round-20 #2`), while still preserving the
+        // `watchdog_deadline` timeout classification when the driver aborted a
+        // stalled `IGNORE` frame.
+        if !postcommit_interrupt {
+            return match done_rx.await {
+                Ok(Ok(())) => Ok(waited_for_peer),
+                _ if watchdog_deadline.is_some_and(|dl| Instant::now() >= dl) => {
+                    Err(Error::TimeoutError(TimeoutErrorType::String(
+                        "Timed out waiting for SMP frame write completion".to_string(),
+                    )))
+                }
+                Ok(Err(error)) => Err(error),
+                Err(_) => Err(self.mux.dead_error()),
+            };
+        }
+
         let await_done = async {
             match deadline {
                 Some(dl) => match tokio::time::timeout_at(dl, done_rx).await {

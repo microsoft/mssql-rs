@@ -1077,6 +1077,25 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   post-EOF graceful shutdown returns an error instead of `Ok` before terminal death. Require
   deterministic hook-synchronized tests (plus clean controls) and independent mutant falsification
   for each guard.
+- **Non-recursive verifier revalidation, precommit-only transport cancel, single-owner verifier
+  generations, authoritative queue scanning, and controlled-clock contention tests.**
+  When a deferred stream-cell verifier revalidates a reset barrier, ask whether its inner probe can
+  return `Busy` solely because driver demand (`task_wanted`) is set while registration ignores
+  driver demand (triggering synchronous stack-overflow recursion on a parked runtime); whether
+  writer-supplied cancellation or deadline checks inside the transport can fire *after* wire commit
+  and skip the framing writer's end-of-message accounting (causing withdrawal instead of
+  `ATTENTION`); whether explicit refusal settlement or concurrent invalidation completion can bypass
+  an active `rx_verification_pending` fence; whether a cached session with pending verification can
+  be popped before its verifier resolves; whether a superseded pre-disposal verifier can abort a
+  session already reconciled by disposal; whether an ordinary/detached checkout skips fatal queue
+  scanning because carrier dequeue epochs were never mirrored, or whether a single rejected dirty
+  check-in increments environment version twice; whether a post-scan fatal arrival can slip past
+  deferred re-arm publication without revalidation; whether a failed initial teardown `FIN`
+  write/flush skips the bounded partial-header scanner; whether already-dead graceful shutdown
+  enqueues onto a still-open command gate before driver repoll; and whether gate-contention deadline
+  tests start wall-clock deadlines before spawning worker threads instead of using a controlled
+  paused clock. Require deterministic hook- and paused-clock tests plus independent mutant
+  falsification for every guard.
 - **A configuration knob tested alone hides its interactions.** For each new or changed
   knob, list the other knobs acting on the same response or frame path and look for a
   cross-product test asserting both effects, or a documented exclusion that fails

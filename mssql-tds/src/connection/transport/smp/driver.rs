@@ -269,15 +269,17 @@ impl SmpDriver {
         let need_self_wake = self.poll_io(cx, &mut io, abort);
         if let Some(terminal) = &mut self.terminal {
             io.stopped = true;
-            // When graceful shutdown finished on its first `poll_shutdown` turn
-            // (`Poll::Ready`) before `poll_drain_shutdown_reads` ever ran, run
-            // the same bounded `ShutdownRxDiscardScanner` classification on any
-            // buffered `io.rx` prefix (`#12`) so 2/4-byte partial headers obey
-            // identical per-SID refusal rules across `Ready` and `Pending`.
-            if matches!(terminal, Terminal::ShutDown { .. })
-                && !io.rx().is_empty()
-                && !self.shutdown_rx_scanner.was_used()
-            {
+            // When active graceful shutdown ends before `poll_drain_shutdown_reads`
+            // ran — either via first-turn `poll_shutdown` (`Poll::Ready`, `#12`)
+            // or via an immediate `FIN` write/flush failure (`Round-20 #9`) —
+            // classify buffered `io.rx` with the same bounded
+            // `ShutdownRxDiscardScanner` policy so 2/4-byte partial headers obey
+            // identical per-SID refusal rules across all teardown exits.
+            let in_graceful_shutdown = matches!(terminal, Terminal::ShutDown { .. })
+                || self.pending_shutdown_done.is_some()
+                || !self.shutdown_sessions.is_empty()
+                || matches!(io.write, WriteState::ShuttingDown { .. });
+            if in_graceful_shutdown && !io.rx().is_empty() && !self.shutdown_rx_scanner.was_used() {
                 let mut budget = MAX_FRAMES_PER_POLL;
                 let consumed =
                     self.shutdown_rx_scanner
@@ -1562,7 +1564,8 @@ impl Drop for SmpDriver {
                 io.stopped = true;
                 if (matches!(self.terminal, Some(Terminal::ShutDown { .. }))
                     || matches!(io.write, WriteState::ShuttingDown { .. })
-                    || self.pending_shutdown_done.is_some())
+                    || self.pending_shutdown_done.is_some()
+                    || !self.shutdown_sessions.is_empty())
                     && !io.rx().is_empty()
                     && !self.shutdown_rx_scanner.was_used()
                 {
@@ -6809,13 +6812,21 @@ mod tests {
             closer.join().unwrap();
             let (accepted, h, mut done_rx) = sender.join().unwrap();
             assert!(accepted);
-            assert!(
-                matches!(
-                    done_rx.try_recv(),
-                    Ok(Ok(())) | Ok(Err(Error::ConnectionClosed(_) | Error::Io(_)))
-                ),
-                "drop_mode={drop_mode}: mid-push command must be processed or drained, never stranded"
-            );
+            // Assert exact forced failure (`Round-20 #11.4`), never accepting `Ok(())`.
+            if drop_mode {
+                assert!(
+                    matches!(done_rx.try_recv(), Ok(Err(Error::ConnectionClosed(_)))),
+                    "drop_mode=true: mid-push command must fail with ConnectionClosed on driver drop"
+                );
+            } else {
+                assert!(
+                    matches!(
+                        done_rx.try_recv(),
+                        Ok(Err(Error::Io(ref err))) if err.kind() == ErrorKind::ConnectionReset
+                    ),
+                    "drop_mode=false: mid-push command must fail with exact Io(ConnectionReset)"
+                );
+            }
             assert!(!h.is_pending());
             assert!(!shared.has_queued_cmds());
         }
@@ -7067,11 +7078,11 @@ mod tests {
             ] {
                 let case = format!("immediate_ready={immediate_ready} prefix={label}");
                 let (mut s, _log) = ScriptedStream::new(true);
-                // Turn 1 (`poll_reads`): buffer the initial prefix (for complete
-                // FIN, only deliver on Shutdown turn so Turn 1 doesn't dispatch it).
                 if label == "complete_fin" {
+                    // Turn 1 stays Pending so we can prebuffer the complete FIN
+                    // directly into `io.rx` right before Shutdown(true), ensuring
+                    // even `immediate_ready == true` exercises `feed_budgeted` on it (`Round-20 #11.4`).
                     s.reads.push_back(ReadAction::Pending);
-                    s.reads.push_back(ReadAction::Bytes(prefix.clone()));
                     s.reads.push_back(ReadAction::Pending);
                 } else {
                     s.reads.push_back(ReadAction::Bytes(prefix.clone()));
@@ -7092,13 +7103,14 @@ mod tests {
                 let e1 = open_session(&shared, &tx, INITIAL_SMP_WINDOW);
                 // Turn 1: sends SYNs and reads the partial prefix into `io.rx` then Pending!
                 assert!(drv.poll_loop(&mut cx).is_pending(), "{case}");
-                if label != "complete_fin" {
-                    assert_eq!(
-                        drv.cell.try_lock_io().unwrap().rx().len(),
-                        prefix.len(),
-                        "{case}: Turn 1 must buffer partial prefix in io.rx"
-                    );
+                if label == "complete_fin" {
+                    drv.cell.try_lock_io().unwrap().extend_rx_for_test(&prefix);
                 }
+                assert_eq!(
+                    drv.cell.try_lock_io().unwrap().rx().len(),
+                    prefix.len(),
+                    "{case}: io.rx must hold exact prebuffered bytes before Shutdown(true)"
+                );
 
                 // Queue Shutdown(true) BEFORE tracked starts so when
                 // `poll_shutdown` returns `Ready` immediately, tracked starts
@@ -7147,6 +7159,150 @@ mod tests {
                 assert!(matches!(
                     d1_rx.await.unwrap(),
                     Err(Error::ConnectionClosed(_))
+                ));
+            }
+        }
+    }
+
+    /// Regression (Round-20 Finding #9): when the first teardown `FIN` write or
+    /// flush fails immediately during graceful `Shutdown(true)` (before reaching
+    /// `poll_shutdown`), `SmpDriver` MUST still apply the same bounded
+    /// `ShutdownRxDiscardScanner` classification to buffered `io.rx` prefixes
+    /// (2-byte ambiguous -> dirty for all SIDs; 4-byte SID-0 `DATA` -> dirty for
+    /// SID 0 and clean for unrelated SID 1; complete `FIN` -> clean), while
+    /// surfacing the exact `Io(ConnectionReset)` failure.
+    #[tokio::test]
+    async fn r20_9_initial_fin_failure_applies_bounded_partial_header_scanner() {
+        let counter = WakeCounter::new();
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut cx = Context::from_waker(&waker);
+
+        let encode_frame = |hdr: SmpHeader, payload: &[u8]| -> Vec<u8> {
+            let mut out = vec![0u8; SMP_HEADER_SIZE + payload.len()];
+            let arr: &mut [u8; SMP_HEADER_SIZE] = (&mut out[..SMP_HEADER_SIZE]).try_into().unwrap();
+            hdr.encode(arr);
+            out[SMP_HEADER_SIZE..].copy_from_slice(payload);
+            out
+        };
+        let queue_tracked_data = |shared: &Arc<SmpShared>,
+                                  tx: &mpsc::UnboundedSender<SmpDriverCmd>,
+                                  entry: &Arc<SmpSessionEntry>,
+                                  body: &[u8]| {
+            let mut core = entry.core.lock().unwrap();
+            assert!(core.try_reserve_send());
+            let h = entry.begin_tracked_send();
+            let mut frame = vec![0u8; SMP_HEADER_SIZE + body.len()];
+            frame[SMP_HEADER_SIZE..].copy_from_slice(body);
+            let (done_tx, done_rx) = oneshot::channel();
+            assert!(send_cmd(
+                shared,
+                tx,
+                SmpDriverCmd::Data {
+                    entry: Arc::clone(entry),
+                    frame,
+                    deadline: None,
+                    credit: SendCreditGuard::new(Arc::clone(entry)),
+                    done_tx: Some(done_tx),
+                    require_drained_epoch: Some(0),
+                    stamp_track: Some(h.generation()),
+                },
+            ));
+            drop(core);
+            (h, done_rx)
+        };
+
+        let sid0_data = encode_frame(
+            SmpHeader::data(0, 4, 1, INITIAL_SMP_WINDOW).unwrap(),
+            b"boom",
+        );
+        let sid0_fin = encode_frame(SmpHeader::fin(0, 1, INITIAL_SMP_WINDOW), &[]);
+
+        for fail_on_flush in [false, true] {
+            for (label, prefix, expect_s0_dirty, expect_s1_dirty, expect_truncated) in [
+                ("ambiguous_2b", sid0_data[..2].to_vec(), true, true, true),
+                ("sid0_data_4b", sid0_data[..4].to_vec(), true, false, true),
+                ("complete_fin", sid0_fin.clone(), false, false, false),
+            ] {
+                let case = format!("fail_on_flush={fail_on_flush} prefix={label}");
+                let (mut s, _log) = ScriptedStream::new(true);
+                // Turn 1: accept the 2 SYNs cleanly!
+                s.writes.push_back(WriteAction::AcceptAll);
+                s.writes.push_back(WriteAction::AcceptAll);
+                s.flushes.push_back(FlushAction::Ok);
+                s.flushes.push_back(FlushAction::Ok);
+                // Turn 2 (first teardown FIN): fail immediately on write OR flush!
+                if fail_on_flush {
+                    s.writes.push_back(WriteAction::AcceptAll);
+                    s.flushes
+                        .push_back(FlushAction::Err(ErrorKind::ConnectionReset));
+                } else {
+                    s.writes
+                        .push_back(WriteAction::Err(ErrorKind::ConnectionReset));
+                }
+                if label == "complete_fin" {
+                    s.reads.push_back(ReadAction::Pending);
+                } else {
+                    s.reads.push_back(ReadAction::Bytes(prefix.clone()));
+                    s.reads.push_back(ReadAction::Pending);
+                }
+
+                let shared = Arc::new(SmpShared::new());
+                let (tx, rx) = mpsc::unbounded_channel();
+                let mut drv = SmpDriver::new(Box::new(s), Arc::clone(&shared), rx);
+                let e0 = open_session(&shared, &tx, INITIAL_SMP_WINDOW);
+                let e1 = open_session(&shared, &tx, INITIAL_SMP_WINDOW);
+                assert!(drv.poll_loop(&mut cx).is_pending(), "{case}");
+                if label == "complete_fin" {
+                    drv.cell.try_lock_io().unwrap().extend_rx_for_test(&prefix);
+                }
+                assert_eq!(drv.cell.try_lock_io().unwrap().rx().len(), prefix.len());
+
+                let (sd_tx, sd_rx) = oneshot::channel();
+                assert!(send_cmd(
+                    &shared,
+                    &tx,
+                    SmpDriverCmd::Shutdown {
+                        graceful: true,
+                        done_tx: sd_tx,
+                    }
+                ));
+                let (h0, d0_rx) = queue_tracked_data(&shared, &tx, &e0, b"s0");
+                let (h1, d1_rx) = queue_tracked_data(&shared, &tx, &e1, b"s1");
+
+                let mut run_fut = Box::pin(drv.run());
+                while futures::poll!(run_fut.as_mut()).is_pending() {
+                    tokio::task::yield_now().await;
+                }
+
+                let sd_err = sd_rx.await.unwrap().unwrap_err();
+                assert!(
+                    matches!(sd_err, Error::Io(ref e) if e.kind() == ErrorKind::ConnectionReset),
+                    "{case}: expected exact ConnectionReset, got {sd_err:?}"
+                );
+                assert!(h0.was_refused(), "{case}: h0 refused");
+                assert!(h1.was_refused(), "{case}: h1 refused");
+                assert_eq!(
+                    h0.was_refused_dirty(),
+                    expect_s0_dirty,
+                    "{case}: SID 0 dirty refusal mismatch"
+                );
+                assert_eq!(
+                    h1.was_refused_dirty(),
+                    expect_s1_dirty,
+                    "{case}: SID 1 dirty refusal mismatch"
+                );
+                assert_eq!(
+                    shared.truncated_rx_on_failure(),
+                    expect_truncated,
+                    "{case}: truncated_rx_on_failure mismatch"
+                );
+                assert!(matches!(
+                    d0_rx.await.unwrap(),
+                    Err(Error::Io(ref e)) if e.kind() == ErrorKind::ConnectionReset
+                ));
+                assert!(matches!(
+                    d1_rx.await.unwrap(),
+                    Err(Error::Io(ref e)) if e.kind() == ErrorKind::ConnectionReset
                 ));
             }
         }
