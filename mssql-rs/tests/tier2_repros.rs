@@ -9,7 +9,9 @@
 //!
 //! Triage status when added: #368 and the chrono path for #316 did not
 //! reproduce. #333 preserves special-character passwords; its live repro
-//! creates and drops a temporary login with a generated password.
+//! creates and drops a temporary login with a generated password. #476
+//! reproduces: a surrogate pair split across FOR JSON fragments decodes to two
+//! U+FFFD characters instead of the original character.
 
 pub mod common;
 
@@ -190,6 +192,69 @@ async fn test_371_query_streamed_yields_all_five_rows() {
         .map(|row| row.get::<i32, _>("n").expect("n"))
         .collect();
     assert_eq!(values, vec![1, 2, 3, 4, 5]);
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_476_for_json_surrogate_pair_split_across_rows_is_lossless() {
+    use futures_util::TryStreamExt;
+
+    let Some(mut client) = live_client().await else {
+        eprintln!("SQL_PASSWORD not set; skipping #476 live repro");
+        return;
+    };
+
+    // `{"v":"` is 6 UTF-16 units, so 2026 ASCII characters put the first
+    // emoji's high surrogate last in SQL Server's 2033-unit FOR JSON fragment.
+    let padding = 2026;
+    let expected = format!(
+        "{{\"v\":\"{}{}\"}}",
+        "a".repeat(padding),
+        "\u{1F600}".repeat(6)
+    );
+    let sql = format!(
+        "SELECT * FROM (VALUES (REPLICATE(CAST(N'a' AS nvarchar(max)), {padding}) \
+         + REPLICATE(CAST(N'\u{1F600}' AS nvarchar(max)), 6))) AS t(v) \
+         FOR JSON PATH, WITHOUT_ARRAY_WRAPPER"
+    );
+
+    let rows: Vec<_> = client
+        .simple_query_streamed(&sql)
+        .try_collect()
+        .await
+        .expect("stream FOR JSON fragments");
+
+    let first = rows
+        .first()
+        .and_then(|row| match row.raw_value(0) {
+            Some(ColumnValues::String(value)) => Some(value),
+            _ => None,
+        })
+        .expect("expected an nvarchar FOR JSON fragment");
+    let last_unit = first
+        .bytes
+        .as_chunks::<2>()
+        .0
+        .last()
+        .copied()
+        .map(u16::from_le_bytes);
+    assert!(
+        rows.len() > 1 && matches!(last_unit, Some(0xD800..=0xDBFF)),
+        "repro precondition: first fragment must end with a high surrogate (rows={}, last unit={last_unit:04X?})",
+        rows.len()
+    );
+
+    let document: String = rows
+        .iter()
+        .map(|row| row.get::<String, _>(0usize).expect("fragment text"))
+        .collect();
+    assert!(
+        document == expected,
+        "split surrogate pair was not preserved: {} U+FFFD, {} UTF-8 bytes (expected {})",
+        document.matches('\u{FFFD}').count(),
+        document.len(),
+        expected.len()
+    );
 }
 
 #[tokio::test]
