@@ -769,6 +769,27 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   `ERROR(20) + FIN` vs `FIN`-only on `A`'s sweep, and rejected raw `B`/evicted clean `A` held
   prefix vs held empty asserting zero `FIN` while held and on prefix retirement, falsifying every
   guard independently.
+- Re-probe outgoing RX directly (preserving only an earlier positive result, never a stale
+  negative) immediately before the combined atomic `(unscannable, late)` check on rejected or
+  evicted entries, reconciling any epoch advance inside the *same* `lifecycle` lock; mark
+  unchanged outgoing clean entries behind an empty held cell for deferred RX verification rather
+  than aborting healthy siblings across both client and raw sweeps; give every rejected client
+  behind a held cell strictly *one* verifier owning both the transport drop and the versioned
+  reset disposition; scan fatal/active-txn first and re-defer retained outgoing entries on a
+  second empty hold instead of aborting on `Busy`; and claim deferred RX verifier entries
+  atomically under the exclusive stream cell lock when draining so a concurrent iterative retry
+  can never reclaim and downgrade an already-drained `ConfirmedRxPrefix`. *Audit question:* can a
+  stale negative RX probe or unatomic `FinReceived` check skip reconciling `DATA + FIN` or a
+  buffered prefix, can an empty held cell on an open evicted entry abort healthy siblings, can a
+  capacity-rejected client register dual verifiers where the second misses `remove_by_sid`, can a
+  second empty hold on a retained uncached entry abort on `Busy`, or can an iterative retry
+  reclaim a drained `ConfirmedRxPrefix` after another reader completes that frame? *Required test
+  shape:* `DATA(16/20) + FIN` vs `FIN`-only before final outgoing check, stale negative probe then
+  held prefix vs empty, open evictee `A` + client/raw `B` empty hold vs same-`A` prefix, rejected
+  client behind held cell with mid-unlock class-16 vs fatal/txn, retained uncached entry with
+  second empty hold class-16 vs fatal/prefix, and iterative retry paused across holder drain of
+  `ConfirmedRxPrefix` + intervening dispatch vs empty control, falsifying every guard
+  independently.
   *Audit question:* can a guard release a reset barrier while disposal/invalidation is `InProgress`
   (including during `checkin_client` classification, while waiting on `lifecycle`, or between the
   `phase` check and `Armed` write, or violating the strict `phase` leaf-lock invariant), can

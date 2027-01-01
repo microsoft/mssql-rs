@@ -183,10 +183,17 @@ type SessionPayloadEpochs = (usize, (u64, u64));
 /// Entry queued for post-`lifecycle` drop in [`DeferredCacheAction::Drop`],
 /// carrying its exact scanned epoch baseline (`Round-24 #3`) and whether drop
 /// must wait for unlocked RX verification before emitting `FIN` (`Round-25 #6`).
+struct DeferredDropDisposition {
+    disp: Arc<super::MarsClientDisposition>,
+    verifier_gen: u64,
+    mode: Option<ResetConnectionMode>,
+}
+
 struct DeferredDropEntry {
     entry: CachedMarsSession,
     baseline: Option<(u64, u64)>,
     defer_rx_verify: bool,
+    disposition: Option<DeferredDropDisposition>,
 }
 
 /// Unlocked post-`lifecycle` action produced by
@@ -1117,7 +1124,8 @@ impl MarsConnection {
     /// transient busy cell rolled `Armed` back to `InFlight(mode)` (`#9`, `#5`):
     /// - Keeps confirmed positive RX prefixes (`ConfirmedRxPrefix`) strictly
     ///   separate from queued epoch changes (`EpochChanged`, `Round-25 #4`),
-    ///   retiring immediately on a confirmed prefix even under a second cell hold.
+    ///   retiring immediately for completed disposals even under a second cell
+    ///   hold while keeping open-child handoffs fenced until child disposal.
     /// - Reconciles cached nonfatal class-16 payloads under the SAME `lifecycle`
     ///   lock (including fresh epochs observed during a re-deferred retry,
     ///   `Round-25 #3`), publishing exact scanned epochs atomically under `phase`.
@@ -1720,12 +1728,14 @@ impl MarsConnection {
             }
         }
         entry.reconcile_refused_start();
-        // Preserve positive (`Some(true)`) and conclusive clean (`Some(false)`)
-        // probes; re-probe any missing or inconclusive (`Some(None)`) probe via
-        // the direct non-I/O helper under `lifecycle` (`Round-24 #6`) so a free
-        // cell with `task_wanted = true` is never falsely condemned as unscannable.
+        // Preserve ONLY an earlier positive (`Some(true)`) or non-SMP (`None`)
+        // probe (`Round-26 #1b`); re-probe any missing, inconclusive (`Some(None)`),
+        // or stale negative (`Some(false)`) probe freshly via the direct non-I/O
+        // helper under `lifecycle` (`Round-24 #6`, `Round-26 #1b`) so neither
+        // `task_wanted = true` on a free cell nor a prefix arriving between
+        // eviction and reconciliation is misclassified.
         let rx_probe = match rx_probe {
-            Some(p @ (Some(Some(true | false)) | None)) => p,
+            Some(p @ (Some(Some(true)) | None)) => p,
             _ => entry.probe_rx_payload_direct_into(deferred_sink),
         };
         let entry_sess_ptr = entry.session_identity().map(|(ptr, _)| ptr);
@@ -1736,6 +1746,7 @@ impl MarsConnection {
         // tag with `entry_sess_ptr` (`Round-21 #2`) so evicted `A`'s epochs are
         // never imported into newly admitted replacement `B`.
         let (has_fatal, mut scanned_epochs) = entry.unread_has_fatal_error_with_exact_epochs();
+        let mut already_post_validated = false;
         // Distinguish hard physical abort (`abort_mux`: fatal error, active
         // txn, same-SID prefix, unsettled/unscannable state, or post-wait
         // late arrival) from already-stopping/dead nonfatal entries
@@ -1755,7 +1766,9 @@ impl MarsConnection {
                     (false, false)
                 }
                 SmpSettlement::Discard | SmpSettlement::Close => {
-                    if entry.rx_probe_is_unscannable(rx_probe) {
+                    let (pre_unscannable, pre_late) =
+                        entry.rx_unscannable_and_late_since(rx_probe, scanned_epochs);
+                    if pre_unscannable {
                         (true, true)
                     } else {
                         // If a frame landed between the initial scan and
@@ -1764,9 +1777,7 @@ impl MarsConnection {
                         // `scanned_epochs` covers the frame that triggered
                         // `Discard`/`Close` (preventing double invalidation on
                         // class-16 and catching late fatal payload).
-                        let pre_env_fatal = if scanned_epochs
-                            .is_some_and(|obs| entry.has_late_payload_since(obs))
-                        {
+                        let pre_env_fatal = if pre_late {
                             let (f, ep) = entry.unread_has_fatal_error_with_exact_epochs();
                             scanned_epochs = ep;
                             f
@@ -1792,6 +1803,7 @@ impl MarsConnection {
                             let post_rx = entry.probe_rx_payload_direct_into(deferred_sink);
                             let (post_unscannable, post_late) =
                                 entry.rx_unscannable_and_late_since(post_rx, scanned_epochs);
+                            already_post_validated = true;
                             let need_abort = has_txn
                                 || post_rx == Some(Some(true))
                                 || post_unscannable
@@ -1823,54 +1835,171 @@ impl MarsConnection {
                 DeferredCacheAction::RetireWithoutAbort(cached),
                 invalidated_epochs,
             )
-        } else {
-            // If an outgoing `Clean`/`Ended`/`Tail` or clean `Close` entry has
-            // an unscannable held `SmpReadCell`, retain it through unlocked RX
-            // verification BEFORE dropping and sending `FIN` (`Round-25 #6`)!
-            let defer_rx_verify = matches!(**lc, ConnectionLifecycleState::Live { .. })
-                && entry.rx_probe_is_unscannable(rx_probe);
+        } else if already_post_validated {
             (
                 DeferredCacheAction::Drop(vec![DeferredDropEntry {
                     entry,
                     baseline: scanned_epochs,
-                    defer_rx_verify,
+                    defer_rx_verify: false,
+                    disposition: None,
                 }]),
                 invalidated_epochs,
             )
+        } else {
+            // Re-probe outgoing RX directly (`Round-26 #1b`) and evaluate
+            // `(unscannable, late)` atomically under `entry.core` against
+            // `scanned_epochs` (`Round-26 #1`) so a `DATA(16/20) + FIN` landing
+            // before the final check can never exempt `Busy` without
+            // reconciliation, and a stale negative `Some(false)` can never skip
+            // verification of a newly buffered prefix!
+            let final_rx = if rx_probe == Some(Some(true)) {
+                rx_probe
+            } else {
+                entry.probe_rx_payload_direct_into(deferred_sink)
+            };
+            let (unscannable, late) = entry.rx_unscannable_and_late_since(final_rx, scanned_epochs);
+            if final_rx == Some(Some(true)) {
+                let mux = self.publish_unrecoverable_locked(lc);
+                let cached = lock_unpoisoned(&self.session_cache).clear();
+                (
+                    DeferredCacheAction::Retire { entry, cached, mux },
+                    invalidated_epochs,
+                )
+            } else if late {
+                let (late_fatal, ep) = entry.unread_has_fatal_error_with_exact_epochs();
+                scanned_epochs = ep;
+                let has_txn = lock_unpoisoned(&self.txn_state).descriptor() != 0;
+                let unsettled = matches!(
+                    entry.smp_settlement(),
+                    SmpSettlement::Withdrawal
+                        | SmpSettlement::Attention
+                        | SmpSettlement::Unsettleable
+                );
+                if late_fatal || has_txn || unsettled {
+                    let mux = self.publish_unrecoverable_locked(lc);
+                    let cached = lock_unpoisoned(&self.session_cache).clear();
+                    (
+                        DeferredCacheAction::Retire { entry, cached, mux },
+                        invalidated_epochs,
+                    )
+                } else {
+                    lock_unpoisoned(&self.shared_recovery)
+                        .session_state_table
+                        .master_recovery_disabled = true;
+                    lock_unpoisoned(&self.shared_prepared)
+                        .query_metadata_cache
+                        .clear();
+                    lock_unpoisoned(&self.shared_env).mark_uncertain();
+                    invalidated_epochs = entry_sess_ptr.zip(scanned_epochs);
+                    let post_rx = entry.probe_rx_payload_direct_into(deferred_sink);
+                    let (post_unscannable, post_late) =
+                        entry.rx_unscannable_and_late_since(post_rx, scanned_epochs);
+                    if post_rx == Some(Some(true)) || post_late {
+                        let mux = self.publish_unrecoverable_locked(lc);
+                        let cached = lock_unpoisoned(&self.session_cache).clear();
+                        (
+                            DeferredCacheAction::Retire { entry, cached, mux },
+                            invalidated_epochs,
+                        )
+                    } else if matches!(**lc, ConnectionLifecycleState::BrokenIdle { .. })
+                        || self.multiplexer_is_dead_locked()
+                    {
+                        lc.publish_unrecoverable();
+                        let mut cached = lock_unpoisoned(&self.session_cache).clear();
+                        cached.push(entry);
+                        (
+                            DeferredCacheAction::RetireWithoutAbort(cached),
+                            invalidated_epochs,
+                        )
+                    } else {
+                        let defer_rx_verify = matches!(**lc, ConnectionLifecycleState::Live { .. })
+                            && post_unscannable;
+                        (
+                            DeferredCacheAction::Drop(vec![DeferredDropEntry {
+                                entry,
+                                baseline: scanned_epochs,
+                                defer_rx_verify,
+                                disposition: None,
+                            }]),
+                            invalidated_epochs,
+                        )
+                    }
+                }
+            } else {
+                // If an outgoing `Clean`/`Ended`/`Tail` or clean `Close` entry has
+                // an unscannable held `SmpReadCell`, retain it through unlocked RX
+                // verification BEFORE dropping and sending `FIN` (`Round-25 #6`)!
+                let defer_rx_verify =
+                    matches!(**lc, ConnectionLifecycleState::Live { .. }) && unscannable;
+                (
+                    DeferredCacheAction::Drop(vec![DeferredDropEntry {
+                        entry,
+                        baseline: scanned_epochs,
+                        defer_rx_verify,
+                        disposition: None,
+                    }]),
+                    invalidated_epochs,
+                )
+            }
         }
     }
 
     /// Retains an uncached outgoing `Clean`/`Ended`/`Tail` or clean `Close`
-    /// session whose `SmpReadCell` was held (`rx_probe_is_unscannable`) until
-    /// unlocked verification confirms zero same-SID prefix before dropping the
-    /// session and emitting `FIN` (`Round-25 #6`).
+    /// session (and any single attached `DeferredDropDisposition` for a
+    /// capacity-rejected client, `Round-26 #4`) whose `SmpReadCell` was held
+    /// until unlocked verification confirms zero same-SID prefix before
+    /// dropping the session and emitting `FIN` (`Round-25 #6`, `Round-26 #5`).
     fn defer_drop_entry_until_rx_verified(
         &self,
         entry: CachedMarsSession,
         baseline: Option<(u64, u64)>,
+        disposition: Option<DeferredDropDisposition>,
     ) {
         let Some(sess) = entry.smp_session_weak().and_then(|w| w.upgrade()) else {
+            if let Some(d) = disposition
+                && d.disp.clear_rx_verification_if_active(d.verifier_gen)
+            {
+                self.mark_unrecoverable();
+            }
             drop(entry);
             return;
         };
         let Some(mars_arc) = self.self_weak.upgrade() else {
+            if let Some(d) = disposition
+                && d.disp.clear_rx_verification_if_active(d.verifier_gen)
+            {
+                self.mark_unrecoverable();
+            }
             drop(entry);
             return;
         };
         let obs = baseline.unwrap_or_else(|| sess.payload_epochs());
         let cg = sess.checkout_generation();
         let sess_for_cb = Arc::clone(&sess);
-        let entry_slot = Arc::new(Mutex::new(Some(entry)));
-        let entry_for_cb = Arc::clone(&entry_slot);
+        let slot = Arc::new(Mutex::new(Some((entry, disposition))));
+        let slot_for_cb = Arc::clone(&slot);
         if !sess.verify_rx_or_defer(obs, cg, move |outcome| {
-            let entry = lock_unpoisoned(&entry_for_cb).take();
-            if let Some(entry) = entry {
-                mars_arc.resolve_deferred_drop_entry(entry, sess_for_cb, obs, cg, outcome);
+            let taken = lock_unpoisoned(&slot_for_cb).take();
+            if let Some((entry, disposition)) = taken {
+                mars_arc.resolve_deferred_drop_entry(
+                    entry,
+                    sess_for_cb,
+                    obs,
+                    cg,
+                    disposition,
+                    outcome,
+                );
             }
         }) {
-            let entry = lock_unpoisoned(&entry_slot).take();
-            if let Some(entry) = entry {
-                if !sess.mux_terminal_rx_finalized_clean() || sess.has_late_payload_since(obs) {
+            let taken = lock_unpoisoned(&slot).take();
+            if let Some((entry, disposition)) = taken {
+                let need_retire = !sess.mux_terminal_rx_finalized_clean()
+                    || sess.has_late_payload_since(obs)
+                    || disposition.is_some();
+                if let Some(d) = disposition {
+                    let _ = d.disp.clear_rx_verification_if_active(d.verifier_gen);
+                }
+                if need_retire {
                     self.mark_unrecoverable();
                 }
                 drop(entry);
@@ -1882,100 +2011,383 @@ impl MarsConnection {
         &self,
         mut entry: CachedMarsSession,
         sess: Arc<crate::connection::transport::smp::SmpSession>,
-        obs: (u64, u64),
+        mut obs: (u64, u64),
         cg: u64,
+        mut disposition: Option<DeferredDropDisposition>,
         mut outcome: crate::connection::transport::smp::io::DeferredRxOutcome,
     ) {
         use crate::connection::transport::smp::io::DeferredRxOutcome;
 
+        enum DeferredDropStep {
+            Done {
+                entry: Option<CachedMarsSession>,
+                detached: Vec<CachedMarsSession>,
+                abort_mux: Option<Arc<SmpMultiplexer>>,
+                should_notify: bool,
+                retired: bool,
+            },
+            ReDefer {
+                entry: CachedMarsSession,
+                next_obs: (u64, u64),
+                disposition: Option<DeferredDropDisposition>,
+            },
+        }
+
         loop {
-            match outcome {
-                DeferredRxOutcome::ConfirmedRxPrefix => {
-                    // Abort mux BEFORE dropping `entry` so ZERO `FIN` is emitted!
-                    self.mark_unrecoverable();
-                    drop(entry);
-                    return;
-                }
-                DeferredRxOutcome::EpochChanged => {
-                    let mut deferred_hook =
-                        crate::connection::transport::smp::DeferredFailureHook::none();
-                    let action = {
-                        let mut lc = self.lifecycle.lock();
-                        let _ = self.effective_lifecycle_locked(&mut lc);
-                        let (action, _) = self.reconcile_rejected_cached_entry_locked(
-                            &mut lc,
-                            entry,
-                            None,
-                            &mut deferred_hook,
-                        );
-                        action
-                    };
-                    let _ = self.execute_deferred_cache_action(action, deferred_hook);
-                    return;
-                }
-                DeferredRxOutcome::Clean => {
-                    let mut deferred_hook =
-                        crate::connection::transport::smp::DeferredFailureHook::none();
-                    let post_rx = sess.mux_rx_holds_payload_direct_into(&mut deferred_hook);
-                    let (unscannable, late) = sess.rx_unscannable_and_late_since(post_rx, obs);
-                    deferred_hook.fire();
-                    if post_rx == Some(true) {
-                        self.mark_unrecoverable();
-                        drop(entry);
-                        return;
+            let mut deferred_hook = crate::connection::transport::smp::DeferredFailureHook::none();
+            let step = {
+                let mut lc = self.lifecycle.lock();
+                let _ = self.effective_lifecycle_locked(&mut lc);
+                if disposition
+                    .as_ref()
+                    .is_some_and(|d| !d.disp.is_active_rx_verifier(d.verifier_gen))
+                {
+                    DeferredDropStep::Done {
+                        entry: Some(entry),
+                        detached: Vec::new(),
+                        abort_mux: None,
+                        should_notify: false,
+                        retired: false,
                     }
-                    if late {
-                        outcome = DeferredRxOutcome::EpochChanged;
-                        continue;
-                    }
-                    if unscannable {
-                        if let Some(mars_arc) = self.self_weak.upgrade() {
-                            let sess_for_cb = Arc::clone(&sess);
-                            let entry_slot = Arc::new(Mutex::new(Some(entry)));
-                            let entry_for_cb = Arc::clone(&entry_slot);
-                            match sess.try_verify_rx_or_defer_step(obs, cg, move |next_outcome| {
-                                let entry = lock_unpoisoned(&entry_for_cb).take();
-                                if let Some(entry) = entry {
-                                    mars_arc.resolve_deferred_drop_entry(
-                                        entry,
-                                        sess_for_cb,
-                                        obs,
-                                        cg,
-                                        next_outcome,
-                                    );
+                } else {
+                    let immediate_step: Result<
+                        DeferredDropStep,
+                        (CachedMarsSession, Option<DeferredDropDisposition>),
+                    > = match outcome {
+                        DeferredRxOutcome::ConfirmedRxPrefix => {
+                            if let Some(ref d) = disposition
+                                && !d.disp.clear_rx_verification_if_active(d.verifier_gen)
+                            {
+                                Ok(DeferredDropStep::Done {
+                                    entry: Some(entry),
+                                    detached: Vec::new(),
+                                    abort_mux: None,
+                                    should_notify: false,
+                                    retired: false,
+                                })
+                            } else {
+                                let mux = self.publish_unrecoverable_locked(&mut lc);
+                                let cached = self.clear_session_cache_locked();
+                                Ok(DeferredDropStep::Done {
+                                    entry: Some(entry),
+                                    detached: cached,
+                                    abort_mux: Some(mux),
+                                    should_notify: true,
+                                    retired: true,
+                                })
+                            }
+                        }
+                        DeferredRxOutcome::EpochChanged => Err((entry, disposition)),
+                        DeferredRxOutcome::Clean => {
+                            let post_rx = sess.mux_rx_holds_payload_direct_into(&mut deferred_hook);
+                            let (unscannable, late) =
+                                sess.rx_unscannable_and_late_since(post_rx, obs);
+                            if post_rx == Some(true) {
+                                if let Some(ref d) = disposition
+                                    && !d.disp.clear_rx_verification_if_active(d.verifier_gen)
+                                {
+                                    Ok(DeferredDropStep::Done {
+                                        entry: Some(entry),
+                                        detached: Vec::new(),
+                                        abort_mux: None,
+                                        should_notify: false,
+                                        retired: false,
+                                    })
+                                } else {
+                                    let mux = self.publish_unrecoverable_locked(&mut lc);
+                                    let cached = self.clear_session_cache_locked();
+                                    Ok(DeferredDropStep::Done {
+                                        entry: Some(entry),
+                                        detached: cached,
+                                        abort_mux: Some(mux),
+                                        should_notify: true,
+                                        retired: true,
+                                    })
                                 }
-                            }) {
-                                Ok(Some(next_outcome)) => {
-                                    let reclaimed = lock_unpoisoned(&entry_slot).take();
-                                    let Some(reclaimed) = reclaimed else {
-                                        return;
+                            } else if late {
+                                // Scan fresh epoch inside THIS SAME `lifecycle`
+                                // lock without unlocking first (`Round-25 #3`).
+                                Err((entry, disposition))
+                            } else if unscannable {
+                                Ok(DeferredDropStep::ReDefer {
+                                    entry,
+                                    next_obs: obs,
+                                    disposition,
+                                })
+                            } else if let Some(ref d) = disposition {
+                                let mux_dead = self.multiplexer_is_dead_locked();
+                                let mut retired = false;
+                                let should_notify = d.disp.complete_deferred_rx_rearm(
+                                    d.verifier_gen,
+                                    d.mode,
+                                    Some(obs),
+                                    |m| {
+                                        if let ConnectionLifecycleState::Live {
+                                            reset: reset @ ResetPhase::InFlight(_),
+                                            ..
+                                        } = &mut *lc
+                                        {
+                                            if mux_dead {
+                                                *lc = ConnectionLifecycleState::BrokenUnrecoverable;
+                                                retired = true;
+                                            } else {
+                                                *reset = ResetPhase::Armed(m);
+                                            }
+                                        }
+                                    },
+                                );
+                                let (detached, abort_mux) = if retired {
+                                    let mux = self.publish_unrecoverable_locked(&mut lc);
+                                    let cached = self.clear_session_cache_locked();
+                                    (cached, Some(mux))
+                                } else {
+                                    (Vec::new(), None)
+                                };
+                                Ok(DeferredDropStep::Done {
+                                    entry: Some(entry),
+                                    detached,
+                                    abort_mux,
+                                    should_notify,
+                                    retired,
+                                })
+                            } else {
+                                Ok(DeferredDropStep::Done {
+                                    entry: Some(entry),
+                                    detached: Vec::new(),
+                                    abort_mux: None,
+                                    should_notify: false,
+                                    retired: false,
+                                })
+                            }
+                        }
+                    };
+                    match immediate_step {
+                        Ok(done) => done,
+                        Err((entry, disposition)) => {
+                            // Scan fatal/txn FIRST, invalidate nonfatal once at
+                            // exact `cur_obs`, re-scan inside THIS SAME `lifecycle`
+                            // lock if another frame lands during `shared_env`, and
+                            // re-defer on a second empty cell hold (`Round-26 #4/#5`)
+                            // with `FIN` suppressed until resolution!
+                            let mut cur_obs = obs;
+                            loop {
+                                let rx_probe =
+                                    entry.probe_rx_payload_direct_into(&mut deferred_hook);
+                                let (has_fatal, exact_epochs) =
+                                    entry.unread_has_fatal_error_with_exact_epochs();
+                                let has_txn = lock_unpoisoned(&self.txn_state).descriptor() != 0;
+                                let unsettled = matches!(
+                                    entry.smp_settlement(),
+                                    SmpSettlement::Withdrawal
+                                        | SmpSettlement::Attention
+                                        | SmpSettlement::Unsettleable
+                                );
+                                if rx_probe == Some(Some(true)) || has_fatal || has_txn || unsettled
+                                {
+                                    if let Some(ref d) = disposition {
+                                        let _ =
+                                            d.disp.clear_rx_verification_if_active(d.verifier_gen);
+                                    }
+                                    let mux = self.publish_unrecoverable_locked(&mut lc);
+                                    let cached = self.clear_session_cache_locked();
+                                    break DeferredDropStep::Done {
+                                        entry: Some(entry),
+                                        detached: cached,
+                                        abort_mux: Some(mux),
+                                        should_notify: true,
+                                        retired: true,
                                     };
-                                    entry = reclaimed;
-                                    outcome = next_outcome;
+                                }
+                                let new_obs = exact_epochs.unwrap_or(cur_obs);
+                                if new_obs != cur_obs {
+                                    lock_unpoisoned(&self.shared_recovery)
+                                        .session_state_table
+                                        .master_recovery_disabled = true;
+                                    lock_unpoisoned(&self.shared_prepared)
+                                        .query_metadata_cache
+                                        .clear();
+                                    lock_unpoisoned(&self.shared_env).mark_uncertain();
+                                    cur_obs = new_obs;
+                                }
+                                let post_rx =
+                                    entry.probe_rx_payload_direct_into(&mut deferred_hook);
+                                let (post_unscannable, post_late) =
+                                    entry.rx_unscannable_and_late_since(post_rx, Some(cur_obs));
+                                if post_rx == Some(Some(true)) {
+                                    if let Some(ref d) = disposition {
+                                        let _ =
+                                            d.disp.clear_rx_verification_if_active(d.verifier_gen);
+                                    }
+                                    let mux = self.publish_unrecoverable_locked(&mut lc);
+                                    let cached = self.clear_session_cache_locked();
+                                    break DeferredDropStep::Done {
+                                        entry: Some(entry),
+                                        detached: cached,
+                                        abort_mux: Some(mux),
+                                        should_notify: true,
+                                        retired: true,
+                                    };
+                                }
+                                if post_late {
                                     continue;
                                 }
-                                Ok(None) => return,
-                                Err(()) => {
-                                    let entry = lock_unpoisoned(&entry_slot).take();
-                                    if let Some(entry) = entry {
-                                        if !sess.mux_terminal_rx_finalized_clean()
-                                            || sess.has_late_payload_since(obs)
-                                        {
-                                            self.mark_unrecoverable();
-                                        }
-                                        drop(entry);
+                                if matches!(*lc, ConnectionLifecycleState::BrokenIdle { .. })
+                                    || self.multiplexer_is_dead_locked()
+                                {
+                                    if let Some(ref d) = disposition {
+                                        let _ =
+                                            d.disp.clear_rx_verification_if_active(d.verifier_gen);
                                     }
-                                    return;
+                                    lc.publish_unrecoverable();
+                                    let cached = self.clear_session_cache_locked();
+                                    break DeferredDropStep::Done {
+                                        entry: Some(entry),
+                                        detached: cached,
+                                        abort_mux: None,
+                                        should_notify: true,
+                                        retired: true,
+                                    };
                                 }
+                                if post_unscannable {
+                                    break DeferredDropStep::ReDefer {
+                                        entry,
+                                        next_obs: cur_obs,
+                                        disposition,
+                                    };
+                                }
+                                if let Some(ref d) = disposition {
+                                    let mux_dead = self.multiplexer_is_dead_locked();
+                                    let mut retired = false;
+                                    let should_notify = d.disp.complete_deferred_rx_rearm(
+                                        d.verifier_gen,
+                                        d.mode,
+                                        Some(cur_obs),
+                                        |m| {
+                                            if let ConnectionLifecycleState::Live {
+                                                reset: reset @ ResetPhase::InFlight(_),
+                                                ..
+                                            } = &mut *lc
+                                            {
+                                                if mux_dead {
+                                                    *lc =
+                                                        ConnectionLifecycleState::BrokenUnrecoverable;
+                                                    retired = true;
+                                                } else {
+                                                    *reset = ResetPhase::Armed(m);
+                                                }
+                                            }
+                                        },
+                                    );
+                                    let (detached, abort_mux) = if retired {
+                                        let mux = self.publish_unrecoverable_locked(&mut lc);
+                                        let cached = self.clear_session_cache_locked();
+                                        (cached, Some(mux))
+                                    } else {
+                                        (Vec::new(), None)
+                                    };
+                                    break DeferredDropStep::Done {
+                                        entry: Some(entry),
+                                        detached,
+                                        abort_mux,
+                                        should_notify,
+                                        retired,
+                                    };
+                                }
+                                break DeferredDropStep::Done {
+                                    entry: Some(entry),
+                                    detached: Vec::new(),
+                                    abort_mux: None,
+                                    should_notify: false,
+                                    retired: false,
+                                };
                             }
-                        } else {
-                            self.mark_unrecoverable();
-                            drop(entry);
-                            return;
                         }
                     }
+                }
+            };
+            deferred_hook.fire();
+            match step {
+                DeferredDropStep::Done {
+                    entry,
+                    detached,
+                    abort_mux,
+                    should_notify,
+                    retired,
+                } => {
+                    // Abort mux BEFORE dropping `entry` so ZERO `FIN` is emitted!
+                    if let Some(mux) = abort_mux {
+                        mux.abort();
+                    }
+                    drop(detached);
                     drop(entry);
+                    if should_notify || retired {
+                        self.reset_notify.notify_waiters();
+                    }
+                    if retired {
+                        self.idle_notify.notify_waiters();
+                    }
                     return;
+                }
+                DeferredDropStep::ReDefer {
+                    entry: next_entry,
+                    next_obs,
+                    disposition: next_disp,
+                } => {
+                    if let Some(mars_arc) = self.self_weak.upgrade() {
+                        let sess_for_cb = Arc::clone(&sess);
+                        let slot = Arc::new(Mutex::new(Some((next_entry, next_disp))));
+                        let slot_for_cb = Arc::clone(&slot);
+                        match sess.try_verify_rx_or_defer_step(next_obs, cg, move |next_outcome| {
+                            let taken = lock_unpoisoned(&slot_for_cb).take();
+                            if let Some((entry, disposition)) = taken {
+                                mars_arc.resolve_deferred_drop_entry(
+                                    entry,
+                                    sess_for_cb,
+                                    next_obs,
+                                    cg,
+                                    disposition,
+                                    next_outcome,
+                                );
+                            }
+                        }) {
+                            Ok(Some(next_outcome)) => {
+                                let taken = lock_unpoisoned(&slot).take();
+                                let Some((reclaimed_entry, reclaimed_disp)) = taken else {
+                                    return;
+                                };
+                                entry = reclaimed_entry;
+                                disposition = reclaimed_disp;
+                                obs = next_obs;
+                                outcome = next_outcome;
+                                continue;
+                            }
+                            Ok(None) => return,
+                            Err(()) => {
+                                let taken = lock_unpoisoned(&slot).take();
+                                if let Some((reclaimed_entry, reclaimed_disp)) = taken {
+                                    let need_retire = !sess.mux_terminal_rx_finalized_clean()
+                                        || sess.has_late_payload_since(next_obs)
+                                        || reclaimed_disp.is_some();
+                                    if let Some(d) = reclaimed_disp {
+                                        let _ =
+                                            d.disp.clear_rx_verification_if_active(d.verifier_gen);
+                                    }
+                                    if need_retire {
+                                        self.mark_unrecoverable();
+                                    }
+                                    drop(reclaimed_entry);
+                                }
+                                return;
+                            }
+                        }
+                    } else {
+                        if let Some(d) = next_disp {
+                            let _ = d.disp.clear_rx_verification_if_active(d.verifier_gen);
+                        }
+                        self.mark_unrecoverable();
+                        drop(next_entry);
+                        return;
+                    }
                 }
             }
         }
@@ -2017,10 +2429,11 @@ impl MarsConnection {
                     entry,
                     baseline,
                     defer_rx_verify,
+                    disposition,
                 } in entries
                 {
                     if defer_rx_verify {
-                        self.defer_drop_entry_until_rx_verified(entry, baseline);
+                        self.defer_drop_entry_until_rx_verified(entry, baseline, disposition);
                     } else {
                         drop(entry);
                     }
@@ -2215,6 +2628,7 @@ impl MarsConnection {
                                     entry: evicted,
                                     baseline: b_scanned_epochs,
                                     defer_rx_verify: false,
+                                    disposition: None,
                                 }]);
                             }
                             DeferredCacheAction::Drop(entries) => {
@@ -2222,6 +2636,7 @@ impl MarsConnection {
                                     entry: evicted,
                                     baseline: b_scanned_epochs,
                                     defer_rx_verify: false,
+                                    disposition: None,
                                 });
                             }
                             DeferredCacheAction::Retire { cached, .. } => {
@@ -2235,8 +2650,11 @@ impl MarsConnection {
                 }
                 // After `B`'s `shared_env` wait, revalidate ALL outgoing `Drop`
                 // entries (including initially clean evicted `A`!) monotonically
-                // (`io.rx -> atomic core lock`, `Round-24 #3`, `Round-25 #1/#2/#5`)
-                // BEFORE exposing `Done` or unlocking `lifecycle`.
+                // (`io.rx -> atomic core lock`, `Round-24 #3`, `Round-25 #1/#2/#5`,
+                // `Round-26 #2`) BEFORE exposing `Done` or unlocking `lifecycle`:
+                // conclusive prefix or epoch advance is terminal; unchanged
+                // `post_unscannable` marks the outgoing entry for deferred RX
+                // verification before `FIN` without killing healthy siblings.
                 if !late_must_retire
                     && ran_b_shared_env
                     && matches!(*lc, ConnectionLifecycleState::Live { .. })
@@ -2260,14 +2678,11 @@ impl MarsConnection {
                             break;
                         }
                         if post_unscannable {
+                            drop_entry.defer_rx_verify = true;
                             if is_self_b {
-                                drop_entry.defer_rx_verify = true;
                                 late_unscannable = true;
-                            } else {
-                                late_must_retire = true;
-                                break;
                             }
-                        } else if is_self_b {
+                        } else {
                             drop_entry.defer_rx_verify = false;
                         }
                     }
@@ -2339,22 +2754,48 @@ impl MarsConnection {
                     // is set (`Round-20 #5`, `Round-21 #1`). If `B` was already
                     // nonfatally invalidated (`b_scanned_epochs`), also mark
                     // `redefer_evict_epochs` (`Round-25 #1`) so clean unlock
-                    // discards `B` without double-invalidating.
+                    // discards `B` without double-invalidating. If `B` was
+                    // rejected from the cache and already lives in `Drop`,
+                    // attach this single disposition onto `Drop`'s entry
+                    // (`Round-26 #4`) so ONE verifier owns transport drop and
+                    // reset re-arm instead of registering a dual cached verifier.
                     let (mode, verifier_gen) = disp.finish_disposal_deferring_rx(reconciled);
                     if let Some(ep) = b_scanned_epochs {
                         disp.record_redefer_evict_epochs(ep);
                     }
                     if let (Some(sess), Some(obs_epochs)) = (session, reconciled) {
-                        let cg = expected_cg.unwrap_or_else(|| sess.checkout_generation());
-                        self.mark_pending_rx_locked(sess, cg, Arc::clone(disp));
-                        defer_rx_verify = Some((
-                            Arc::clone(disp),
-                            Arc::clone(sess),
-                            obs_epochs,
-                            cg,
-                            verifier_gen,
-                            mode,
-                        ));
+                        let b_ptr = Arc::as_ptr(sess) as usize;
+                        let attached_to_drop =
+                            if let DeferredCacheAction::Drop(ref mut entries) = action {
+                                if let Some(self_entry) = entries.iter_mut().find(|d| {
+                                    d.entry.session_identity().map(|(p, _)| p) == Some(b_ptr)
+                                }) {
+                                    self_entry.baseline = Some(obs_epochs);
+                                    self_entry.defer_rx_verify = true;
+                                    self_entry.disposition = Some(DeferredDropDisposition {
+                                        disp: Arc::clone(disp),
+                                        verifier_gen,
+                                        mode,
+                                    });
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                        if !attached_to_drop {
+                            let cg = expected_cg.unwrap_or_else(|| sess.checkout_generation());
+                            self.mark_pending_rx_locked(sess, cg, Arc::clone(disp));
+                            defer_rx_verify = Some((
+                                Arc::clone(disp),
+                                Arc::clone(sess),
+                                obs_epochs,
+                                cg,
+                                verifier_gen,
+                                mode,
+                            ));
+                        }
                     }
                 } else {
                     let mux_dead = self.multiplexer_is_dead_locked();
@@ -2431,6 +2872,7 @@ impl MarsConnection {
                                     entry: evicted,
                                     baseline: b_scanned_epochs,
                                     defer_rx_verify: false,
+                                    disposition: None,
                                 }]);
                             }
                             DeferredCacheAction::Drop(entries) => {
@@ -2438,6 +2880,7 @@ impl MarsConnection {
                                     entry: evicted,
                                     baseline: b_scanned_epochs,
                                     defer_rx_verify: false,
+                                    disposition: None,
                                 });
                             }
                             DeferredCacheAction::Retire { cached, .. } => {
@@ -2450,25 +2893,29 @@ impl MarsConnection {
                     }
                 }
                 // After `B`'s `shared_env` wait, revalidate ALL outgoing `Drop`
-                // entries (including initially clean evicted `A`!) monotonically
-                // (`io.rx -> atomic core lock`, `Round-24 #3`, `Round-25 #5`)
-                // BEFORE unlocking `lifecycle`.
+                // entries (including initially clean evicted `A` and uncached
+                // dirty raw `B`!) monotonically (`io.rx -> atomic core lock`,
+                // `Round-24 #3`, `Round-25 #5`, `Round-26 #2`) BEFORE unlocking
+                // `lifecycle`: conclusive prefix or epoch advance is terminal;
+                // unchanged `post_unscannable` marks the outgoing entry for
+                // deferred RX verification before `FIN` without killing siblings.
                 if !late_must_retire
                     && ran_b_shared_env
                     && matches!(*lc, ConnectionLifecycleState::Live { .. })
-                    && let DeferredCacheAction::Drop(ref entries) = action
+                    && let DeferredCacheAction::Drop(ref mut entries) = action
                 {
-                    for drop_entry in entries {
+                    for drop_entry in entries.iter_mut() {
                         let post_rx = drop_entry
                             .entry
                             .probe_rx_payload_direct_into(&mut deferred_hook);
                         let (post_unscannable, post_late) = drop_entry
                             .entry
                             .rx_unscannable_and_late_since(post_rx, drop_entry.baseline);
-                        if post_rx == Some(Some(true)) || post_unscannable || post_late {
+                        if post_rx == Some(Some(true)) || post_late {
                             late_must_retire = true;
                             break;
                         }
+                        drop_entry.defer_rx_verify = post_unscannable;
                     }
                 }
                 if late_must_retire {

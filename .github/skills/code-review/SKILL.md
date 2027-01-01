@@ -1176,6 +1176,17 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   `(rx_probe_is_unscannable, has_late_payload_since)` always reads state and epochs under one
   `entry.core` lock; and that uncached outgoing clean entries with an unscannable held cell defer
   drop/verification until unlock before emitting `FIN`.
+- **Fresh outgoing RX probes, single-owner rejected-client verifiers, re-deferred outgoing empty
+  holds, and lock-claimed verifier draining.**
+  Check that rejected/evicted outgoing checks preserve only earlier positive RX probes (re-probing
+  stale negatives directly) and pair them with an atomic `(unscannable, late)` snapshot so
+  `DATA + FIN` reconciles under the same `lifecycle` lock; that unchanged open evictees behind an
+  empty held cell defer verification rather than aborting healthy siblings on both client and raw
+  sweeps; that capacity-rejected clients behind a held cell attach their reset disposition to the
+  single deferred-drop verifier rather than registering a second cached verifier; that retained
+  uncached entries scan fatal/txn first and re-defer on a second empty hold; and that
+  `drain_rx_verifiers_under_lock` claims verifier ownership under the stream cell lock so
+  iterative retry cannot reclaim and downgrade a drained `ConfirmedRxPrefix`.
 - **A configuration knob tested alone hides its interactions.** For each new or changed
   knob, list the other knobs acting on the same response or frame path and look for a
   cross-product test asserting both effects, or a documented exclusion that fails

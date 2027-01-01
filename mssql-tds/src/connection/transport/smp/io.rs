@@ -111,6 +111,7 @@ struct DeferredRxVerifier {
     entry: Arc<SmpSessionEntry>,
     observed_epochs: (u64, u64),
     expected_checkout_gen: u64,
+    claimed: Option<Arc<AtomicBool>>,
     on_resolved: RxVerifierCallback,
 }
 
@@ -468,6 +469,15 @@ impl SmpReadCell {
             std::mem::take(&mut *q)
         };
         for v in verifiers {
+            // Atomically claim ownership under exclusive `SmpIo` lock (`Round-26 #6`)
+            // so `try_verify_rx_or_defer_step`'s retry can never reclaim an
+            // already-drained `ConfirmedRxPrefix` and downgrade it to `EpochChanged`!
+            if v.claimed
+                .as_ref()
+                .is_some_and(|c| c.swap(true, Ordering::AcqRel))
+            {
+                continue;
+            }
             // If this logical session has already been cleanly re-checked-out
             // by a newer generation, never attribute its new traffic to the old
             // verifier (`#1`). Otherwise check monotonically (`io.rx` BEFORE
@@ -492,8 +502,10 @@ impl SmpReadCell {
     /// `Some(outcome)` so the caller loops iteratively with zero stack growth),
     /// or enqueues `on_resolved` for the current holder's `SmpIoGuard::drop`
     /// and returns `None`. If the holder unlocks right between enqueue and the
-    /// `SeqCst` Dekker retry, reclaims the freshly enqueued entry by `token`
-    /// and returns `Some(outcome)` iteratively without synchronous recursion (`#1`).
+    /// `SeqCst` Dekker retry, reclaims the freshly enqueued entry atomically
+    /// under `SmpIo` lock (`Round-26 #6`) ONLY if the holder has not already
+    /// drained and claimed it, returning `Some(outcome)` iteratively without
+    /// synchronous recursion (`#1`).
     pub(crate) fn try_verify_rx_or_defer_step(
         &self,
         entry: Arc<SmpSessionEntry>,
@@ -518,7 +530,6 @@ impl SmpReadCell {
             return Some(outcome);
         }
         let reclaimed = Arc::new(AtomicBool::new(false));
-        let reclaimed_cb = Arc::clone(&reclaimed);
         {
             let mut q = self
                 .pending_rx_verifiers
@@ -528,19 +539,19 @@ impl SmpReadCell {
                 entry: Arc::clone(&entry),
                 observed_epochs,
                 expected_checkout_gen,
-                on_resolved: Box::new(move |outcome| {
-                    if !reclaimed_cb.swap(true, Ordering::AcqRel) {
-                        on_resolved(outcome);
-                    }
-                }),
+                claimed: Some(Arc::clone(&reclaimed)),
+                on_resolved: Box::new(on_resolved),
             });
             self.has_pending_rx_verifiers.store(true, Ordering::SeqCst);
         }
         fence(Ordering::SeqCst);
+        #[cfg(test)]
+        tests::run_before_try_verify_retry();
         if let Some(guard) = self.try_lock_io() {
-            // Reclaim before `drop(guard)` drains `pending_rx_verifiers` so
-            // `drop(guard)` runs any *other* waiters/terminal hooks without
-            // synchronously recursing into our own `on_resolved` callback!
+            // Reclaim strictly under `SmpIo` lock (`Round-26 #6`): if the prior
+            // holder already drained our entry in `drain_rx_verifiers_under_lock`,
+            // `reclaimed` is already `true` so we yield ownership (`None`) and
+            // let the holder deliver its exact captured outcome (`ConfirmedRxPrefix`).
             let ours = !reclaimed.swap(true, Ordering::AcqRel);
             let outcome = ours.then(|| eval(&guard, &entry));
             drop(guard);
@@ -570,6 +581,7 @@ impl SmpReadCell {
                 entry,
                 observed_epochs,
                 expected_checkout_gen,
+                claimed: None,
                 on_resolved: Box::new(on_resolved),
             });
             self.has_pending_rx_verifiers.store(true, Ordering::SeqCst);
@@ -1883,8 +1895,8 @@ pub(crate) fn dispatch_frame(
 #[cfg(test)]
 pub(crate) use tests::{
     set_after_io_guard_unlock, set_before_probe_rx_unlock_for_test,
-    set_before_write_inline_core_lock, set_between_step1_and_unlock,
-    set_inside_publish_terminal_hook,
+    set_before_try_verify_retry_for_test, set_before_write_inline_core_lock,
+    set_between_step1_and_unlock, set_inside_publish_terminal_hook,
 };
 
 #[cfg(test)]
@@ -1914,6 +1926,18 @@ mod tests {
         static BEFORE_PROBE_RX_UNLOCK: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static AFTER_IO_GUARD_UNLOCK: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static INSIDE_PUBLISH_TERMINAL_HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static BEFORE_TRY_VERIFY_RETRY: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn set_before_try_verify_retry_for_test(hook: impl FnOnce() + 'static) {
+        BEFORE_TRY_VERIFY_RETRY.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn run_before_try_verify_retry() {
+        let hook = BEFORE_TRY_VERIFY_RETRY.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     fn set_before_probe_rx_unlock(hook: impl FnOnce() + 'static) {

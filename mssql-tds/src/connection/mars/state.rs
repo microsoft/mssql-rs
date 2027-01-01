@@ -1476,12 +1476,18 @@ impl Drop for ResetCarrierGuard {
                                     // `io.rx` prefix (reusing `rx_probe` with zero double
                                     // probing); otherwise run once-only shared invalidation
                                     // while `InFlight` still holds the reset barrier.
-                                    let rx_unscannable = rx_probe.is_some_and(|probe| {
-                                        session
-                                            .as_deref()
-                                            .is_some_and(|s| s.rx_probe_is_unscannable(probe))
+                                    let rx_unscannable_or_late = rx_probe.is_some_and(|probe| {
+                                        session.as_deref().is_some_and(|s| {
+                                            if let Some(ep) = pre_epochs {
+                                                let (u, l) =
+                                                    s.rx_unscannable_and_late_since(probe, ep);
+                                                u || l
+                                            } else {
+                                                s.rx_probe_is_unscannable(probe)
+                                            }
+                                        })
                                     });
-                                    if rx_unscannable {
+                                    if rx_unscannable_or_late {
                                         self.mars.mark_unrecoverable();
                                         return;
                                     }
