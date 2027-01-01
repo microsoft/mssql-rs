@@ -1273,19 +1273,24 @@ impl NetworkTransport {
         data: &[u8],
         deadline: Option<Instant>,
     ) -> TdsResult<()> {
-        self.send_smp_bounded(data, deadline, deadline, None).await
+        self.send_smp_bounded(data, deadline, deadline, None, true)
+            .await
     }
 
     /// Writes one TDS packet over an `[MC-SMP]` session with separate precommit
-    /// gating (`precommit_deadline`, `cancel`) and postcommit driver stall
+    /// gating (`precommit_deadline`, `cancel`), postcommit driver stall
     /// watchdog (`watchdog_deadline`, strictly `None` for ordinary queries so
-    /// local query timeouts never abort shared physical I/O, `#9`).
+    /// local query timeouts never abort shared physical I/O, `#9`), and
+    /// `postcommit_interrupt` (`false` only under `PacketWriter` so `PacketWriter`
+    /// accounts committed EOM packets; `true` for standalone `send_until`,
+    /// `Round-21 #4`).
     pub(super) async fn send_smp_bounded(
         &mut self,
         data: &[u8],
         precommit_deadline: Option<Instant>,
         watchdog_deadline: Option<Instant>,
         cancel: Option<&crate::core::CancelHandle>,
+        postcommit_interrupt: bool,
     ) -> TdsResult<()> {
         if self.known_dead {
             return Err(crate::error::Error::ConnectionClosed(
@@ -1373,7 +1378,7 @@ impl NetworkTransport {
                     require_drained: message_start,
                     track_stamp_refusal: message_start,
                     watchdog_deadline,
-                    postcommit_interrupt: false,
+                    postcommit_interrupt,
                 },
                 dispatch_gate,
                 |stamp_track| {
@@ -2330,31 +2335,6 @@ impl NetworkTransport {
         true
     }
 
-    /// Scans all inbound `[MC-SMP]` bytes on this session (combining the
-    /// continuous byte-0-aligned `inbound_fatal_scanner` — re-armed at every
-    /// verified token and wire-row-end boundary — with any remaining frames in
-    /// `session.recv_queue`) for any `DONE_SRVERROR` or class-20+ `ERROR`,
-    /// never misframing split continuations or losing prefixes across buffer
-    /// compactions, `ENVCHANGE 18` acknowledgements, or `ATTENTION` sends.
-    fn unframed_smp_message_has_server_error(&self) -> bool {
-        let Some(TransportIo::Smp(smp)) = self.stream.as_ref() else {
-            return false;
-        };
-        if smp.inbound_fatal_scanner.found {
-            return true;
-        }
-        smp.session.inspect_recv_queue(|recv_queue| {
-            let mut scanner = smp.inbound_fatal_scanner.clone();
-            for frame in recv_queue {
-                scanner.feed(frame);
-                if scanner.found || scanner.malformed {
-                    break;
-                }
-            }
-            scanner.found
-        })
-    }
-
     /// Scans this `[MC-SMP]` session's `recv_queue` with the transport's
     /// authoritative `inbound_fatal_scanner` under a single `entry.core` lock,
     /// returning `(found_fatal, exact_epochs)` (`Round-20 #4`).
@@ -2381,12 +2361,24 @@ impl NetworkTransport {
     /// wire-row-end boundaries) and any fatal token retained in an unapplied
     /// `attention_settlement`.
     pub(crate) fn unread_has_fatal_error(&self) -> bool {
-        self.unread_complete_message_has_server_error()
+        self.unread_has_fatal_error_with_exact_epochs().0
+    }
+
+    /// Evaluates [`Self::unread_has_fatal_error`] while capturing the exact
+    /// synchronized `(enqueued, dequeued)` payload epochs under the same
+    /// `entry.core` lock as the `recv_queue` scan (`thread:5116536529`), so
+    /// frames arriving after the scan are never marked as already inspected.
+    pub(crate) fn unread_has_fatal_error_with_exact_epochs(&self) -> (bool, Option<(u64, u64)>) {
+        let buffered_fatal = self.unread_complete_message_has_server_error()
             || self
                 .attention_settlement
                 .as_deref()
-                .is_some_and(settlement_has_fatal_error)
-            || self.unframed_smp_message_has_server_error()
+                .is_some_and(settlement_has_fatal_error);
+        if let Some((queue_fatal, epochs)) = self.scan_smp_queue_with_exact_epochs() {
+            (buffered_fatal || queue_fatal, Some(epochs))
+        } else {
+            (buffered_fatal, None)
+        }
     }
 
     fn retire_for_fatal_error(session: &SmpSession) {

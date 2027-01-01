@@ -1564,6 +1564,17 @@ impl Drop for ResetCarrierGuard {
                                 }
                                 rearmed = false;
                                 if unscannable && let Some(disp) = disp_for_rearm.as_ref() {
+                                    // Fence any already-cached session instance
+                                    // from `MarsSessionCache::pop()` under this
+                                    // same `lifecycle` lock before unlocking
+                                    // (`Round-21 #1`) so a raw `checkout_session`
+                                    // cannot pop it and advance `checkout_generation`
+                                    // ahead of the verifier callback.
+                                    self.mars.mark_pending_rx_locked(
+                                        sess,
+                                        expected_checkout_gen,
+                                        Arc::clone(disp),
+                                    );
                                     defer_rx_verify = Some((
                                         Arc::clone(sess),
                                         effective_obs,
@@ -1695,7 +1706,10 @@ pub(super) fn settle_carrier_guard(client: &mut TdsClient, guard: &mut Option<Re
             match verdict {
                 crate::connection::tds_client::MarsClientCheckin::Clean
                 | crate::connection::tds_client::MarsClientCheckin::Reject => {
-                    guard.release_withdrawn();
+                    // Drop `guard` through normal `ResetCarrierGuard::drop`
+                    // (keeping `release_withdrawn()` strictly for validated
+                    // `EOM | IGNORE` withdrawals, `Round-21 nit`).
+                    drop(guard);
                 }
                 crate::connection::tds_client::MarsClientCheckin::DeferCleanOrphan
                 | crate::connection::tds_client::MarsClientCheckin::Invalidate
@@ -2432,23 +2446,23 @@ impl CachedMarsSession {
             .map(|s| s.sid())
     }
 
-    pub(super) fn payload_epochs(&self) -> Option<(u64, u64)> {
+    pub(super) fn unread_has_fatal_error_with_exact_epochs(&self) -> (bool, Option<(u64, u64)>) {
+        match self {
+            Self::Client(client) => client.transport.as_network().map_or(
+                (false, None),
+                NetworkTransport::unread_has_fatal_error_with_exact_epochs,
+            ),
+            Self::Transport(net) => net.unread_has_fatal_error_with_exact_epochs(),
+        }
+    }
+
+    pub(super) fn session_identity(&self) -> Option<(usize, u64)> {
         let net = match self {
             Self::Client(client) => client.transport.as_network()?,
             Self::Transport(net) => net.as_ref(),
         };
-        net.smp_session_weak()
-            .and_then(|w| w.upgrade())
-            .map(|s| s.payload_epochs())
-    }
-
-    pub(super) fn has_pending_rx_verification(&self) -> bool {
-        match self {
-            Self::Client(client) => client
-                .mars_disposition()
-                .is_some_and(|disp| disp.has_pending_rx_verification()),
-            Self::Transport(_) => false,
-        }
+        let sess = net.smp_session_weak()?.upgrade()?;
+        Some((Arc::as_ptr(&sess) as usize, sess.checkout_generation()))
     }
 }
 
@@ -2475,10 +2489,12 @@ pub(super) enum Admission {
 /// they ran concurrently does not stay split once they idle.
 pub(super) struct MarsSessionCache {
     sessions: Vec<CachedMarsSession>,
-    /// Dispositions with active `rx_verification_pending` keyed by SID so
+    /// Dispositions with active `rx_verification_pending` keyed by exact
+    /// `(Arc::as_ptr(&SmpSession) as usize, checkout_generation)` so
     /// [`Self::pop`] keeps unverified sessions inaccessible even after
-    /// `prepare_for_mars_cache()` detaches `client.mars_state` (`Round-20 #5`).
-    pending_rx: Vec<(u16, Arc<MarsClientDisposition>)>,
+    /// `prepare_for_mars_cache()` detaches `client.mars_state` or on guard
+    /// rollback (`Round-20 #5`, `Round-21 #1`).
+    pending_rx: Vec<(usize, u64, Arc<MarsClientDisposition>)>,
     capacity: usize,
 }
 
@@ -2510,17 +2526,23 @@ impl MarsSessionCache {
         }
     }
 
-    pub(super) fn mark_pending_rx(&mut self, sid: u16, disp: Arc<MarsClientDisposition>) {
-        self.pending_rx
-            .retain(|(s, d)| *s != sid && d.has_pending_rx_verification());
-        self.pending_rx.push((sid, disp));
+    pub(super) fn mark_pending_rx(
+        &mut self,
+        session_ptr: usize,
+        checkout_gen: u64,
+        disp: Arc<MarsClientDisposition>,
+    ) {
+        self.pending_rx.retain(|(p, g, d)| {
+            !(*p == session_ptr && *g == checkout_gen) && d.has_pending_rx_verification()
+        });
+        self.pending_rx.push((session_ptr, checkout_gen, disp));
     }
 
     fn is_pending_rx(&self, cached: &CachedMarsSession) -> bool {
-        cached.sid().is_some_and(|sid| {
+        cached.session_identity().is_some_and(|(ptr, cg)| {
             self.pending_rx
                 .iter()
-                .any(|(s, d)| *s == sid && d.has_pending_rx_verification())
+                .any(|(p, g, d)| *p == ptr && *g == cg && d.has_pending_rx_verification())
         })
     }
 
@@ -2530,7 +2552,7 @@ impl MarsSessionCache {
     /// `NetworkTransport`'s `Drop`).
     pub(super) fn pop(&mut self) -> Option<CachedMarsSession> {
         self.pending_rx
-            .retain(|(_, d)| d.has_pending_rx_verification());
+            .retain(|(_, _, d)| d.has_pending_rx_verification());
         // Keep sessions with pending asynchronous RX verification inaccessible
         // to checkout until their verifier resolves or retires (`Round-20 #5`).
         if let Some(grown) = self

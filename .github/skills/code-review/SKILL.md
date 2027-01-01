@@ -1096,6 +1096,26 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   tests start wall-clock deadlines before spawning worker threads instead of using a controlled
   paused clock. Require deterministic hook- and paused-clock tests plus independent mutant
   falsification for every guard.
+- **Guard rollback after a free-cell check-in must register the same pending-verification cache
+  fence as disposal finishers.**
+  Whenever a session cache hides entries with pending asynchronous RX verification from `pop()`,
+  ask whether the fence is keyed by exact session instance plus checkout generation (not only
+  session ID) and registered under the lifecycle lock at *every* verifier registration site,
+  including reset-guard rollback after an earlier free-cell check-in. Require both
+  held-through-check-in and free-then-held tests asserting fresh-session bypass, bounded reset
+  claim, and idle-wait completion, falsifying the rollback registration independently. Also check
+  rejected-cache reconciliation captures exact scanned epochs under the same session-core lock as
+  its fatal scan (never after waiting on outer shared-environment locks), testing a fatal arrival
+  during shared-environment lock wait and asserting sibling refusal before fallback entry drop.
+  On cache replacement where an admitted session evicts a different cached session, tag reconciled
+  epochs with exact session-instance identity so evicted epochs are never imported into the
+  replacement session, and keep a `Vec` of deferred drops so both the evicted entry and a
+  late-dirty replacement are removed under `lifecycle` and dropped outside it. Also check that
+  disposal finishers prefer the saved authoritative transport fatal scanner over a detached/cleared
+  carrier mirror even when dequeue epochs match, and that standalone `send_until` remains
+  postcommit-interruptible (opting out only under `PacketWriter`), and that busy-cell orphan
+  disposal delegates strictly to the single versioned finisher rather than registering an unversioned
+  callback against pre-reconciliation epochs.
 - **A configuration knob tested alone hides its interactions.** For each new or changed
   knob, list the other knobs acting on the same response or frame path and look for a
   cross-product test asserting both effects, or a documented exclusion that fails

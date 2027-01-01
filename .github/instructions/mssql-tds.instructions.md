@@ -640,6 +640,26 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   finishers, failed initial `FIN` write/flush with 2/4-byte and `FIN` controls, pre-repoll
   already-dead graceful shutdown `Ok`, and controlled paused-clock contention tests (never
   wall-clock deadlines started before thread spawn), falsifying every guard independently.
+- Register pending-verification cache fences under the lifecycle lock keyed by exact session
+  instance and checkout generation at *every* verifier registration site — both disposal finishers
+  and guard rollback after a free-cell check-in — so an unverified cached session can never be
+  popped and have its checkout generation bumped ahead of its deferred verifier callback. *Audit
+  question:* if a clean session is cached with a free stream cell and its reset guard later rolls
+  back on a held cell, does the cache pop filter still fence that exact session instance?
+  *Required test shape:* cross both held-through-check-in and free-then-held guard rollback with
+  a raw mid-unlock cache checkout, asserting fresh-session bypass, one bounded reset claim, and
+  idle-wait completion, falsifying the rollback fence independently. Likewise capture reconciled
+  epochs inside the same session-core lock as rejected-cache fatal scanning (never re-reading
+  epochs after waiting on outer shared-environment locks), so a fatal frame arriving mid-reconcile
+  cannot be marked inspected and wake siblings before fallback entry drop. On cache replacement,
+  tag reconciled epochs with exact session-instance identity (never importing an evicted session's
+  epochs into the replacement) and collect deferred drops in a list so both an evicted entry and a
+  late-dirty replacement are removed under `lifecycle` and dropped outside it. Prefer the saved
+  transport fatal scanner whenever a disposal finisher scans late queue frames (even after an ACK
+  detaches and clears the carrier mirror at matching dequeue epochs), and keep standalone
+  `send_until` postcommit-interruptible while opting out only under `PacketWriter`. Route every
+  busy-cell orphan deferral through the single versioned disposal finisher rather than registering
+  an unversioned pre-finisher callback that can falsely condemn a later reconciled epoch.
   *Audit question:* can a guard release a reset barrier while disposal/invalidation is `InProgress`
   (including during `checkin_client` classification, while waiting on `lifecycle`, or between the
   `phase` check and `Armed` write, or violating the strict `phase` leaf-lock invariant), can

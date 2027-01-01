@@ -1692,7 +1692,7 @@ impl NetworkWriter for NetworkTransport {
         Self: 'async_trait,
     {
         if matches!(self.stream, Some(TransportIo::Smp(_))) {
-            Box::pin(self.send_smp_bounded(data, deadline, deadline, None))
+            Box::pin(self.send_smp_until(data, deadline))
         } else {
             Box::pin(self.send_direct(data))
         }
@@ -1712,7 +1712,13 @@ impl NetworkWriter for NetworkTransport {
         Self: 'async_trait,
     {
         if matches!(self.stream, Some(TransportIo::Smp(_))) {
-            Box::pin(self.send_smp_bounded(data, precommit_deadline, watchdog_deadline, cancel))
+            Box::pin(self.send_smp_bounded(
+                data,
+                precommit_deadline,
+                watchdog_deadline,
+                cancel,
+                false,
+            ))
         } else {
             Box::pin(self.send_direct(data))
         }
