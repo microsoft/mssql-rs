@@ -970,10 +970,11 @@ places a careful pass never examined. Each entry names the spot, not the PR.
 - **A guidance merge can narrow a rule even when every clause survives.** When a change merges,
   nests or moves rules in a skill, instruction or doc, what did each old rule cover, required tests
   included, that the new text no longer does? Check for wording that covers fewer actions, triggers
-  or boundary cases, a condition on a heading now above the rule, an item that left its list without
-  the condition or test oracle the list shared, and examples that became a closed list. Walk a case
-  only the old rule caught through the new text; exact duplicates have none, so ask why they are
-  equivalent and walk a shared one. Matching clauses one by one can miss all four.
+  or boundary cases; a condition on a heading now above the rule; an item that left its list without
+  the condition or test oracle the list shared; and examples that became a closed list. Walk one
+  case per distinct obligation through the new text, plus a case only one old rule caught wherever
+  one exists; for exact duplicates, ask why they are equivalent. Matching clauses one by one can
+  miss all four.
 - **Multiplexed transport settlement, stamp-time admission, cancellation re-entry, and liveness**
   (full rules and required test shapes in
   [`mssql-tds.instructions.md`](../../instructions/mssql-tds.instructions.md)):
