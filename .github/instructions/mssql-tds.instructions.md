@@ -660,6 +660,39 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   `send_until` postcommit-interruptible while opting out only under `PacketWriter`. Route every
   busy-cell orphan deferral through the single versioned disposal finisher rather than registering
   an unversioned pre-finisher callback that can falsely condemn a later reconciled epoch.
+- On every rejected, evicted, or stale-popped cache-entry reconciliation under `lifecycle`,
+  re-scan before waiting on shared environment locks whenever a frame landed between the initial
+  scan and settlement classification (preventing both missed late fatal frames and double
+  environment-version invalidation on a single rejection), and monotonically revalidate that
+  outgoing entry's own stream RX then epochs *after* shared-environment waits before releasing
+  `lifecycle` so late fatal evidence retires before unlock rather than letting siblings proceed
+  until fallback drop. Publish the lock-free multiplexer stop gate and terminal `generation = 0`
+  strictly *before* exposing `Done` or acquiring `session_cache` on every fatal retirement so
+  lock-free `is_dead()` and already-built sibling writes are blocked even while `session_cache` is
+  contended. Exclude pending-verification cached entries from cache eviction/replacement as well as
+  `pop()` (rejecting admission when no non-pending victim exists) and let the entry's own verifier
+  reconcile non-fatal late payloads via its authoritative transport scanner while preserving any
+  deferred reset handoff. *Audit question:* can a frame arriving between scan and settlement or
+  during shared-environment lock wait on an evicted/raw-pushed/stale-popped entry double-invalidate
+  or escape until fallback drop, can holding `session_cache` across fatal disposal expose `Done`
+  before `generation = 0` and the multiplexer stop gate block `is_dead()` and sibling writes, or
+  can full-cache replacement evict a pending-verification entry whose stale callback later aborts a
+  reconciled connection? *Required test shape:* paused-clock deterministic tests retaining the peer
+  stream through all assertions and pausing before fallback drop across replacement eviction, raw
+  push, stale pop, and between-scan-and-settlement injection; fatal disposal with `session_cache`
+  held verifying lock-free `is_dead()` and zero sibling wire bytes before releasing `session_cache`;
+  and full-cache grown check-in against a paused pending-verification entry crossing class-16
+  survival (single invalidation + sibling reuse) against fatal refusal, falsifying each guard.
+- Bound standalone deadline-limited send futures (`send_until` / `send_smp_until`) with exact
+  per-poll `Instant::now() >= deadline` checks before polling inner completion channels and after
+  synchronous inline completions (never `timeout_at`, which polls a ready channel ahead of expiry),
+  preserving already-committed send facts (`smp_response_owed`) and keeping `PacketWriter`'s
+  separate precommit-only accounting path isolated. *Audit question:* can a standalone timed send
+  return `Ok(())` when an inline flush completes past its deadline or when a queued completion is
+  already ready on an expired poll? *Required test shape:* paused-clock late-finishing inline flush
+  and ready-on-expired-poll queued completion (including sub-millisecond expiry) asserting
+  `TimeoutError` and preserved committed-send facts while keeping `PacketWriter` unaffected,
+  falsifying both checks independently.
   *Audit question:* can a guard release a reset barrier while disposal/invalidation is `InProgress`
   (including during `checkin_client` classification, while waiting on `lifecycle`, or between the
   `phase` check and `Armed` write, or violating the strict `phase` leaf-lock invariant), can

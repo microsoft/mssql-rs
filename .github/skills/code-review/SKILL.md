@@ -1116,6 +1116,25 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   postcommit-interruptible (opting out only under `PacketWriter`), and that busy-cell orphan
   disposal delegates strictly to the single versioned finisher rather than registering an unversioned
   callback against pre-reconciliation epochs.
+- **Post-wait outgoing-entry revalidation, terminal stop-gate publication before `Done`, and
+  pending-verification cache-eviction fencing.**
+  When a rejected, evicted, or stale-popped cached session is reconciled under `lifecycle`, ask
+  whether a frame landing between the initial fatal scan and settlement classification triggers a
+  pre-`shared_env` re-scan (preventing missed fatals and double environment-version increments),
+  and whether the outgoing entry revalidates its own stream RX then epochs *after* waiting on
+  shared-environment locks before releasing `lifecycle` (across replacement eviction, raw push, and
+  stale pop, not only same-session rejection). On fatal retirement, ask whether terminal
+  `generation = 0` and the lock-free multiplexer stop gate are published *before* exposing `Done`
+  or waiting on `session_cache` so lock-free `is_dead()` and already-built sibling writes fail
+  immediately even while `session_cache` is held. In session-cache admission, ask whether
+  pending-verification entries are excluded from eviction/replacement as well as `pop()` and
+  whether their own verifier scans cached non-fatal late payloads cleanly while preserving deferred
+  reset handoffs. In growth and cache-replacement tests, require paused time (never live-clock
+  rates), keep the peer stream alive through all assertions, capture checked-out SIDs as
+  `  Option<u16>`, and assert exact cached SIDs and real sibling reuse before fallback drop. Also
+  check that standalone `send_until` futures enforce exact per-poll and post-synchronous-completion
+  `Instant::now() >= deadline` checks (never `timeout_at` over a ready completion channel), while
+  preserving committed-send facts and leaving `PacketWriter`'s separate accounting path untouched.
 - **A configuration knob tested alone hides its interactions.** For each new or changed
   knob, list the other knobs acting on the same response or frame path and look for a
   cross-product test asserting both effects, or a documented exclusion that fails

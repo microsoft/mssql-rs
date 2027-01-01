@@ -1018,13 +1018,17 @@ impl SmpSession {
                         // frames. Under `PacketWriter` (`postcommit_interrupt ==
                         // false`), let `PacketWriter` account the committed EOM
                         // packet first before surfacing cancellation (`Round-20 #2`).
-                        if postcommit_interrupt
-                            && await_write
-                            && cancel.is_some_and(|c| c.cancel_token.is_cancelled())
-                        {
-                            return Err(Error::OperationCancelledError(
-                                "SMP send cancelled while flushing frame".to_string(),
-                            ));
+                        if postcommit_interrupt && await_write {
+                            if cancel.is_some_and(|c| c.cancel_token.is_cancelled()) {
+                                return Err(Error::OperationCancelledError(
+                                    "SMP send cancelled while flushing frame".to_string(),
+                                ));
+                            }
+                            if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                                return Err(Error::TimeoutError(TimeoutErrorType::String(
+                                    "Timed out waiting for SMP frame write completion".to_string(),
+                                )));
+                            }
                         }
                         return Ok(waited_for_peer);
                     }
@@ -1117,6 +1121,15 @@ impl SmpSession {
             waited_for_peer |= promote;
         };
         let Some(done_rx) = done_rx else {
+            // Inline write+flush finished synchronously. On standalone
+            // `send_until` (`postcommit_interrupt = true`), report timeout if
+            // the synchronous flush completed at/after the deadline while
+            // preserving already-recorded committed-send facts (`thread:5116795875`).
+            if postcommit_interrupt && deadline.is_some_and(|dl| Instant::now() >= dl) {
+                return Err(Error::TimeoutError(TimeoutErrorType::String(
+                    "Timed out waiting for SMP frame write completion".to_string(),
+                )));
+            }
             return Ok(waited_for_peer);
         };
 
@@ -1142,19 +1155,52 @@ impl SmpSession {
 
         let await_done = async {
             match deadline {
-                Some(dl) => match tokio::time::timeout_at(dl, done_rx).await {
-                    Ok(Ok(Ok(()))) => Ok(()),
-                    // The frame missed its own deadline, which is what failed it,
-                    // whether this wait or the stall abort the deadline caused
-                    // ended first.
-                    _ if Instant::now() >= dl => {
-                        Err(Error::TimeoutError(TimeoutErrorType::String(
-                            "Timed out waiting for SMP frame write completion".to_string(),
-                        )))
-                    }
-                    Ok(Ok(Err(error))) => Err(error),
-                    Ok(Err(_)) | Err(_) => Err(self.mux.dead_error()),
-                },
+                Some(dl) => {
+                    // Exact per-poll deadline check (`thread:5116795875`): never
+                    // use `timeout_at` here, which polls `done_rx` ahead of the
+                    // timer and can return `Ok(())` when a queued completion is
+                    // already ready on an expired poll or within sub-ms rounding.
+                    let mut done_rx = done_rx;
+                    let sleep = tokio::time::sleep_until(dl);
+                    tokio::pin!(sleep);
+                    std::future::poll_fn(|cx| {
+                        if Instant::now() >= dl {
+                            return Poll::Ready(Err(Error::TimeoutError(
+                                TimeoutErrorType::String(
+                                    "Timed out waiting for SMP frame write completion".to_string(),
+                                ),
+                            )));
+                        }
+                        if let Poll::Ready(res) = std::pin::Pin::new(&mut done_rx).poll(cx) {
+                            return Poll::Ready(match res {
+                                Ok(Ok(())) if Instant::now() >= dl => {
+                                    Err(Error::TimeoutError(TimeoutErrorType::String(
+                                        "Timed out waiting for SMP frame write completion"
+                                            .to_string(),
+                                    )))
+                                }
+                                Ok(Ok(())) => Ok(()),
+                                _ if Instant::now() >= dl => {
+                                    Err(Error::TimeoutError(TimeoutErrorType::String(
+                                        "Timed out waiting for SMP frame write completion"
+                                            .to_string(),
+                                    )))
+                                }
+                                Ok(Err(error)) => Err(error),
+                                Err(_) => Err(self.mux.dead_error()),
+                            });
+                        }
+                        if sleep.as_mut().poll(cx).is_ready() {
+                            return Poll::Ready(Err(Error::TimeoutError(
+                                TimeoutErrorType::String(
+                                    "Timed out waiting for SMP frame write completion".to_string(),
+                                ),
+                            )));
+                        }
+                        Poll::Pending
+                    })
+                    .await
+                }
                 None => match done_rx.await {
                     Ok(res) => res,
                     Err(_) => Err(self.mux.dead_error()),

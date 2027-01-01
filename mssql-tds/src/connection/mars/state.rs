@@ -226,6 +226,17 @@ impl std::ops::DerefMut for LifecycleGuard<'_> {
     }
 }
 
+impl LifecycleGuard<'_> {
+    /// Transitions to `BrokenUnrecoverable` and immediately publishes terminal
+    /// `generation = 0` with `Release` ordering so lock-free observers
+    /// (`MarsConnection::is_dead()`) observe retirement before any subsequent
+    /// `Done` exposure or `session_cache` lock wait (`Round-22 #2`).
+    pub(super) fn publish_unrecoverable(&mut self) {
+        *self.state = ConnectionLifecycleState::BrokenUnrecoverable;
+        self.generation.store(0, Ordering::Release);
+    }
+}
+
 impl Drop for LifecycleGuard<'_> {
     fn drop(&mut self) {
         // Runs before the `state` field releases the mutex.
@@ -278,7 +289,7 @@ impl Drop for ActiveRequestToken {
                         // transition directly to `BrokenUnrecoverable` so
                         // decrementing `active_requests` to 0 cannot allow the
                         // delayed hook to publish `BrokenIdle`.
-                        *lc = ConnectionLifecycleState::BrokenUnrecoverable;
+                        lc.publish_unrecoverable();
                         let detached = self.mars.clear_session_cache_locked();
                         (true, true, detached)
                     } else {
@@ -1170,8 +1181,8 @@ pub(crate) struct ResetCarrierGuard {
     /// disposition so reverse-order `drop(op); drop(client);` runs fatal scan /
     /// once-only invalidation before releasing `ResetPhase::InFlight`.
     pub(super) attached: Mutex<Option<AttachedCarrierClient>>,
-    /// Set by `release_withdrawn()` once clean withdrawal or `settle_carrier_guard`
-    /// has already verified/handled client disposition, so `Drop` re-arms without
+    /// Set by `release_withdrawn()` once clean withdrawal (`EOM | IGNORE`) has
+    /// already verified client disposition, so `Drop` re-arms without
     /// re-running the reverse-drop dirty probe on the withdrawal's own `DONE_ERROR`.
     pub(super) settled_for_rearm: bool,
     pub(super) acknowledged: bool,
@@ -1252,7 +1263,7 @@ impl ResetCarrierGuard {
             } = &mut *lc
             {
                 if self.mars.multiplexer_is_dead_locked() {
-                    *lc = ConnectionLifecycleState::BrokenUnrecoverable;
+                    lc.publish_unrecoverable();
                     (true, self.mars.clear_session_cache_locked())
                 } else {
                     *reset = ResetPhase::Idle;
@@ -1287,8 +1298,7 @@ impl ResetCarrierGuard {
     }
 
     /// Re-arms the reset after the server discarded the carrying message whole
-    /// (`EOM | IGNORE`, `MS-TDS 2.2.3.1.2`) or after `settle_carrier_guard`
-    /// reconciled a confirmed zero-byte refusal.
+    /// (`EOM | IGNORE`, `MS-TDS 2.2.3.1.2`).
     pub(crate) fn release_withdrawn(mut self) {
         if !self.acknowledged {
             self.settled_for_rearm = true;
@@ -1498,7 +1508,7 @@ impl Drop for ResetCarrierGuard {
                     } = &mut *lc
                     {
                         if mux_dead || must_retire {
-                            *lc = ConnectionLifecycleState::BrokenUnrecoverable;
+                            lc.publish_unrecoverable();
                             retired = true;
                             true
                         } else {
@@ -1585,12 +1595,12 @@ impl Drop for ResetCarrierGuard {
                                 }
                             }
                             Some((true, _)) => {
-                                *lc = ConnectionLifecycleState::BrokenUnrecoverable;
+                                lc.publish_unrecoverable();
                                 retired = true;
                                 rearmed = false;
                             }
                             None if confirmed_late => {
-                                *lc = ConnectionLifecycleState::BrokenUnrecoverable;
+                                lc.publish_unrecoverable();
                                 retired = true;
                                 rearmed = false;
                             }
@@ -1598,12 +1608,12 @@ impl Drop for ResetCarrierGuard {
                         }
                     }
                 }
-                // Keep `phase` a strict leaf lock: clear `session_cache` and
-                // publish the lock-free mux stop gate after `with_rearm_allowed`
-                // releases `phase` (still under `lifecycle`).
+                // Keep `phase` a strict leaf lock: publish the lock-free mux
+                // stop gate and terminal generation BEFORE waiting on
+                // `session_cache` (`Round-22 #2`).
                 let (detached, abort_mux) = if retired {
+                    let mux = self.mars.publish_unrecoverable_locked(&mut lc);
                     let cached = self.mars.clear_session_cache_locked();
-                    let mux = self.mars.clone_multiplexer_and_request_abort_locked();
                     (cached, Some(mux))
                 } else {
                     (Vec::new(), None)
@@ -2464,6 +2474,16 @@ impl CachedMarsSession {
         let sess = net.smp_session_weak()?.upgrade()?;
         Some((Arc::as_ptr(&sess) as usize, sess.checkout_generation()))
     }
+
+    pub(super) fn has_late_payload_since(&self, observed: (u64, u64)) -> bool {
+        let net = match self {
+            Self::Client(client) => client.transport.as_network(),
+            Self::Transport(net) => Some(net.as_ref()),
+        };
+        net.and_then(NetworkTransport::smp_session_weak)
+            .and_then(|w| w.upgrade())
+            .is_some_and(|s| s.has_late_payload_since(observed))
+    }
 }
 
 /// How [`MarsSessionCache`] takes in a clean session.
@@ -2582,7 +2602,10 @@ impl MarsSessionCache {
 
     /// How a session holding `growth` is taken in: a grown session replaces a
     /// cached one holding less growth (it stays on a tie), and the least recently
-    /// cached session when the cache is full.
+    /// cached session when the cache is full. Entries with pending asynchronous
+    /// RX verification are fenced from eviction/replacement (`Round-22 #4`) so
+    /// their own verifier reconciles or retires them without colliding with a
+    /// replacement check-in.
     fn admission(&self, growth: u32) -> Admission {
         if self.capacity == 0 {
             return Admission::Reject;
@@ -2593,14 +2616,23 @@ impl MarsSessionCache {
                 .iter()
                 .position(|cached| cached.granted_growth() > 0)
             {
-                return if self.sessions[grown].granted_growth() < growth {
+                return if self.sessions[grown].granted_growth() < growth
+                    && !self.is_pending_rx(&self.sessions[grown])
+                {
                     Admission::Replace(grown)
                 } else {
                     Admission::Reject
                 };
             }
             if self.sessions.len() == self.capacity {
-                return Admission::Replace(0);
+                return match self
+                    .sessions
+                    .iter()
+                    .position(|cached| !self.is_pending_rx(cached))
+                {
+                    Some(victim) => Admission::Replace(victim),
+                    None => Admission::Reject,
+                };
             }
         }
         if self.sessions.len() < self.capacity {
@@ -2692,6 +2724,8 @@ impl MarsSessionCache {
                 rx_probe: Some(rx_probe),
             };
         }
+        self.pending_rx
+            .retain(|(_, _, d)| d.has_pending_rx_verification());
         let admission = self.admission(transport.smp_granted_growth());
         if matches!(admission, Admission::Reject) {
             return CachePushOutcome::Dispose {
@@ -2750,6 +2784,8 @@ impl MarsSessionCache {
                 rx_probe: Some(rx_probe),
             };
         }
+        self.pending_rx
+            .retain(|(_, _, d)| d.has_pending_rx_verification());
         let admission = self.admission(transport.smp_granted_growth());
         if matches!(admission, Admission::Reject) {
             return CachePushOutcome::Dispose {

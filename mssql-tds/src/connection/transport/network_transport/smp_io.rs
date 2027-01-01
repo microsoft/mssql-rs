@@ -1273,8 +1273,58 @@ impl NetworkTransport {
         data: &[u8],
         deadline: Option<Instant>,
     ) -> TdsResult<()> {
-        self.send_smp_bounded(data, deadline, deadline, None, true)
-            .await
+        if self.known_dead {
+            return Err(crate::error::Error::ConnectionClosed(
+                "Cannot send: connection or session is closed or broken".to_string(),
+            ));
+        }
+        if self.attention_outstanding() {
+            self.set_known_dead();
+            return Err(crate::error::Error::ConnectionClosed(
+                "Cannot send: an earlier ATTENTION is still unacknowledged on this SMP session"
+                    .to_string(),
+            ));
+        }
+        let Some(dl) = deadline else {
+            return self.send_smp_bounded(data, None, None, None, true).await;
+        };
+        // Bound the entire standalone `send_until` / `send_smp_until` future
+        // with exact per-poll and post-synchronous-completion expiry checks
+        // (`thread:5116795875`) while keeping committed-send facts recorded by
+        // `send_smp_bounded` and leaving `PacketWriter`'s separate
+        // `send_bounded(..., false)` accounting path untouched.
+        let fut = self.send_smp_bounded(data, Some(dl), Some(dl), None, true);
+        let sleep = tokio::time::sleep_until(dl);
+        tokio::pin!(fut);
+        tokio::pin!(sleep);
+        std::future::poll_fn(|cx| {
+            if Instant::now() >= dl {
+                return std::task::Poll::Ready(Err(crate::error::Error::TimeoutError(
+                    crate::error::TimeoutErrorType::String(
+                        "Timed out waiting for SMP send completion".to_string(),
+                    ),
+                )));
+            }
+            if let std::task::Poll::Ready(res) = fut.as_mut().poll(cx) {
+                return std::task::Poll::Ready(match res {
+                    Ok(()) if Instant::now() >= dl => Err(crate::error::Error::TimeoutError(
+                        crate::error::TimeoutErrorType::String(
+                            "Timed out waiting for SMP send completion".to_string(),
+                        ),
+                    )),
+                    other => other,
+                });
+            }
+            if sleep.as_mut().poll(cx).is_ready() {
+                return std::task::Poll::Ready(Err(crate::error::Error::TimeoutError(
+                    crate::error::TimeoutErrorType::String(
+                        "Timed out waiting for SMP send completion".to_string(),
+                    ),
+                )));
+            }
+            std::task::Poll::Pending
+        })
+        .await
     }
 
     /// Writes one TDS packet over an `[MC-SMP]` session with separate precommit
