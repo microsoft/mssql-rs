@@ -212,37 +212,38 @@ async fn test_476_for_json_surrogate_pair_split_across_rows_is_lossless() {
         "a".repeat(padding),
         "\u{1F600}".repeat(6)
     );
-    let sql = format!(
-        "SELECT * FROM (VALUES (REPLICATE(CAST(N'a' AS nvarchar(max)), {padding}) \
-         + REPLICATE(CAST(N'\u{1F600}' AS nvarchar(max)), 6))) AS t(v) \
-         FOR JSON PATH, WITHOUT_ARRAY_WRAPPER"
+    let sql = |pair: &str| {
+        format!(
+            "SELECT * FROM (VALUES (REPLICATE(CAST(N'a' AS nvarchar(max)), {padding}) \
+             + REPLICATE(CAST(N'{pair}' AS nvarchar(max)), 6))) AS t(v) \
+             FOR JSON PATH, WITHOUT_ARRAY_WRAPPER"
+        )
+    };
+
+    // Precondition: the same document with `bb` (also 2 UTF-16 units) in
+    // place of each emoji shows where the server splits, independent of how
+    // the driver decodes. The first fragment must end between the two units.
+    let control: Vec<_> = client
+        .simple_query_streamed(sql("bb"))
+        .try_collect()
+        .await
+        .expect("stream control fragments");
+    let split_at = match control.first().and_then(|row| row.raw_value(0)) {
+        Some(ColumnValues::String(value)) => value.bytes.len() / 2,
+        _ => 0,
+    };
+    assert!(
+        control.len() > 1 && split_at == 6 + padding + 1,
+        "repro precondition: the first fragment boundary must split the first emoji \
+         (rows={}, first fragment units={split_at})",
+        control.len()
     );
 
     let rows: Vec<_> = client
-        .simple_query_streamed(&sql)
+        .simple_query_streamed(sql("\u{1F600}"))
         .try_collect()
         .await
         .expect("stream FOR JSON fragments");
-
-    let first = rows
-        .first()
-        .and_then(|row| match row.raw_value(0) {
-            Some(ColumnValues::String(value)) => Some(value),
-            _ => None,
-        })
-        .expect("expected an nvarchar FOR JSON fragment");
-    let last_unit = first
-        .bytes
-        .as_chunks::<2>()
-        .0
-        .last()
-        .copied()
-        .map(u16::from_le_bytes);
-    assert!(
-        rows.len() > 1 && matches!(last_unit, Some(0xD800..=0xDBFF)),
-        "repro precondition: first fragment must end with a high surrogate (rows={}, last unit={last_unit:04X?})",
-        rows.len()
-    );
 
     // Positive control: the server's fragments, joined before decoding, form
     // the expected document, so any loss below is per-row decoding.
