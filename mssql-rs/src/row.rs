@@ -820,7 +820,19 @@ pub(crate) struct DriverRowWriter {
     values: Vec<ColumnValues>,
     decoded_strings: Vec<Option<String>>,
     col_count: usize,
+    /// Set for a native FOR JSON / FOR XML result, whose fragments may split
+    /// a surrogate pair.
+    native_fragments: bool,
+    /// High surrogate cut from the end of the previous native fragment.
+    carry: Option<[u8; 2]>,
 }
+
+/// Column names SQL Server gives native FOR JSON / FOR XML output, which it
+/// splits into rows at UTF-16 code-unit (not character) boundaries.
+const NATIVE_FRAGMENT_COLUMNS: [&str; 2] = [
+    "JSON_F52E2B61-18A1-11d1-B105-00805F49916B",
+    "XML_F52E2B61-18A1-11d1-B105-00805F49916B",
+];
 
 impl DriverRowWriter {
     #[cfg(test)]
@@ -830,12 +842,37 @@ impl DriverRowWriter {
 
     pub(crate) fn with_result_index(schema: Arc<RowSchema>, result_index: usize) -> Self {
         let col_count = schema.columns.len();
+        let native_fragments = matches!(
+            schema.columns.as_slice(),
+            [column] if NATIVE_FRAGMENT_COLUMNS.contains(&column.name.as_str())
+        );
         Self {
             schema,
             result_index,
             values: Vec::with_capacity(col_count),
             decoded_strings: Vec::with_capacity(col_count),
             col_count,
+            native_fragments,
+            carry: None,
+        }
+    }
+
+    /// Moves a high surrogate that ends a native fragment to the start of the
+    /// next fragment, so a pair split at the boundary decodes intact. A lone
+    /// high surrogate ending the whole result has no next fragment and is
+    /// dropped instead of decoding to U+FFFD.
+    fn carry_split_surrogate(&mut self, value: &mut SqlString) {
+        if !self.native_fragments || !value.is_utf16() {
+            return;
+        }
+        if let Some(high) = self.carry.take() {
+            value.bytes.splice(0..0, high);
+        }
+        if let ([.., last], []) = value.bytes.as_chunks::<2>()
+            && (0xD800..=0xDBFF).contains(&u16::from_le_bytes(*last))
+        {
+            self.carry = Some(*last);
+            value.bytes.truncate(value.bytes.len() - 2);
         }
     }
 
@@ -897,7 +934,8 @@ impl RowWriter for DriverRowWriter {
     }
 
     fn write_string(&mut self, _col: usize, val: Cow<'_, [u8]>, encoding: EncodingType) {
-        let val = SqlString::new(val.into_owned(), encoding);
+        let mut val = SqlString::new(val.into_owned(), encoding);
+        self.carry_split_surrogate(&mut val);
         let decoded = val.to_utf8_string();
         self.values.push(ColumnValues::String(val));
         self.decoded_strings.push(Some(decoded));
@@ -1402,6 +1440,69 @@ mod tests {
         assert_eq!(first.get::<&[u8], _>("bytes"), Some(&[1, 2, 3][..]));
         assert_eq!(second.get::<&str, _>("text"), Some("next"));
         assert_eq!(second.get::<&[u8], _>("bytes"), Some(&[4, 5][..]));
+    }
+
+    #[test]
+    fn writer_rejoins_surrogate_pairs_split_across_native_fragments() {
+        type Case = (
+            &'static str,
+            &'static [&'static [u16]],
+            &'static [&'static str],
+        );
+        const JSON: &str = "JSON_F52E2B61-18A1-11d1-B105-00805F49916B";
+        const XML: &str = "XML_F52E2B61-18A1-11d1-B105-00805F49916B";
+        const HI: u16 = 0xD83D;
+        const LO: u16 = 0xDE00;
+        let cases: &[Case] = &[
+            (JSON, &[&[0x61, HI], &[LO, 0x62]], &["a", "\u{1F600}b"]),
+            (XML, &[&[0x61, HI], &[LO, 0x62]], &["a", "\u{1F600}b"]),
+            (
+                JSON,
+                &[&[HI], &[LO, HI], &[LO]],
+                &["", "\u{1F600}", "\u{1F600}"],
+            ),
+            (JSON, &[&[0x61, HI], &[0x62]], &["a", "\u{FFFD}b"]),
+            (JSON, &[&[0x61, HI]], &["a"]),
+            (
+                "v",
+                &[&[0x61, HI], &[LO, 0x62]],
+                &["a\u{FFFD}", "\u{FFFD}b"],
+            ),
+        ];
+
+        for &(name, fragments, expected) in cases {
+            let mut writer = DriverRowWriter::new(make_row(&[name], vec![]).schema);
+            let mut rows = Vec::new();
+            for units in fragments {
+                let bytes: Vec<u8> = units.iter().flat_map(|unit| unit.to_le_bytes()).collect();
+                writer.write_string(0, Cow::Owned(bytes), EncodingType::Utf16);
+                rows.push(writer.take_row());
+            }
+
+            let text: Vec<&str> = rows.iter().filter_map(|row| row.get(0usize)).collect();
+            let owned: Vec<String> = rows.iter().filter_map(|row| row.get(0usize)).collect();
+            assert_eq!(text, expected, "{name} {fragments:04X?}");
+            assert_eq!(owned, expected, "{name} {fragments:04X?}");
+            let raw: Vec<u8> = rows
+                .iter()
+                .flat_map(|row| match row.raw_value(0) {
+                    Some(ColumnValues::String(value)) => value.bytes.clone(),
+                    _ => Vec::new(),
+                })
+                .collect();
+            let wire: Vec<u8> = fragments
+                .concat()
+                .iter()
+                .flat_map(|u| u.to_le_bytes())
+                .collect();
+            // Only a high surrogate ending the whole result has no fragment to move to.
+            let trailing = usize::from(writer.carry.is_some()) * 2;
+            assert_eq!(
+                Some(raw.as_slice()),
+                wire.get(..wire.len() - trailing),
+                "{name}: wire bytes"
+            );
+        }
     }
 
     #[test]
