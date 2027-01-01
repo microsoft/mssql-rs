@@ -20,3 +20,8 @@ replace-with = "mssql-rs_Public"
 
 [registry]
 global-credential-providers = ["cargo:token", "cargo:macos-keychain", "cargo:wincred"]
+
+# The feed briefly returned 503 to every request in main build 202035; cargo's
+# default 3 retries ran out within 13 seconds and failed the step.
+[net]
+retry = 10

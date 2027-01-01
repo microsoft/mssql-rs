@@ -177,10 +177,35 @@ function Get-DiskSectorReport {
     }
 }
 
+# SQL Server cannot start on a disk whose physical sector is larger than 4 KB unless
+# stornvme ForcedPhysicalSectorSizeInBytes is set (applied after a reboot), so a job
+# cannot fix this itself. PR builds 202458 and 202459 crashed on agents reporting
+# 8192-byte sectors; passing agents in the same pool reported 4096.
+function Get-LargeSectorCause($disks, $forced) {
+    if ($forced) { return $null }
+    $large = @($disks | Where-Object { [int64]$_.PhysicalSectorSize -gt 4096 })
+    if ($large.Count -eq 0) { return $null }
+    $names = ($large | ForEach-Object { "$($_.FriendlyName) ($($_.PhysicalSectorSize) bytes)" }) -join ', '
+    "Likely cause: physical sector size above 4 KB on $names with stornvme ForcedPhysicalSectorSizeInBytes not set. " +
+        "SQL Server does not start on such disks; the agent image needs ForcedPhysicalSectorSizeInBytes = '* 4095' " +
+        "(takes effect after a reboot). See https://learn.microsoft.com/troubleshoot/sql/database-engine/database-file-operations/troubleshoot-os-4kb-disk-sector-size"
+}
+
+function Write-LargeSectorCause {
+    try {
+        $forced = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\stornvme\Parameters\Device' -ErrorAction SilentlyContinue).ForcedPhysicalSectorSizeInBytes
+        $cause = Get-LargeSectorCause (Get-PhysicalDisk -ErrorAction Stop) $forced
+        if ($cause) { Write-Host "##[warning]$cause" }
+    } catch {
+        Write-Host "Checking disk sector sizes failed: $($_.Exception.Message)"
+    }
+}
+
 # Collects everything needed to explain why SQL Server will not start. Runs only on
 # failure; healthy runs never call it. Output goes to a pipeline artifact plus a
 # short console summary.
 function Invoke-SqlStartupDiagnostics($reason) {
+    Write-LargeSectorCause
     try {
         if (-not $script:SqlDiagnosticsDir) {
             $root = if ($env:BUILD_ARTIFACTSTAGINGDIRECTORY) { $env:BUILD_ARTIFACTSTAGINGDIRECTORY } else { $env:TEMP }

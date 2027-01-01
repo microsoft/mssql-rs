@@ -140,6 +140,11 @@ authenticated forwarding for each populated token. Absent, empty, or unresolved
 Azure `$(...)` token values are omitted, including their providers. No token
 values, lengths, or presence diagnostics are logged.
 
+The Rust distro matrix passes its `docker run` image as
+`DOCKER_CARGO_DISTRO_TEST_IMAGE`. For SLES15 only, the wrapper checks the local
+image after disk pruning and tries a missing image pull at most three times
+(120 seconds per attempt). It reuses cached images and never retries the tests.
+
 PR-only callers must not map feed secrets into their step environments. Shared
 PR/CI callers gate those mappings with
 `${{ if ne(variables['Build.Reason'], 'PullRequest') }}`; Cargo authentication and
@@ -255,8 +260,11 @@ ODBC replacement use the full commit SHA in
 Non-PR pipeline runs fetch the latest upstream `main` instead. The shared script
 uses Azure Pipelines' `BUILD_REASON`: `PullRequest` (or unset for local use) selects
 the pin; other reasons, including manual and scheduled CI, select `main`.
-Both modes check out detached and log HEAD. Invalid or unavailable PR pins fail
-without falling back to main; an unavailable CI main fails without using the pin.
+Both modes check out detached and log HEAD. A failed fetch is retried twice on
+the same ref (15 s apart; set `MSSQL_PYTHON_FETCH_RETRY_DELAY` to change the
+delay) to ride out network blips such as DNS failures. Invalid or unavailable
+PR pins still fail without falling back to main; an unavailable CI main fails
+without using the pin.
 PR-description overrides are not supported.
 
 From the repository root, with Bash and Git installed, reproduce the checkout:
@@ -321,6 +329,8 @@ always cleans up the upstream checkout. Hosted macOS PR jobs build, install,
 and verify the runtime without starting SQL Server. On ACES, the job connects
 to remote SQL Server over the P2S VPN after the smoke check succeeds, runs
 the driver tests, publishes their results, and tears down the VPN connection.
+The main CI VPN signers wait up to 180 minutes for a certificate request to
+cover ACES queueing; the paired SQL hosts stay up for that wait and the tests.
 Native build, packaging, dependency, and import failures remain blocking.
 
 To advance the pin, review the upstream commit comparison, replace the full SHA,
@@ -360,8 +370,11 @@ Every run first prints a collapsed "Disk sector sizes" group: `fsutil fsinfo
 sectorinfo` for C: and each SQL data volume, `Get-PhysicalDisk` sector sizes, and
 the `stornvme` `ForcedPhysicalSectorSizeInBytes` override. SQL Server does not
 start on disks that report sectors larger than 4 KB. The image normally reports
-4 KB, so this report shows whether any agent deployment differs when SQL Server
-crashes at boot (#1133).
+4 KB, but some agent VMs report 8 KB physical sectors, and SQL Server crashed at
+boot on them (PR builds 202458 and 202459; #1133). When SQL Server crashed or
+fails to restart on such a disk with no `ForcedPhysicalSectorSizeInBytes`
+override, the step prints a `Likely cause` warning. A job cannot fix it: the
+override takes effect only after a reboot, so the agent image must set it.
 
 When SQL Server is found already crashed before the step (a Stopped auto-start
 instance with a non-zero exit code), or fails to restart, the script prints a
@@ -643,6 +656,8 @@ and `MAX_PULL_ATTEMPTS` (default 5), bounding each attempt with `run-bounded.sh`
 and pins the pulled image with a stopped `sqlserver-image-hold` container
 (`docker create --pull=never`) so intervening `docker-cargo-run.sh` disk-pressure
 prunes (`docker image prune -af`) cannot delete it before `start` runs.
+If the pin times out, the failure shows the per-command limit and whether a
+Docker server version probe responded within the remaining pull budget.
 `start` charges preflight file/image/network checks, `docker rm`/`docker run
 --pull=never`, liveness checks, and `sqlcmd -b` `SELECT 1` probes against one
 absolute `START_BUDGET_SECONDS` deadline, bounds diagnostics and cleanup via

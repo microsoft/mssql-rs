@@ -4,6 +4,7 @@
 #include "odbc_test_fixture.h"
 
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <future>
@@ -26,6 +27,7 @@ protected:
 
     // Runs `body` to completion on a thread whose whole stack is kStackBytes.
     static void RunOnSmallStack(std::function<void()> body) {
+        std::fprintf(stderr, "Starting ODBC test worker with a %zu-byte stack\n", kStackBytes);
         std::packaged_task<void()> operation(std::move(body));
         auto result = operation.get_future();
         pthread_attr_t attributes;
@@ -114,8 +116,11 @@ TEST_F(SmallStackConnectTest, ConnectAndQueryOnSmallStack) {
         << "Set ODBC_TEST_SERVER or ODBC_TEST_CONNSTR";
 
     RunOnSmallStack([this] {
+        std::fputs("Connecting on the small stack\n", stderr);
         ASSERT_NO_FATAL_FAILURE(Connect());
+        std::fputs("Connected; executing SELECT 1 on the small stack\n", stderr);
         ASSERT_NO_FATAL_FAILURE(ExecDirect("SELECT 1"));
+        std::fputs("Query executed; reading the row on the small stack\n", stderr);
         ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
         SQLINTEGER value = 0;
         SQLLEN length = 0;
@@ -181,10 +186,12 @@ TEST_F(SmallStackConnectTest, RejectedLoginOnSmallStack) {
     RunOnSmallStack([&] {
         SQLHDBC dbc = SQL_NULL_HDBC;
         ASSERT_SQL_OK(SQLAllocHandle(SQL_HANDLE_DBC, env_, &dbc), SQL_HANDLE_ENV, env_);
+        std::fputs("Connecting with an invalid login on the small stack\n", stderr);
         const SQLRETURN rc = SQLDriverConnect(
             dbc, nullptr, const_cast<SQLTCHAR*>(connstr.c_str()),
             static_cast<SQLSMALLINT>(connstr.size()), nullptr, 0, nullptr,
             SQL_DRIVER_NOPROMPT);
+        std::fputs("Login attempt returned; checking diagnostics on the small stack\n", stderr);
         EXPECT_SQL_ERROR(rc);
         EXPECT_SQLSTATE(SQL_HANDLE_DBC, dbc, "28000");
         SQLFreeHandle(SQL_HANDLE_DBC, dbc);

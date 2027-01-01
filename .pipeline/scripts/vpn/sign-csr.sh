@@ -32,7 +32,7 @@
 #
 # Optional env:
 #   CERT_VALIDITY_DAYS   default 1
-#   CSR_WAIT_SECONDS     default 5400; covers ACES queueing and the mac build.
+#   CSR_WAIT_SECONDS     default 10800; covers ACES queueing and the mac build.
 #   ABORT_ARTIFACT_NAME  The macOS job's teardown sentinel. If it appears
 #                        before the CSR, the job failed early; exit cleanly
 #                        instead of holding an agent until the timeout.
@@ -54,7 +54,7 @@ vpn_check_name "${CSR_ARTIFACT_NAME}"
 vpn_check_name "${EXPECTED_CN}"
 
 CERT_VALIDITY_DAYS="${CERT_VALIDITY_DAYS:-1}"
-CSR_WAIT_SECONDS="${CSR_WAIT_SECONDS:-5400}"
+CSR_WAIT_SECONDS="${CSR_WAIT_SECONDS:-10800}"
 # The CSR holds no secret; it only has to survive from the wait step to the
 # sign step of the same job.
 csr_dir="${AGENT_TEMPDIRECTORY}/${CSR_ARTIFACT_NAME}"

@@ -29,7 +29,15 @@ cd /workspace/mssql-py-core
 # Its dependencies are resolved apart from the workspace's, which the build
 # fetched: without this, the --frozen runs fail on any crate the agent's cargo
 # cache does not already hold.
-cargo fetch
+cargo fetch || {
+  status=$?
+  echo "##[warning]cargo fetch failed (exit $status); checking the installed Rust toolchain." >&2
+  export RUSTUP_AUTO_INSTALL=0
+  timeout --kill-after=2s 8s rustup show profile || echo "Could not read the Rustup profile." >&2
+  timeout --kill-after=2s 8s rustup show active-toolchain || echo "Could not identify the active Rust toolchain." >&2
+  timeout --kill-after=2s 8s rustup component list --installed || echo "Could not list installed Rust components." >&2
+  exit "$status"
+}
 cargo llvm-cov clean --workspace
 cargo llvm-cov nextest --frozen --profile ci --no-fail-fast --no-report
 

@@ -41,7 +41,7 @@ parameters:
     type: string
   - name: jobTimeoutMinutes
     type: number
-    default: 240
+    default: 330
   - name: jobCondition
     type: string
     default: succeeded()
@@ -50,7 +50,7 @@ jobs:
   - job: Vpn_Signer_${{ parameters.clientId }}
     displayName: 'VPN signer (${{ parameters.clientId }})'
     condition: ${{ parameters.jobCondition }}
-    # Covers setup, the 90-minute CSR wait, signing and the consumer job.
+    # Covers setup, the 180-minute CSR wait, signing and the consumer job.
     timeoutInMinutes: ${{ parameters.jobTimeoutMinutes }}
     pool:
       name: ${{ parameters.poolName }}

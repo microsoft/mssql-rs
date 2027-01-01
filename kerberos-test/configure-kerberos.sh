@@ -43,21 +43,29 @@ echo "Configuring Kerberos authentication..."
 # confusing `kinit: Client not found` error in the test-run step.
 echo -e "${YELLOW}Creating test user in AD...${NC}"
 USER_READY=false
+# Echo only the last stderr line of a failed samba-tool call, with the
+# password redacted, so a CI failure here names its cause.
+samba_error() {
+    local line
+    line=$(printf '%s\n' "$1" | sed '/^[[:space:]]*$/d' | tail -n 1)
+    printf '%s' "${line//"$TEST_USER_PASSWORD"/[redacted]}"
+}
 for attempt in $(seq 1 10); do
     if docker exec samba-dc samba-tool user list 2>/dev/null | grep -qix testuser; then
         USER_READY=true
         break
     fi
-    if docker exec samba-dc samba-tool user create testuser "$TEST_USER_PASSWORD" \
-        --given-name="Test" --surname="User" 2>/dev/null; then
+    if CREATE_ERR=$(docker exec samba-dc samba-tool user create testuser "$TEST_USER_PASSWORD" \
+        --given-name="Test" --surname="User" 2>&1 >/dev/null); then
         USER_READY=true
         break
     fi
-    echo "  Attempt $attempt/10: testuser not ready yet, retrying in 3s..."
+    echo "  Attempt $attempt/10: testuser not ready yet ($(samba_error "$CREATE_ERR")), retrying in 3s..."
     sleep 3
 done
 if [ "$USER_READY" != true ]; then
     echo "ERROR: Failed to create or verify testuser in AD after 10 attempts"
+    echo "  samba-dc health: $(docker inspect --format='{{.State.Health.Status}}' samba-dc 2>&1)"
     exit 1
 fi
 echo -e "${GREEN}✓ Test user ready${NC}"

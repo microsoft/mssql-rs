@@ -59,3 +59,14 @@ if (Test-Path $targetNodeExe) {
 Write-Host "========================================" -ForegroundColor Cyan
 Write-Host "NODE.JS SETUP COMPLETE" -ForegroundColor Cyan
 Write-Host "========================================" -ForegroundColor Cyan
+
+# The Azure task wrapper runs this same check after the script. It once threw
+# "Value cannot be null" here although Node was installed (PR build 201998);
+# record whether this session can already answer it.
+try {
+    $probe = Test-Path -LiteralPath variable:\LASTEXITCODE
+    Write-Host "Wrapper probe: PowerShell $($PSVersionTable.PSVersion) ($($PSVersionTable.PSEdition)); LASTEXITCODE variable present=$probe"
+} catch {
+    Write-Host "Wrapper probe failed: PowerShell $($PSVersionTable.PSVersion) ($($PSVersionTable.PSEdition)); $($_.Exception.GetType().FullName): $($_.Exception.Message)"
+    Write-Host "Variable drives: $((Get-PSDrive -PSProvider Variable -ErrorAction SilentlyContinue | ForEach-Object Name) -join ',')"
+}

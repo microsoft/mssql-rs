@@ -160,7 +160,14 @@ pull_image() {
       fi
       if [ "$rc" -eq 124 ]; then
         bounded_rm "$SQL_IMAGE_HOLD_CONTAINER"
-        echo "##[error]Pinning $SQL_IMAGE via docker create timed out after $(elapsed)s (budget ${PULL_BUDGET_SECONDS}s)"
+        echo "##[error]Pinning $SQL_IMAGE via docker create hit its ${pin_timeout}s timeout ($(elapsed)s elapsed of ${PULL_BUDGET_SECONDS}s pull budget)"
+        left=$(remaining_seconds "$deadline")
+        if [ "$left" -gt 0 ]; then
+          rc=0
+          run_bounded "$(min_int "$left" "$DOCKER_OP_TIMEOUT_SECONDS")" \
+            docker version --format '{{.Server.Version}}' >/dev/null 2>&1 || rc=$?
+          echo "Docker server version probe after pin timeout: exit $rc (0=responded, 124=timed out)."
+        fi
         return 1
       fi
       echo "##[warning]Pinning $SQL_IMAGE via docker create failed with exit $rc (attempt $attempt/$MAX_PULL_ATTEMPTS, $(elapsed)s elapsed)"

@@ -217,6 +217,7 @@ steps:
 
   - task: UsePythonVersion@0
     displayName: 'Use Python ${{ parameters.pythonVersions[0] }} to build abi3 wheel'
+    retryCountOnTaskFailure: 2
     inputs:
       versionSpec: '${{ parameters.pythonVersions[0] }}'
       architecture: '${{ parameters.architecture }}'

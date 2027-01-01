@@ -414,9 +414,17 @@ steps:
       artifactName: CoberturaCoverageOdbcE2E_Linux_$(coverageAttempt.value)
 
 - script: |
-    if [ -f "$(Build.SourcesDirectory)/tdslib-nextest.tar.zst" ]; then
-      cp $(Build.SourcesDirectory)/tdslib-nextest.tar.zst $(Build.ArtifactStagingDirectory)/
+    archive=tdslib-nextest.tar.zst
+    if [ -f "$(Build.SourcesDirectory)/$archive" ]; then
+      echo "Nextest archive found; staging for the build drop."
+      if cp "$(Build.SourcesDirectory)/$archive" "$(Build.ArtifactStagingDirectory)/"; then
+        echo "Nextest archive staged."
+      else
+        echo "Copying the nextest archive to artifact staging failed (exit $?)."
+      fi
       echo "##vso[task.setvariable variable=ARCHIVE_NAME;isOutput=false]tdslib-nextest.tar.zst"
+    else
+      echo "Nextest archive missing before artifact staging; downstream distro tests may not find the build drop."
     fi
   displayName: Copy nextest archive
   condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))

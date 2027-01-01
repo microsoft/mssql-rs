@@ -33,6 +33,7 @@ class PinnedCheckout(unittest.TestCase):
             "BUILD_REASON": "PullRequest",
             "SYSTEM_PULLREQUEST_PULLREQUESTID": "123",
             "MSSQL_PYTHON_BRANCH": "main",
+            "MSSQL_PYTHON_FETCH_RETRY_DELAY": "0",
         }
         self.git(self.root, "config", "--global",
                  f"url.{self.remote.as_uri()}.insteadOf",
@@ -63,8 +64,11 @@ class PinnedCheckout(unittest.TestCase):
         return self.git(self.remote, "rev-parse", "HEAD")
 
     def checkout(self, destination="checkout"):
+        # Prepend inside bash: Git Bash puts its own bin directories ahead of
+        # an inherited PATH.
         return subprocess.run(
-            ["bash", ".pipeline/scripts/clone-mssql-python.sh"],
+            ["bash", "-c",
+             'PATH="$PWD/bin:$PATH" exec bash .pipeline/scripts/clone-mssql-python.sh'],
             cwd=self.root,
             env={**self.env, "MSSQL_PYTHON_CLONE_DIR": destination},
             capture_output=True, text=True,
@@ -155,6 +159,55 @@ class PinnedCheckout(unittest.TestCase):
         result = self.checkout()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Cannot fetch mssql-python pin", result.stderr)
+        self.assertEqual(result.stdout.count("fetch attempt"), 2)
+        self.assertFalse((self.root / "checkout" / "content.txt").exists())
+
+    def flaky_fetch(self, failures):
+        """Put a git on PATH whose first fetches fail like a DNS outage."""
+        real_git = subprocess.run(
+            ["bash", "-c", "command -v git"], env=self.env,
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        count = self.root / "fetch-failures"
+        fake = bin_dir / "git"
+        fake.write_text(
+            "#!/bin/bash\n"
+            'for arg in "$@"; do\n'
+            '  if [ "$arg" = fetch ]; then\n'
+            f'    n=$(cat "{count.as_posix()}" 2>/dev/null || echo 0)\n'
+            f'    if [ "$n" -lt {failures} ]; then\n'
+            f'      echo $((n + 1)) > "{count.as_posix()}"\n'
+            "      echo \"fatal: unable to access: Could not resolve host: github.com\" >&2\n"
+            "      exit 128\n"
+            "    fi\n"
+            "  fi\n"
+            "done\n"
+            f'exec "{real_git}" "$@"\n',
+            encoding="utf-8", newline="\n",
+        )
+        fake.chmod(0o755)
+        return count
+
+    def test_transient_fetch_failure_is_retried_on_the_same_pin(self):
+        count = self.flaky_fetch(failures=2)
+        self.assert_pinned_after_retries("checkout")
+        self.assertEqual(count.read_text().strip(), "2")
+
+    def assert_pinned_after_retries(self, destination):
+        result = self.checkout(destination)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.git(self.root / destination, "rev-parse", "HEAD"), self.pin)
+        self.assertIn("fetch attempt 2 of 3 failed", result.stdout)
+        self.assertNotIn("##[error]", result.stdout + result.stderr)
+
+    def test_fetch_gives_up_after_three_attempts(self):
+        count = self.flaky_fetch(failures=3)
+        result = self.checkout()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("after 3 attempts; no branch fallback", result.stderr)
+        self.assertEqual(count.read_text().strip(), "3")
         self.assertFalse((self.root / "checkout" / "content.txt").exists())
 
     def test_local_checkout_defaults_to_pin(self):

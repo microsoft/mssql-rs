@@ -750,6 +750,10 @@ class ConfigureMacosDnsTests(unittest.TestCase):
         eof_reached = False
         stdout = ""
         stderr = ""
+        rc = None
+        alive_after = None
+        wait_error = None
+        capture_note = ""
         try:
             deadline = time.monotonic() + 30
             while not verifier_pid_file.exists() and time.monotonic() < deadline:
@@ -768,20 +772,39 @@ class ConfigureMacosDnsTests(unittest.TestCase):
                 check=True,
                 timeout=10,
             )
-            rc = proc.wait(timeout=15)
-            alive_after = _is_pid_alive(verifier_pid)
             try:
-                stdout, stderr = proc.communicate(timeout=3)
-                eof_reached = True
-            except subprocess.TimeoutExpired:
-                eof_reached = False
+                rc = proc.wait(timeout=15)
+            except subprocess.TimeoutExpired as exc:
+                wait_error = exc
+            else:
+                alive_after = _is_pid_alive(verifier_pid)
+                try:
+                    stdout, stderr = proc.communicate(timeout=3)
+                    eof_reached = True
+                except subprocess.TimeoutExpired:
+                    eof_reached = False
         finally:
-            if verifier_pid is not None and _is_pid_alive(verifier_pid):
+            verifier_alive = verifier_pid is not None and _is_pid_alive(verifier_pid)
+            if verifier_pid is not None and verifier_alive:
                 _force_kill_pid(verifier_pid)
             if proc.poll() is None:
                 proc.kill()
             if not eof_reached:
-                stdout, stderr = proc.communicate(timeout=10)
+                try:
+                    stdout, stderr = proc.communicate(timeout=10)
+                except subprocess.TimeoutExpired as exc:
+                    if wait_error is None:
+                        raise
+                    capture_note = "\nOutput pipes still open after cleanup; output is partial."
+                    stdout = (exc.stdout or b"").decode(errors="replace")
+                    stderr = (exc.stderr or b"").decode(errors="replace")
+
+        if wait_error is not None:
+            raise self.failureException(
+                f"Shell did not exit after SIG{sig_name}; verifier alive before cleanup: "
+                f"{verifier_alive}; DNS writes: {self.setdns_calls()!r}{capture_note}\n"
+                f"stdout:\n{stdout}\nstderr:\n{stderr}"
+            ) from wait_error
 
         self.assertEqual(rc, expected_exit, stdout + stderr)
         self.assertFalse(

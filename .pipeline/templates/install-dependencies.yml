@@ -110,13 +110,20 @@ steps:
 
   - ${{ if eq(parameters.enableJsDeps, true) }}:
     - script: |
-        # Install fnm (Fast Node Manager)
-        curl -fsSL https://fnm.vercel.app/install | bash
+        set -euo pipefail
+        # A DNS failure in build 204170 left fnm missing but this step green.
+        installer="$(mktemp "${TMPDIR:-/tmp}/fnm-install.XXXXXX")"
+        trap 'rm -f -- "$installer"' EXIT
+        # curl can discard a partial download on retry only when it owns the output file.
+        curl -fsSL --retry 2 --retry-all-errors --connect-timeout 10 --max-time 30 \
+          --retry-max-time 60 --output "$installer" https://fnm.vercel.app/install
+        bash "$installer"
         # This is a workaround for the fact that the PATH variable is not updated in the same shell.
         echo "##vso[task.setvariable variable=PATH;isOutput=false]$HOME/.local/share/fnm:$PATH"
         export FNM_PATH="$HOME/.local/share/fnm"
         export PATH="$FNM_PATH:$PATH"
-        eval "`fnm env`"
+        fnm_env="$(fnm env --shell bash)"
+        eval "$fnm_env"
         # Install Node.js 20
         fnm install 20
         fnm use 20

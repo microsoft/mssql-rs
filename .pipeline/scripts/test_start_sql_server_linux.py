@@ -454,6 +454,10 @@ case "$cmd" in
     ;;
   create)
     n=$(next_count create)
+    if [ "${MOCK_CREATE_TIMEOUT_ADVANCE:-0}" -gt 0 ]; then
+      advance_clock "$MOCK_CREATE_TIMEOUT_ADVANCE"
+      exit 124
+    fi
     cname=""
     pull_policy=""
     args=("$@")
@@ -484,6 +488,14 @@ case "$cmd" in
     img="${args[$((${#args[@]} - 1))]}"
     [ -n "$cname" ] && echo "$img" > "$state/containers/$cname"
     echo "mock-created-$cname"
+    exit 0
+    ;;
+  version)
+    if [ "${MOCK_VERSION_TIMEOUT_ADVANCE:-0}" -gt 0 ]; then
+      advance_clock "$MOCK_VERSION_TIMEOUT_ADVANCE"
+      sleep 30
+    fi
+    echo "28.1.0"
     exit 0
     ;;
   image)
@@ -809,8 +821,36 @@ class StartSqlServerLinuxScriptTests(unittest.TestCase):
             calls,
         )
         self.assertIn("attempt 1/5", res.stdout)
+        self.assertFalse(any(call[0] == "version" for call in calls))
         self.assertTrue((self.state / "image_present").exists())
         self.assertTrue((self.state / "containers" / "sqlserver-image-hold").exists())
+
+    def test_pull_pin_timeout_logs_docker_daemon_response_without_retrying(self) -> None:
+        for create, version, expected in (("3", "0", 0), ("3", "3", 124), ("59", "1", 124), ("60", "0", None)):
+            with self.subTest(create_seconds=create, probe_exit=expected):
+                (self.state / "calls.bin").unlink(missing_ok=True)
+                self._enable_mock_clock()
+                res = self._run_bash(
+                    "bash scripts/start-sql-server-linux.sh pull",
+                    extra_env={
+                        "MOCK_CREATE_TIMEOUT_ADVANCE": create,
+                        "MOCK_VERSION_TIMEOUT_ADVANCE": version,
+                        "DOCKER_OP_TIMEOUT_SECONDS": "3",
+                        "PULL_BUDGET_SECONDS": "60",
+                    },
+                    timeout=20,
+                )
+                self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                self.assertIn("docker create hit its 3s timeout", res.stdout)
+                calls = self._docker_calls()
+                probes = [call for call in calls if call[0] == "version"]
+                if expected is None:
+                    self.assertEqual(probes, [])
+                    self.assertNotIn("Docker server version probe", res.stdout)
+                else:
+                    self.assertEqual(probes, [["version", "--format", "{{.Server.Version}}"]])
+                    self.assertIn(f"Docker server version probe after pin timeout: exit {expected}", res.stdout)
+                self.assertEqual(sum(call[0] == "create" for call in calls), 1)
 
     def test_pull_retries_when_concurrent_prune_races_before_docker_create(self) -> None:
         res = self._run_bash(
