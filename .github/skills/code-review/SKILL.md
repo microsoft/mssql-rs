@@ -966,7 +966,8 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   the field `optional`, which reads as discretionary. When a rule lists multiple triggers joined
   by `or`, check that each obligation binds only to its matching trigger rather than forcing
   single-purpose skills or instructions to satisfy unrelated clauses; test the wording against
-  an existing single-purpose skill or instruction.
+  an existing single-purpose skill or instruction. When a rule requires evidence, try it on the
+  simplest valid input, such as exact duplicates or an empty list: can that input supply it?
 - **A guidance merge can narrow a rule even when every clause survives.** When a change merges,
   nests or moves rules in a skill, instruction or doc, what did each old rule cover, required tests
   included, that the new text no longer does? Check for wording that covers fewer actions, triggers
