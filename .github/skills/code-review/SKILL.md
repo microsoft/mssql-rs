@@ -1165,6 +1165,17 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   shutdown error; and that any pre-collected inconclusive (`Some(None)`) RX probe is
   retried via the direct non-I/O probe under `lifecycle` so `task_wanted` on a free cell never
   falsely retires dirty raw check-ins or evictions.
+- **Exact-participant `Drop` baselines, single-lock re-deferred scans, typed `DeferredRxOutcome`,
+  atomic `(unscannable, late)` core snapshots, and deferred drop before `FIN`.**
+  Check that a replacement's `Drop` sweep never upgrades the replacement's own empty cell hold to
+  terminal (keeping cached dirty-but-empty-held `B` fenced via `redefer_evict_epochs`) and updates
+  any matching capacity-rejected `B` entry's baseline to its latest scanned epoch; that a
+  re-deferred clean retry scans fresh epochs inside the *same* `lifecycle` lock without unlocking;
+  that deferred verifier outcomes distinguish `ConfirmedRxPrefix` from `EpochChanged` so confirmed
+  prefixes retire immediately even across a second cell hold without charging an empty queue; that
+  `(rx_probe_is_unscannable, has_late_payload_since)` always reads state and epochs under one
+  `entry.core` lock; and that uncached outgoing clean entries with an unscannable held cell defer
+  drop/verification until unlock before emitting `FIN`.
 - **A configuration knob tested alone hides its interactions.** For each new or changed
   knob, list the other knobs acting on the same response or frame path and look for a
   cross-product test asserting both effects, or a documented exclusion that fails

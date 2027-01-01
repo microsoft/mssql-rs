@@ -1593,10 +1593,13 @@ impl Drop for ResetCarrierGuard {
                         disp.maybe_pause_between_rearm_tiers_for_test();
                     }
                     let still_owned = sess.checkout_generation() == expected_checkout_gen;
-                    let late_payload = still_owned && sess.has_late_payload_since(effective_obs);
+                    let (rx_unscannable, late_payload) = if still_owned {
+                        sess.rx_unscannable_and_late_since(late_rx, effective_obs)
+                    } else {
+                        (false, false)
+                    };
                     let confirmed_late = still_owned && (late_payload || late_rx == Some(true));
-                    let unscannable =
-                        still_owned && !confirmed_late && sess.rx_probe_is_unscannable(late_rx);
+                    let unscannable = still_owned && !confirmed_late && rx_unscannable;
                     if confirmed_late || unscannable {
                         match disp_for_rearm.as_deref().and_then(|disp| {
                             disp.rollback_rearm_to_deferred(self.mode, unscannable)
@@ -1678,8 +1681,8 @@ impl Drop for ResetCarrierGuard {
                     verifier_gen,
                     mode: Some(self.mode),
                 };
-                if !sess.verify_rx_or_defer(obs_epochs, expected_checkout_gen, move |dirty| {
-                    mars_arc.resolve_inconclusive_rearm_rx(&ctx, dirty);
+                if !sess.verify_rx_or_defer(obs_epochs, expected_checkout_gen, move |outcome| {
+                    mars_arc.resolve_inconclusive_rearm_rx(&ctx, outcome);
                 }) && disp.clear_rx_verification_if_active(verifier_gen)
                     && (!sess.mux_terminal_rx_finalized_clean()
                         || sess.has_late_payload_since(obs_epochs))
@@ -2528,14 +2531,38 @@ impl CachedMarsSession {
         Some((Arc::as_ptr(&sess) as usize, sess.checkout_generation()))
     }
 
-    pub(super) fn has_late_payload_since(&self, observed: (u64, u64)) -> bool {
+    pub(super) fn smp_session_weak(
+        &self,
+    ) -> Option<std::sync::Weak<crate::connection::transport::smp::SmpSession>> {
         let net = match self {
-            Self::Client(client) => client.transport.as_network(),
-            Self::Transport(net) => Some(net.as_ref()),
+            Self::Client(client) => client.transport.as_network()?,
+            Self::Transport(net) => net.as_ref(),
         };
-        net.and_then(NetworkTransport::smp_session_weak)
+        net.smp_session_weak()
+    }
+
+    pub(super) fn has_late_payload_since(&self, observed: (u64, u64)) -> bool {
+        self.smp_session_weak()
             .and_then(|w| w.upgrade())
             .is_some_and(|s| s.has_late_payload_since(observed))
+    }
+
+    /// Atomically evaluates `(rx_probe_is_unscannable, has_late_payload_since)`
+    /// under a single `entry.core` lock (`Round-25 #5`).
+    pub(super) fn rx_unscannable_and_late_since(
+        &self,
+        rx_probe: Option<Option<bool>>,
+        observed: Option<(u64, u64)>,
+    ) -> (bool, bool) {
+        let Some(sess) = self.smp_session_weak().and_then(|w| w.upgrade()) else {
+            return (false, false);
+        };
+        match (rx_probe, observed) {
+            (Some(probe), Some(obs)) => sess.rx_unscannable_and_late_since(probe, obs),
+            (Some(probe), None) => (sess.rx_probe_is_unscannable(probe), false),
+            (None, Some(obs)) => (false, sess.has_late_payload_since(obs)),
+            (None, None) => (false, false),
+        }
     }
 }
 

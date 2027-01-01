@@ -791,8 +791,8 @@ impl SmpSession {
         &self,
         observed_epochs: (u64, u64),
         expected_checkout_gen: u64,
-        on_resolved: impl FnOnce(bool) + Send + 'static,
-    ) -> Result<Option<bool>, ()> {
+        on_resolved: impl FnOnce(super::io::DeferredRxOutcome) + Send + 'static,
+    ) -> Result<Option<super::io::DeferredRxOutcome>, ()> {
         let Some(cell) = self.mux.io.upgrade() else {
             return Err(());
         };
@@ -813,7 +813,7 @@ impl SmpSession {
         &self,
         observed_epochs: (u64, u64),
         expected_checkout_gen: u64,
-        on_resolved: impl FnOnce(bool) + Send + 'static,
+        on_resolved: impl FnOnce(super::io::DeferredRxOutcome) + Send + 'static,
     ) -> bool {
         let Some(cell) = self.mux.io.upgrade() else {
             return false;
@@ -825,6 +825,36 @@ impl SmpSession {
             on_resolved,
         );
         true
+    }
+
+    /// Atomically evaluates `(rx_probe_is_unscannable, has_late_payload_since)`
+    /// under a single `entry.core` lock (`Round-25 #5`) so a `DATA + FIN`
+    /// arriving between an epoch read and a `FinReceived` state read can never
+    /// exempt `probe == None` while reusing a stale `late == false`.
+    pub(crate) fn rx_unscannable_and_late_since(
+        &self,
+        probe: Option<bool>,
+        observed: (u64, u64),
+    ) -> (bool, bool) {
+        #[cfg(test)]
+        if probe.is_none() {
+            self.entry.run_before_state_lock();
+        }
+        let core = self
+            .entry
+            .core
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let late = self.entry.payload_epochs() != observed;
+        let unscannable = match probe {
+            Some(true) => true,
+            Some(false) => false,
+            None => {
+                core.state() != SmpSessionState::FinReceived
+                    && !self.mux.shared.terminal_rx_finalized_clean()
+            }
+        };
+        (unscannable, late)
     }
 
     /// Evaluates whether an already-collected [`Self::mux_rx_holds_payload`]

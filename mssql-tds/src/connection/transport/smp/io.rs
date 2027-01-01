@@ -94,7 +94,18 @@ pub(crate) struct SmpReadCell {
     before_stamp_cmd_core_lock: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
-type RxVerifierCallback = Box<dyn FnOnce(bool) + Send>;
+/// Outcome reported by [`SmpReadCell::verify_rx_or_defer`] /
+/// [`SmpReadCell::try_verify_rx_or_defer_step`] preserving whether a positive
+/// same-SID prefix was confirmed in `io.rx` separately from a queued epoch
+/// change (`Round-25 #4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeferredRxOutcome {
+    Clean,
+    EpochChanged,
+    ConfirmedRxPrefix,
+}
+
+type RxVerifierCallback = Box<dyn FnOnce(DeferredRxOutcome) + Send>;
 
 struct DeferredRxVerifier {
     entry: Arc<SmpSessionEntry>,
@@ -111,7 +122,7 @@ struct DeferredRxVerifier {
 #[must_use]
 pub(crate) struct DeferredFailureHook {
     shared: Option<Arc<SmpShared>>,
-    rx_callbacks: Vec<(RxVerifierCallback, bool)>,
+    rx_callbacks: Vec<(RxVerifierCallback, DeferredRxOutcome)>,
 }
 
 impl DeferredFailureHook {
@@ -460,44 +471,51 @@ impl SmpReadCell {
             // If this logical session has already been cleanly re-checked-out
             // by a newer generation, never attribute its new traffic to the old
             // verifier (`#1`). Otherwise check monotonically (`io.rx` BEFORE
-            // `entry.core` epochs) without flagging already-reconciled queue
-            // bytes at equal `observed_epochs` (`#6`).
-            let dirty = if v.entry.checkout_generation() != v.expected_checkout_gen {
-                false
+            // `entry.core` epochs) while keeping `ConfirmedRxPrefix` distinct
+            // from `EpochChanged` (`Round-25 #4`).
+            let outcome = if v.entry.checkout_generation() != v.expected_checkout_gen {
+                DeferredRxOutcome::Clean
+            } else if holds_payload_for(io.rx(), v.entry.sid) {
+                DeferredRxOutcome::ConfirmedRxPrefix
+            } else if v.entry.payload_epochs() != v.observed_epochs {
+                DeferredRxOutcome::EpochChanged
             } else {
-                holds_payload_for(io.rx(), v.entry.sid)
-                    || v.entry.payload_epochs() != v.observed_epochs
+                DeferredRxOutcome::Clean
             };
-            out.rx_callbacks.push((v.on_resolved, dirty));
+            out.rx_callbacks.push((v.on_resolved, outcome));
         }
     }
 
     /// Non-blocking registration/probing step for iterative callers
     /// (`MarsConnection::resolve_inconclusive_rearm_rx`): probes immediately
     /// without invoking `on_resolved` when the cell is free (returning
-    /// `Some(dirty)` so the caller loops iteratively with zero stack growth),
+    /// `Some(outcome)` so the caller loops iteratively with zero stack growth),
     /// or enqueues `on_resolved` for the current holder's `SmpIoGuard::drop`
     /// and returns `None`. If the holder unlocks right between enqueue and the
     /// `SeqCst` Dekker retry, reclaims the freshly enqueued entry by `token`
-    /// and returns `Some(dirty)` iteratively without synchronous recursion (`#1`).
+    /// and returns `Some(outcome)` iteratively without synchronous recursion (`#1`).
     pub(crate) fn try_verify_rx_or_defer_step(
         &self,
         entry: Arc<SmpSessionEntry>,
         observed_epochs: (u64, u64),
         expected_checkout_gen: u64,
-        on_resolved: impl FnOnce(bool) + Send + 'static,
-    ) -> Option<bool> {
+        on_resolved: impl FnOnce(DeferredRxOutcome) + Send + 'static,
+    ) -> Option<DeferredRxOutcome> {
         let eval = |io: &SmpIo, e: &SmpSessionEntry| {
             if e.checkout_generation() != expected_checkout_gen {
-                false
+                DeferredRxOutcome::Clean
+            } else if holds_payload_for(io.rx(), e.sid) {
+                DeferredRxOutcome::ConfirmedRxPrefix
+            } else if e.payload_epochs() != observed_epochs {
+                DeferredRxOutcome::EpochChanged
             } else {
-                holds_payload_for(io.rx(), e.sid) || e.payload_epochs() != observed_epochs
+                DeferredRxOutcome::Clean
             }
         };
         if let Some(guard) = self.try_lock_io() {
-            let dirty = eval(&guard, &entry);
+            let outcome = eval(&guard, &entry);
             drop(guard);
-            return Some(dirty);
+            return Some(outcome);
         }
         let reclaimed = Arc::new(AtomicBool::new(false));
         let reclaimed_cb = Arc::clone(&reclaimed);
@@ -510,9 +528,9 @@ impl SmpReadCell {
                 entry: Arc::clone(&entry),
                 observed_epochs,
                 expected_checkout_gen,
-                on_resolved: Box::new(move |dirty| {
+                on_resolved: Box::new(move |outcome| {
                     if !reclaimed_cb.swap(true, Ordering::AcqRel) {
-                        on_resolved(dirty);
+                        on_resolved(outcome);
                     }
                 }),
             });
@@ -524,9 +542,9 @@ impl SmpReadCell {
             // `drop(guard)` runs any *other* waiters/terminal hooks without
             // synchronously recursing into our own `on_resolved` callback!
             let ours = !reclaimed.swap(true, Ordering::AcqRel);
-            let dirty = ours.then(|| eval(&guard, &entry));
+            let outcome = ours.then(|| eval(&guard, &entry));
             drop(guard);
-            return dirty;
+            return outcome;
         }
         None
     }
@@ -541,7 +559,7 @@ impl SmpReadCell {
         entry: Arc<SmpSessionEntry>,
         observed_epochs: (u64, u64),
         expected_checkout_gen: u64,
-        on_resolved: impl FnOnce(bool) + Send + 'static,
+        on_resolved: impl FnOnce(DeferredRxOutcome) + Send + 'static,
     ) {
         {
             let mut q = self

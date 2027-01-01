@@ -745,6 +745,30 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   `A`, parked `wait_until_idle` and admission during wedged graceful `poll_shutdown` waking before
   unwedge while preserving the shutdown error, and parked-runtime `task_wanted` before dirty raw
   check-in and cache eviction, falsifying every guard independently.
+- When a replacement session's `shared_env` wait encounters a genuine empty held cell on that
+  cached replacement, keep it fenced in `session_cache` with `redefer_evict_epochs` instead of
+  upgrading its own empty hold to terminal in the outgoing-`Drop` sweep, and update any matching
+  capacity-rejected `Drop` participant's baseline to its latest scanned epoch by exact session
+  identity before sweeping outgoing entries; scan fresh epochs observed during a re-deferred
+  clean retry inside the *same* `lifecycle` critical section without unlocking first; keep
+  confirmed positive `io.rx` prefixes (`ConfirmedRxPrefix`) distinct from queued epoch changes
+  (`EpochChanged`) in deferred RX verifier outcomes so a confirmed prefix retires immediately even
+  under a second cell hold without charging an empty queue; evaluate `rx_probe_is_unscannable`
+  and `has_late_payload_since` atomically under a single `entry.core` lock
+  (`rx_unscannable_and_late_since`) so `DATA + FIN` can never exempt `None` with a stale unchanged
+  epoch; and retain uncached outgoing clean entries whose stream cell is held through unlocked RX
+  verification before dropping and emitting `FIN`. *Audit question:* can a post-wait `Drop` sweep
+  upgrade a replacement's empty hold to terminal or compare a capacity-rejected client to stale
+  `(0, 0)`, can a re-deferred retry unlock `lifecycle` before scanning a new epoch, can collapsing
+  confirmed prefix and epoch change into one boolean let a second hold scan an empty queue, can a
+  split `core` lock let `DATA + FIN` exempt `Busy`, or can dropping an uncached entry behind a
+  held cell emit `FIN` over an unread prefix? *Required test shape:* client/raw replacement
+  empty-hold vs prefix with `FinReceived` `A`, capacity-rejected client class-16 vs seq-2 fatal
+  during env wait, re-deferred retry hooking second RX probe with seq-2 fatal/class-16 and parked
+  admission, two holds over one prefix vs queued-only class-16, `before_state_lock` dispatching
+  `ERROR(20) + FIN` vs `FIN`-only on `A`'s sweep, and rejected raw `B`/evicted clean `A` held
+  prefix vs held empty asserting zero `FIN` while held and on prefix retirement, falsifying every
+  guard independently.
   *Audit question:* can a guard release a reset barrier while disposal/invalidation is `InProgress`
   (including during `checkin_client` classification, while waiting on `lifecycle`, or between the
   `phase` check and `Armed` write, or violating the strict `phase` leaf-lock invariant), can
