@@ -858,9 +858,14 @@ impl DriverRowWriter {
     }
 
     /// Moves a high surrogate that ends a native fragment to the start of the
-    /// next fragment, so a pair split at the boundary decodes intact. A lone
-    /// high surrogate ending the whole result has no next fragment and is
-    /// dropped instead of decoding to U+FFFD.
+    /// next fragment, so a pair split at the boundary decodes intact.
+    ///
+    /// A high surrogate carried from the last fragment is never delivered.
+    /// This is intentional, not a lost-data bug: server output cannot end
+    /// with one. FOR JSON always ends with `}` or `]`, and FOR XML writes a
+    /// lone surrogate as a character reference (`&#xD83D;`), so a raw high
+    /// surrogate is always followed by its low surrogate. Delivering it would
+    /// need end-of-result handling in every row consumer for no valid input.
     fn carry_split_surrogate(&mut self, value: &mut SqlString) {
         if !self.native_fragments || !value.is_utf16() {
             return;
