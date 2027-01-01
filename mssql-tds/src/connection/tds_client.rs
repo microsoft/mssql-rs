@@ -1508,6 +1508,18 @@ impl TdsClient {
             {
                 return MarsClientCheckin::DeferCleanOrphan;
             }
+            // Refresh an inconclusive (`Some(None)`) probe via the direct
+            // non-I/O helper (`Round-28 #1`), preserving any earlier positive
+            // (`Some(Some(true))` already returned `Retire` above), so a free
+            // cell with `task_wanted = true` or a transient hold that cleared
+            // before this decision never falsely aborts healthy siblings.
+            let rx_probe = if rx_probe == Some(None) {
+                self.transport
+                    .as_network()
+                    .and_then(NetworkTransport::probe_smp_rx_payload_direct)
+            } else {
+                rx_probe
+            };
             if self
                 .transport
                 .as_network()

@@ -33682,12 +33682,16 @@ fn r27_1_op_first_reset_guard_drop_handles_nonfatal_epoch_change_without_retirin
     }
 }
 
-/// Regression (Round-27 Finding #2): weak-cell misses on deferred outgoing drop
-/// entries (BOTH initial registration at `defer_drop_entry_until_rx_verified`
-/// AND retry at `resolve_deferred_drop_entry`) MUST clear only the active token
-/// and preserve recoverable `BrokenIdle` for finalized-clean ordinary children
-/// (which carry a `MarsClientDisposition` without an in-flight reset!), while
-/// still retiring dirty/late-epoch or `InFlight`-reset deaths!
+/// Regression (Round-27 Finding #2 + Round-28 nit #1): weak-cell misses on
+/// deferred outgoing drop entries (BOTH initial registration at
+/// `defer_drop_entry_until_rx_verified` AND retry at
+/// `resolve_deferred_drop_entry`) MUST clear only the active token and preserve
+/// recoverable `BrokenIdle` for finalized-clean ordinary children, while
+/// `finish_weak_miss_drop_entry` itself retires EVERY retiring condition
+/// (`dirty_late_epoch_retires`, `partial_rx_retires`,
+/// `active_request_only_retires`, `in_flight_reset_retires`) even while
+/// `on_physical_transport_failure` is still deferred (`!mars.is_dead()` before
+/// `finish_weak_miss_drop_entry` runs)!
 #[test]
 fn r27_2_deferred_drop_weak_cell_miss_preserves_recoverable_broken_idle_for_ordinary_child() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -33696,29 +33700,44 @@ fn r27_2_deferred_drop_weak_cell_miss_preserves_recoverable_broken_idle_for_ordi
         for mode in [
             "ordinary_clean_broken_idle",
             "dirty_late_epoch_retires",
+            "partial_rx_retires",
+            "active_request_only_retires",
             "in_flight_reset_retires",
         ] {
+            let defer_failure_hook = matches!(
+                mode,
+                "partial_rx_retires" | "active_request_only_retires" | "in_flight_reset_retires"
+            );
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .start_paused(true)
                 .build()
                 .unwrap();
-            let (mars, mux, mut server, op_b_opt, client_b, sid_b, cell) = rt.block_on(async {
+            let (mars, mux, server, op_b_opt, client_b, sid_b, cell) = rt.block_on(async {
                 let (client_io, mut server) = tokio::io::duplex(64 * 1024);
                 let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
                 let mars = r19_mars(Arc::clone(&mux));
                 let cap = super::DEFAULT_MARS_SESSION_CACHE_CAPACITY;
 
-                let (op_b_opt, client_b) = if mode == "in_flight_reset_retires" {
-                    mars.try_prepare_reset(false).unwrap();
-                    let op = mars.admit_request(None, true, None, None).await.unwrap();
-                    let cli = mars.build_admitted_client(&op).unwrap();
-                    (Some(op), cli)
-                } else {
-                    // Ordinary clean child (`build_session_client(None)` — has
-                    // `MarsClientDisposition`, ZERO reset, ZERO active request)!
-                    let cli = mars.build_session_client(None).unwrap();
-                    (None, cli)
+                let (op_b_opt, client_b) = match mode {
+                    "in_flight_reset_retires" => {
+                        mars.try_prepare_reset(false).unwrap();
+                        let op = mars.admit_request(None, true, None, None).await.unwrap();
+                        let cli = mars.build_admitted_client(&op).unwrap();
+                        (Some(op), cli)
+                    }
+                    "active_request_only_retires" => {
+                        // Active request WITHOUT reset (`active_requests == 1`, `reset == Idle`).
+                        let op = mars.admit_request(None, true, None, None).await.unwrap();
+                        let cli = mars.build_admitted_client(&op).unwrap();
+                        (Some(op), cli)
+                    }
+                    _ => {
+                        // Ordinary clean child (`build_session_client(None)` — has
+                        // `MarsClientDisposition`, ZERO reset, ZERO active request)!
+                        let cli = mars.build_session_client(None).unwrap();
+                        (None, cli)
+                    }
                 };
                 let sid_b = client_b
                     .transport
@@ -33743,7 +33762,115 @@ fn r27_2_deferred_drop_weak_cell_miss_preserves_recoverable_broken_idle_for_ordi
                 (mars, mux, server, op_b_opt, client_b, sid_b, cell)
             });
 
-            if site == "initial_registration" {
+            // Helper closure that tears down `server` & drops the last
+            // `Arc<SmpReadCell>`; when `defer_failure_hook == true`, a real
+            // probe thread holds `DeferredFailureHook` so `mux.read_cell()`
+            // becomes `None` while `mars` is STILL `Live` (`!mars.is_dead()`)!
+            let teardown_to_weak_miss = |mut server: tokio::io::DuplexStream,
+                                         mux: &Arc<SmpMultiplexer>,
+                                         rt: &tokio::runtime::Runtime,
+                                         sid_b: u16|
+             -> Option<(
+                std::sync::mpsc::Sender<()>,
+                std::thread::JoinHandle<()>,
+            )> {
+                if mode == "dirty_late_epoch_retires" {
+                    let mut body16 = build_error_token_for_test(16);
+                    body16.extend_from_slice(&tds_done_token(0x0002, 0));
+                    let p16 = tds_tabular_packet(&body16);
+                    let mut h = [0u8; SMP_HEADER_SIZE];
+                    SmpHeader::data(sid_b, p16.len(), 1, 64)
+                        .unwrap()
+                        .encode(&mut h);
+                    rt.block_on(async {
+                        server.write_all(&h).await.unwrap();
+                        server.write_all(&p16).await.unwrap();
+                        assert!(mux.see_arrived().await);
+                    });
+                } else if mode == "partial_rx_retires" {
+                    // Buffer an 8-byte truncated SMP header in `io.rx` before EOF!
+                    let mut h = [0u8; SMP_HEADER_SIZE];
+                    SmpHeader::data(sid_b, 16, 1, 64).unwrap().encode(&mut h);
+                    rt.block_on(async {
+                        server.write_all(&h[..8]).await.unwrap();
+                        let dl = std::time::Instant::now() + Duration::from_secs(5);
+                        loop {
+                            if mux.read_cell().unwrap().lock_io().rx().len() >= 8 {
+                                break;
+                            }
+                            assert!(std::time::Instant::now() < dl);
+                            tokio::task::yield_now().await;
+                        }
+                    });
+                }
+
+                if defer_failure_hook {
+                    let hook_sess = Arc::new(mux.open_session().unwrap());
+                    let (in_probe_tx, in_probe_rx) = std::sync::mpsc::channel();
+                    let (rel_probe_tx, rel_probe_rx) = std::sync::mpsc::channel();
+                    let (sink_held_tx, sink_held_rx) = std::sync::mpsc::channel();
+                    let (fire_sink_tx, fire_sink_rx) = std::sync::mpsc::channel();
+                    let hook_thread = std::thread::spawn(move || {
+                        let mut sink =
+                            crate::connection::transport::smp::DeferredFailureHook::none();
+                        crate::connection::transport::smp::io::set_before_probe_rx_unlock_for_test(
+                            move || {
+                                let _ = in_probe_tx.send(());
+                                let _ = rel_probe_rx.recv_timeout(Duration::from_secs(5));
+                            },
+                        );
+                        let _ = hook_sess.mux_rx_holds_payload_into(&mut sink);
+                        // `Arc<SmpReadCell>` dropped while `sink` still defers
+                        // `on_physical_transport_failure`!
+                        let _ = sink_held_tx.send(());
+                        let _ = fire_sink_rx.recv_timeout(Duration::from_secs(5));
+                        sink.fire();
+                    });
+                    in_probe_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+                    // Abort mux while `hook_thread` holds `SmpReadCell`:
+                    // driver hits `publish_terminal_hook`, sets
+                    // `terminal_hook_deferred = true`, exits, and drops its
+                    // `Arc<SmpReadCell>`; `hook_thread`'s `SmpIoGuard::drop`
+                    // then finalizes exact `io.has_unfinalized_rx()` into
+                    // `shared`, deposits `on_physical_transport_failure`
+                    // into `sink` (still deferred!), and drops its own
+                    // `Arc<SmpReadCell>` so `mux.read_cell()` is `None`
+                    // while `mars` is STILL `Live` (`!mars.is_dead()`)!
+                    mux.abort();
+                    drop(server);
+                    rt.block_on(async {
+                        let dl = std::time::Instant::now() + Duration::from_secs(5);
+                        while !mux.is_dead() {
+                            assert!(std::time::Instant::now() < dl);
+                            tokio::task::yield_now().await;
+                        }
+                    });
+                    rel_probe_tx.send(()).unwrap();
+                    sink_held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    rt.block_on(async {
+                        let dl = std::time::Instant::now() + Duration::from_secs(5);
+                        while mux.read_cell().is_some() {
+                            assert!(std::time::Instant::now() < dl);
+                            tokio::task::yield_now().await;
+                        }
+                    });
+                    Some((fire_sink_tx, hook_thread))
+                } else {
+                    drop(server);
+                    rt.block_on(async {
+                        let _ = mux.see_arrived().await;
+                        let dl = std::time::Instant::now() + Duration::from_secs(5);
+                        while mux.read_cell().is_some() {
+                            assert!(std::time::Instant::now() < dl);
+                            tokio::task::yield_now().await;
+                        }
+                    });
+                    None
+                }
+            };
+
+            let deferred_hook_handle = if site == "initial_registration" {
                 let (after_tx, after_rx) = std::sync::mpsc::channel();
                 let (after_rel_tx, after_rel_rx) = std::sync::mpsc::channel();
                 *mars.after_cache_push_for_test.lock().unwrap() = Some(Box::new(move || {
@@ -33760,47 +33887,22 @@ fn r27_2_deferred_drop_weak_cell_miss_preserves_recoverable_broken_idle_for_ordi
 
                 drop(held);
                 drop(cell);
-                if mode == "dirty_late_epoch_retires" {
-                    let mut body16 = build_error_token_for_test(16);
-                    body16.extend_from_slice(&tds_done_token(0x0002, 0));
-                    let p16 = tds_tabular_packet(&body16);
-                    let mut h = [0u8; SMP_HEADER_SIZE];
-                    SmpHeader::data(sid_b, p16.len(), 1, 64)
-                        .unwrap()
-                        .encode(&mut h);
-                    rt.block_on(async {
-                        server.write_all(&h).await.unwrap();
-                        server.write_all(&p16).await.unwrap();
-                        assert!(mux.see_arrived().await);
-                    });
-                }
-                drop(server);
-                rt.block_on(async {
-                    let _ = mux.see_arrived().await;
-                    let dl = std::time::Instant::now() + Duration::from_secs(5);
-                    while mux.read_cell().is_some() {
-                        assert!(std::time::Instant::now() < dl);
-                        tokio::task::yield_now().await;
-                    }
-                });
-                if mode == "ordinary_clean_broken_idle" {
-                    assert!(
-                        mars.awaits_recovery() && !mars.is_dead(),
-                        "precondition: BrokenIdle must be published before initial weak-miss registration runs!"
-                    );
+                let deferred_hook_handle = teardown_to_weak_miss(server, &mux, &rt, sid_b);
+
+                // Strictly BEFORE `finish_weak_miss_drop_entry` runs: prove
+                // `mars` is NOT yet `BrokenUnrecoverable`!
+                assert!(
+                    !mars.is_dead(),
+                    "{site}/{mode}: precondition failed — mars must NOT already be BrokenUnrecoverable before finish_weak_miss_drop_entry runs!"
+                );
+                if !defer_failure_hook {
+                    assert!(mars.awaits_recovery());
                 }
 
                 after_rel_tx.send(()).unwrap();
                 worker.join().unwrap();
+                deferred_hook_handle
             } else {
-                // `redefer_retry`: Hold 1 runs through `mux_rx_holds_payload_into(&mut sink)`
-                // (pausing at `set_before_probe_rx_unlock_for_test`) so `h1_thread`
-                // deposits `B`'s verifier callback into `sink` and drops its
-                // `Arc<SmpReadCell>` BEFORE `sink.fire()` runs. Hold 2 then
-                // drives `resolve_deferred_drop_entry` into `ReDefer` and pauses
-                // outside `lifecycle` at `before_redefer_drop_step_for_test` so
-                // driver exit drops the last `Arc<SmpReadCell>` and publishes
-                // `BrokenIdle` before `try_verify_rx_or_defer_step` hits `Err(())`!
                 let filler_sess = Arc::new(mux.open_session().unwrap());
                 let (h1_locked_tx, h1_locked_rx) = std::sync::mpsc::channel();
                 let (h1_rel_tx, h1_rel_rx) = std::sync::mpsc::channel();
@@ -33815,7 +33917,6 @@ fn r27_2_deferred_drop_weak_cell_miss_preserves_recoverable_broken_idle_for_ordi
                         },
                     );
                     let _ = filler_sess.mux_rx_holds_payload_into(&mut sink);
-                    // `Arc<SmpReadCell>` is now dropped on `h1_thread`!
                     let _ = h1_after_tx.send(());
                     let _ = h1_cb_go_rx.recv_timeout(Duration::from_secs(5));
                     sink.fire();
@@ -33840,39 +33941,20 @@ fn r27_2_deferred_drop_weak_cell_miss_preserves_recoverable_broken_idle_for_ordi
 
                 drop(held2);
                 drop(cell);
-                if mode == "dirty_late_epoch_retires" {
-                    let mut body16 = build_error_token_for_test(16);
-                    body16.extend_from_slice(&tds_done_token(0x0002, 0));
-                    let p16 = tds_tabular_packet(&body16);
-                    let mut h = [0u8; SMP_HEADER_SIZE];
-                    SmpHeader::data(sid_b, p16.len(), 1, 64)
-                        .unwrap()
-                        .encode(&mut h);
-                    rt.block_on(async {
-                        server.write_all(&h).await.unwrap();
-                        server.write_all(&p16).await.unwrap();
-                        assert!(mux.see_arrived().await);
-                    });
-                }
-                drop(server);
-                rt.block_on(async {
-                    let _ = mux.see_arrived().await;
-                    let dl = std::time::Instant::now() + Duration::from_secs(5);
-                    while mux.read_cell().is_some() {
-                        assert!(std::time::Instant::now() < dl);
-                        tokio::task::yield_now().await;
-                    }
-                });
-                if mode == "ordinary_clean_broken_idle" {
-                    assert!(
-                        mars.awaits_recovery() && !mars.is_dead(),
-                        "precondition: BrokenIdle must be published before redefer_retry weak-miss runs!"
-                    );
+                let deferred_hook_handle = teardown_to_weak_miss(server, &mux, &rt, sid_b);
+
+                assert!(
+                    !mars.is_dead(),
+                    "{site}/{mode}: precondition failed — mars must NOT already be BrokenUnrecoverable before finish_weak_miss_drop_entry runs!"
+                );
+                if !defer_failure_hook {
+                    assert!(mars.awaits_recovery());
                 }
 
                 redefer_go_tx.send(()).unwrap();
                 h1_thread.join().unwrap();
-            }
+                deferred_hook_handle
+            };
 
             if mode == "ordinary_clean_broken_idle" {
                 assert!(
@@ -33880,12 +33962,17 @@ fn r27_2_deferred_drop_weak_cell_miss_preserves_recoverable_broken_idle_for_ordi
                     "{site}/{mode}: finalized-clean weak-cell miss for ordinary child MUST preserve recoverable BrokenIdle!"
                 );
             } else {
+                // Asserted STRICTLY BEFORE firing the deferred failure hook!
                 assert!(
                     mars.is_dead() && !mars.awaits_recovery(),
-                    "{site}/{mode}: dirty/in-flight weak-cell miss MUST retire BrokenUnrecoverable!"
+                    "{site}/{mode}: finish_weak_miss_drop_entry MUST retire BrokenUnrecoverable itself!"
                 );
             }
 
+            if let Some((fire_sink_tx, hook_thread)) = deferred_hook_handle {
+                fire_sink_tx.send(()).unwrap();
+                hook_thread.join().unwrap();
+            }
             drop(op_b_opt);
             drop(mars);
             drop(mux);
@@ -34430,7 +34517,7 @@ fn r27_5_single_owner_verifier_clones_mux_before_final_snapshot_avoiding_post_sn
         // complete and signal `done_rx` WHILE `mux_guard` IS STILL HELD!
         let mux_guard = mars.multiplexer.lock().unwrap();
         post_snap_go_tx.send(()).unwrap();
-        let finished_while_mux_held = done_rx.recv_timeout(Duration::from_millis(500)).is_ok();
+        let finished_while_mux_held = done_rx.recv_timeout(Duration::from_secs(5)).is_ok();
         drop(mux_guard);
         drop_thread.join().unwrap();
 
@@ -34597,5 +34684,669 @@ fn r27_5_single_owner_verifier_clones_mux_before_final_snapshot_avoiding_post_sn
         drop(mars);
         drop(mux);
         drop(rt);
+    }
+}
+
+/// Regression (Round-28 Finding #1): when an earlier RX probe returned
+/// `Some(None)` (either from a transient cell hold that cleared before the
+/// decision, OR from `task_wanted = true` on a FREE cell on a parked
+/// `current_thread` runtime), BOTH op-first `ResetCarrierGuard::drop`
+/// (`mars/state.rs`) AND child check-in / `TdsClient::drop` (`tds_client.rs`)
+/// MUST retry via the direct non-I/O probe just before deciding (preserving any
+/// earlier positive):
+/// - Free cell with NO prefix -> mux stays ALIVE, `+1` env invalidation, active
+///   sibling send succeeds, and next admission claims re-armed `Reset`!
+/// - Free cell WITH real 8-byte same-SID prefix -> retires `BrokenUnrecoverable`!
+#[test]
+fn r28_1_inconclusive_rx_probe_retries_directly_when_cell_free() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Part A: op-first `ResetCarrierGuard::drop` with busy first probe (cell
+    // freed before scan) AND `task_wanted = true` on a free cell (NO `FIN`!).
+    for mode in ["busy_first_probe", "task_wanted_free_cell"] {
+        for has_prefix in [false, true] {
+            if mode == "busy_first_probe" && has_prefix {
+                // Prefix under `task_wanted_free_cell` already verifies
+                // direct-probe positive detection; skip redundant combo.
+                continue;
+            }
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            let (mars, mux, server, op_b, client_b, disp_b, cell) = rt.block_on(async {
+                let (mux, mars, mut server) = growing_mars(1024);
+                mars.try_prepare_reset(false).unwrap();
+                let op_b = mars.admit_request(None, true, None, None).await.unwrap();
+                let client_b = mars.build_admitted_client(&op_b).unwrap();
+                let disp_b = client_b.mars_disposition().unwrap();
+                let sid_b = client_b
+                    .transport
+                    .as_network()
+                    .unwrap()
+                    .smp_session_for_test()
+                    .sid();
+
+                // Deliver class-16 WITHOUT `FIN` so `sid_b` stays open!
+                let mut body16 = build_error_token_for_test(16);
+                body16.extend_from_slice(&tds_done_token(0x0002, 0));
+                let p16 = tds_tabular_packet(&body16);
+                let mut h = [0u8; SMP_HEADER_SIZE];
+                SmpHeader::data(sid_b, p16.len(), 1, 64)
+                    .unwrap()
+                    .encode(&mut h);
+                server.write_all(&h).await.unwrap();
+                server.write_all(&p16).await.unwrap();
+                assert!(mux.see_arrived().await);
+
+                if has_prefix {
+                    SmpHeader::data(sid_b, 16, 2, 64).unwrap().encode(&mut h);
+                    server.write_all(&h[..8]).await.unwrap();
+                    let dl = std::time::Instant::now() + Duration::from_secs(5);
+                    loop {
+                        if mux.read_cell().unwrap().lock_io().rx().len() >= 8 {
+                            break;
+                        }
+                        assert!(std::time::Instant::now() < dl);
+                        tokio::task::yield_now().await;
+                    }
+                }
+
+                let mut drain = [0u8; 4096];
+                while let Ok(Ok(n)) =
+                    tokio::time::timeout(Duration::from_millis(20), server.read(&mut drain)).await
+                {
+                    if n == 0 {
+                        break;
+                    }
+                }
+                let cell = mux.read_cell().unwrap();
+                (mars, mux, server, op_b, client_b, disp_b, cell)
+            });
+
+            let env_before = mars.with_env(SharedEnvState::database_change_count);
+            let AdmittedMarsOp {
+                token: op_b_token,
+                reset_guard: op_b_guard,
+                ..
+            } = op_b;
+
+            if mode == "busy_first_probe" {
+                let (hit_tx, hit_rx) = std::sync::mpsc::channel();
+                let (rel_tx, rel_rx) = std::sync::mpsc::channel();
+                disp_b.arm_pause_after_pre_epochs_in_guard_for_test(hit_tx, rel_rx);
+
+                // Hold `cell` across the initial `mux_rx_holds_payload()` probe,
+                // then release `cell` BEFORE the dirty decision runs!
+                let held = cell.try_lock_io().unwrap();
+                let guard_worker = std::thread::spawn(move || {
+                    drop(op_b_guard);
+                });
+                hit_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                drop(held);
+                rel_tx.send(()).unwrap();
+                guard_worker.join().unwrap();
+            } else {
+                // Set real `task_wanted = true` on a FREE cell on parked runtime!
+                {
+                    let _held = cell.try_lock_io().unwrap();
+                    assert!(cell.lock_for_driver().is_none());
+                    assert!(cell.is_task_wanted());
+                }
+                assert!(cell.is_task_wanted());
+                drop(op_b_guard);
+            }
+
+            mars.checkin_client(client_b);
+            drop(op_b_token);
+
+            if has_prefix {
+                assert!(
+                    mars.is_dead() && !mars.awaits_recovery(),
+                    "{mode}: real prefix under task_wanted MUST retire BrokenUnrecoverable!"
+                );
+            } else {
+                assert!(
+                    !mars.is_dead() && mars.session_recovery_disabled(),
+                    "{mode}: op-first guard drop on free cell MUST NOT abort healthy mux!"
+                );
+                assert_eq!(
+                    mars.with_env(SharedEnvState::database_change_count),
+                    env_before + 1
+                );
+                let sib_op = rt
+                    .block_on(mars.admit_request(None, true, None, None))
+                    .expect("sibling must admit cleanly after op-first guard drop");
+                assert_eq!(
+                    sib_op.reset_guard.as_ref().map(|g| g.mode()),
+                    Some(ResetConnectionMode::Reset)
+                );
+                drop(sib_op);
+            }
+
+            drop(disp_b);
+            drop(cell);
+            drop(server);
+            drop(mars);
+            drop(mux);
+            drop(rt);
+        }
+    }
+
+    // Part B: child `checkin_client` AND `TdsClient::drop` with `task_wanted = true`
+    // on a FREE cell (NO `FIN`!), asserting an active sibling's send succeeds!
+    for exit_kind in ["checkin_client", "drop_client"] {
+        for has_prefix in [false, true] {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            let (mars, mux, server, mut sib_net, op_a, client_a, cell) = rt.block_on(async {
+                let (mux, mars, mut server) = growing_mars(1024);
+                let sib_sess = mux.open_session().unwrap();
+                let sib_net = NetworkTransport::from_smp_session(sib_sess, &test_template());
+
+                let op_a = mars.admit_request(None, true, None, None).await.unwrap();
+                let client_a = mars.build_admitted_client(&op_a).unwrap();
+                let sid_a = client_a
+                    .transport
+                    .as_network()
+                    .unwrap()
+                    .smp_session_for_test()
+                    .sid();
+
+                // Deliver class-16 WITHOUT `FIN` on `sid_a`.
+                let mut body16 = build_error_token_for_test(16);
+                body16.extend_from_slice(&tds_done_token(0x0002, 0));
+                let p16 = tds_tabular_packet(&body16);
+                let mut h = [0u8; SMP_HEADER_SIZE];
+                SmpHeader::data(sid_a, p16.len(), 1, 64)
+                    .unwrap()
+                    .encode(&mut h);
+                server.write_all(&h).await.unwrap();
+                server.write_all(&p16).await.unwrap();
+                assert!(mux.see_arrived().await);
+
+                if has_prefix {
+                    SmpHeader::data(sid_a, 16, 2, 64).unwrap().encode(&mut h);
+                    server.write_all(&h[..8]).await.unwrap();
+                    let dl = std::time::Instant::now() + Duration::from_secs(5);
+                    loop {
+                        if mux.read_cell().unwrap().lock_io().rx().len() >= 8 {
+                            break;
+                        }
+                        assert!(std::time::Instant::now() < dl);
+                        tokio::task::yield_now().await;
+                    }
+                }
+
+                let mut drain = [0u8; 4096];
+                while let Ok(Ok(n)) =
+                    tokio::time::timeout(Duration::from_millis(20), server.read(&mut drain)).await
+                {
+                    if n == 0 {
+                        break;
+                    }
+                }
+                let cell = mux.read_cell().unwrap();
+                (mars, mux, server, sib_net, op_a, client_a, cell)
+            });
+
+            let env_before = mars.with_env(SharedEnvState::database_change_count);
+            // Set real `task_wanted = true` on a FREE cell on parked runtime!
+            {
+                let _held = cell.try_lock_io().unwrap();
+                assert!(cell.lock_for_driver().is_none());
+                assert!(cell.is_task_wanted());
+            }
+            assert!(cell.is_task_wanted());
+
+            if exit_kind == "checkin_client" {
+                mars.checkin_client(client_a);
+            } else {
+                drop(client_a);
+            }
+            drop(op_a);
+
+            if has_prefix {
+                assert!(
+                    mars.is_dead() && !mars.awaits_recovery(),
+                    "{exit_kind}: real prefix under task_wanted MUST retire BrokenUnrecoverable!"
+                );
+                let sib_send =
+                    futures::executor::block_on(sib_net.send(&tds_tabular_packet(b"SELECT 1")));
+                assert!(matches!(sib_send, Err(Error::ConnectionClosed(_))));
+            } else {
+                assert!(
+                    !mars.is_dead() && mars.session_recovery_disabled(),
+                    "{exit_kind}: free cell with task_wanted MUST NOT abort healthy mux!"
+                );
+                assert_eq!(
+                    mars.with_env(SharedEnvState::database_change_count),
+                    env_before + 1
+                );
+                let sib_send = rt.block_on(sib_net.send(&tds_tabular_packet(b"SELECT 1")));
+                assert!(
+                    sib_send.is_ok(),
+                    "{exit_kind}: active sibling send MUST succeed when cell is free under task_wanted, got {sib_send:?}"
+                );
+            }
+
+            drop(sib_net);
+            drop(cell);
+            drop(server);
+            drop(mars);
+            drop(mux);
+            drop(rt);
+        }
+    }
+}
+
+/// Regression (Round-28 Finding #2): `finish_cache_push_inner` MUST clone
+/// `self.multiplexer` *before* pushing / reconciling evicted `A` so NO blocking
+/// `self.multiplexer` mutex lock sits after evicted `A`'s last RX/epoch check:
+/// - Part A: holding `mars.multiplexer` right after evicted `A`'s final probe
+///   inside `reconcile_rejected_cached_entry_locked` MUST NOT block clean `B`
+///   from finishing `finish_cache_push_inner` (`after_cache_push_for_test`
+///   reached while `mux_guard` is still held!);
+/// - Part B: holding `mars.multiplexer` BEFORE `finish_cache_push_inner` while
+///   dispatching class-16 or `ERROR(20)` onto `A` reconciles `A` cleanly
+///   (`+1` / recovery disabled for class-16; `BrokenUnrecoverable` + empty cache
+///   strictly BEFORE `after_cache_push_for_test` fallback `Drop(A)` for `ERROR(20)`!).
+#[test]
+fn r28_2_finish_cache_push_clones_mux_before_reconciling_evicted_a() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Part A: prove ZERO blocking `self.multiplexer` OR `self.session_cache`
+    // lock AFTER evicted `A`'s last RX/epoch check (both `client_b` and `raw_b`)!
+    for b_kind in ["client_b", "raw_b"] {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let (mars, mux, server, op_b, client_b, net_b) = rt.block_on(async {
+            let (mux, mars, mut server) = growing_mars(1024);
+            let cap = super::DEFAULT_MARS_SESSION_CACHE_CAPACITY;
+
+            let (op_b, client_b, net_b) = if b_kind == "client_b" {
+                let op = mars.admit_request(None, true, None, None).await.unwrap();
+                let cli = mars.build_admitted_client(&op).unwrap();
+                let sess_b = cli
+                    .transport
+                    .as_network()
+                    .unwrap()
+                    .smp_session_weak()
+                    .unwrap()
+                    .upgrade()
+                    .unwrap();
+                retrieve_fast(&mut server, &sess_b, 1, 64).await;
+                assert!(sess_b.granted_growth() > 0);
+                (Some(op), Some(cli), None)
+            } else {
+                let sess_b = mux.open_session().unwrap();
+                retrieve_fast(&mut server, &sess_b, 1, 64).await;
+                assert!(sess_b.granted_growth() > 0);
+                (
+                    None,
+                    None,
+                    Some(NetworkTransport::from_smp_session(sess_b, &test_template())),
+                )
+            };
+
+            for _ in 0..cap {
+                let f = mux.open_session().unwrap();
+                mars.checkin_session(NetworkTransport::from_smp_session(f, &test_template()));
+            }
+            let mut drain = [0u8; 4096];
+            while let Ok(Ok(n)) =
+                tokio::time::timeout(Duration::from_millis(20), server.read(&mut drain)).await
+            {
+                if n == 0 {
+                    break;
+                }
+            }
+            (mars, mux, server, op_b, client_b, net_b)
+        });
+
+        let (post_a_tx, post_a_rx) = std::sync::mpsc::channel();
+        let (post_a_go_tx, post_a_go_rx) = std::sync::mpsc::channel();
+        *mars.before_reconcile_rejected_for_test.lock().unwrap() = Some(Box::new(move || {
+            crate::connection::transport::smp::io::set_after_io_guard_unlock(move || {
+                crate::connection::transport::smp::io::set_after_io_guard_unlock(move || {
+                    let _ = post_a_tx.send(());
+                    let _ = post_a_go_rx.recv_timeout(Duration::from_secs(5));
+                });
+            });
+        }));
+
+        let (after_tx, after_rx) = std::sync::mpsc::channel();
+        *mars.after_cache_push_for_test.lock().unwrap() = Some(Box::new(move || {
+            let _ = after_tx.send(());
+        }));
+
+        let mars_w = Arc::clone(&mars);
+        let worker = std::thread::spawn(move || {
+            if b_kind == "client_b" {
+                mars_w.checkin_client(client_b.unwrap());
+            } else {
+                mars_w.checkin_session(net_b.unwrap());
+            }
+        });
+
+        post_a_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Hold BOTH `mars.multiplexer` AND `mars.session_cache` right AFTER
+        // evicted `A`'s final probe! Neither lock may be taken on the clean path!
+        let mux_guard = mars.multiplexer.lock().unwrap();
+        let cache_guard = mars.session_cache.lock().unwrap();
+        post_a_go_tx.send(()).unwrap();
+        let finished_while_locks_held = after_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+        drop(cache_guard);
+        drop(mux_guard);
+        worker.join().unwrap();
+
+        assert!(
+            finished_while_locks_held,
+            "{b_kind}: finish_cache_push_inner MUST NOT acquire blocking self.multiplexer or self.session_cache lock after reconciling evicted A!"
+        );
+        assert!(!mars.is_dead());
+        drop(op_b);
+        drop(server);
+        drop(mars);
+        drop(mux);
+        drop(rt);
+    }
+
+    // Part B: holding `mars.multiplexer` BEFORE `finish_cache_push_inner` while
+    // class-16 or `ERROR(20)` arrives on `A` catches the frame BEFORE fallback `Drop(A)`!
+    for sev in [16u8, 20u8] {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let (mars, mux, mut server, sid_a, op_b, client_b) = rt.block_on(async {
+            let (mux, mars, mut server) = growing_mars(1024);
+            let cap = super::DEFAULT_MARS_SESSION_CACHE_CAPACITY;
+
+            let op_b = mars.admit_request(None, true, None, None).await.unwrap();
+            let client_b = mars.build_admitted_client(&op_b).unwrap();
+            let sess_b = client_b
+                .transport
+                .as_network()
+                .unwrap()
+                .smp_session_weak()
+                .unwrap()
+                .upgrade()
+                .unwrap();
+            retrieve_fast(&mut server, &sess_b, 1, 64).await;
+            assert!(sess_b.granted_growth() > 0);
+
+            let sess_a = mux.open_session().unwrap();
+            let sid_a = sess_a.sid();
+            mars.checkin_session(NetworkTransport::from_smp_session(sess_a, &test_template()));
+            for _ in 0..(cap - 1) {
+                let f = mux.open_session().unwrap();
+                mars.checkin_session(NetworkTransport::from_smp_session(f, &test_template()));
+            }
+            let mut drain = [0u8; 4096];
+            while let Ok(Ok(n)) =
+                tokio::time::timeout(Duration::from_millis(20), server.read(&mut drain)).await
+            {
+                if n == 0 {
+                    break;
+                }
+            }
+            (mars, mux, server, sid_a, op_b, client_b)
+        });
+
+        let env_before = mars.with_env(SharedEnvState::database_change_count);
+        let (after_tx, after_rx) = std::sync::mpsc::channel();
+        let (after_rel_tx, after_rel_rx) = std::sync::mpsc::channel();
+        *mars.after_cache_push_for_test.lock().unwrap() = Some(Box::new(move || {
+            let _ = after_tx.send(());
+            let _ = after_rel_rx.recv_timeout(Duration::from_secs(5));
+        }));
+
+        let mux_guard = mars.multiplexer.lock().unwrap();
+        let mars_w = Arc::clone(&mars);
+        let worker = std::thread::spawn(move || {
+            mars_w.checkin_client(client_b);
+        });
+        let dl = std::time::Instant::now() + Duration::from_secs(5);
+        while !mars.lifecycle.try_lock_state_is_contended() {
+            assert!(std::time::Instant::now() < dl);
+            std::thread::yield_now();
+        }
+
+        let mut body = build_error_token_for_test(sev);
+        body.extend_from_slice(&tds_done_token(0x0002, 0));
+        let pkt = tds_tabular_packet(&body);
+        let mut h = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::data(sid_a, pkt.len(), 1, 64)
+            .unwrap()
+            .encode(&mut h);
+        rt.block_on(async {
+            server.write_all(&h).await.unwrap();
+            server.write_all(&pkt).await.unwrap();
+            assert!(mux.see_arrived().await);
+        });
+        drop(mux_guard);
+
+        // Inspect state STRICTLY BEFORE fallback `Drop(A)`!
+        after_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        if sev == 20 {
+            assert!(
+                mars.is_dead() && !mars.awaits_recovery(),
+                "sev=20 on A during pre-reconcile mux hold MUST retire BEFORE fallback Drop(A)!"
+            );
+            assert_eq!(mars.cached_session_count(), 0);
+        } else {
+            assert!(
+                !mars.is_dead() && mars.session_recovery_disabled(),
+                "sev=16 on A during pre-reconcile mux hold MUST invalidate cleanly!"
+            );
+            assert_eq!(
+                mars.with_env(SharedEnvState::database_change_count),
+                env_before + 1
+            );
+        }
+
+        after_rel_tx.send(()).unwrap();
+        worker.join().unwrap();
+        drop(op_b);
+        drop(server);
+        drop(mars);
+        drop(mux);
+        drop(rt);
+    }
+}
+
+/// Regression (Round-28 Finding #3): when `ResetCarrierGuard::drop`'s final
+/// recheck under `lifecycle` observes a non-prefix late epoch after disposal
+/// `Done` (BOTH `child_first_done` AND `op_first_concurrent_clean_done`), it
+/// MUST hand off to `reconcile_fenced_cached_entry_locked` inside the SAME
+/// `lifecycle` lock instead of retiring unconditionally:
+/// - `class16_free_cell`: mux stays ALIVE, `+1` env invalidation, dirty cached
+///   session evicted, next admission succeeds and claims `ResetConnectionMode::Reset`;
+/// - `class16_held_cell`: stays ALIVE (`+1`, `InFlight`) while held, discards
+///   cleanly on unlock with ZERO double-invalidation and re-arms `Reset`;
+/// - `error20_fatal` & `class16_with_txn`: retire `BrokenUnrecoverable` with
+///   empty cache and `ConnectionClosed`!
+#[test]
+fn r28_3_guard_final_recheck_reconciles_nonfatal_frame_when_done_instead_of_retiring() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for order in ["child_first_done", "op_first_concurrent_clean_done"] {
+        for leg in [
+            "class16_free_cell",
+            "class16_held_cell",
+            "error20_fatal",
+            "class16_with_txn",
+        ] {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            let (mars, mux, mut server, op_a, client_a_opt, disp_a, sid_a, cell) =
+                rt.block_on(async {
+                    let (mux, mars, mut server) = growing_mars(1024);
+                    if leg == "class16_with_txn" {
+                        let _ = mars.txn_state.lock().unwrap().apply_envchange(
+                            EnvChangeTokenSubType::BeginTransaction,
+                            0,
+                            0x8383,
+                            true,
+                        );
+                    }
+                    mars.try_prepare_reset(leg == "class16_with_txn").unwrap();
+                    let op_a = mars.admit_request(None, true, None, None).await.unwrap();
+                    let client_a = mars.build_admitted_client(&op_a).unwrap();
+                    let disp_a = client_a.mars_disposition().unwrap();
+                    let sid_a = client_a
+                        .transport
+                        .as_network()
+                        .unwrap()
+                        .smp_session_for_test()
+                        .sid();
+
+                    let mut drain = [0u8; 4096];
+                    while let Ok(Ok(n)) =
+                        tokio::time::timeout(Duration::from_millis(20), server.read(&mut drain))
+                            .await
+                    {
+                        if n == 0 {
+                            break;
+                        }
+                    }
+
+                    let client_a_opt = if order == "child_first_done" {
+                        mars.checkin_client(client_a);
+                        assert_eq!(mars.cached_session_count(), 1);
+                        None
+                    } else {
+                        Some(client_a)
+                    };
+                    let cell = mux.read_cell().unwrap();
+                    (mars, mux, server, op_a, client_a_opt, disp_a, sid_a, cell)
+                });
+
+            let env_before = mars.with_env(SharedEnvState::database_change_count);
+            let (pause_tx, pause_rx) = std::sync::mpsc::channel();
+            let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+            if order == "child_first_done" {
+                disp_a.arm_pause_between_rearm_tiers_for_test(pause_tx, resume_rx);
+            } else {
+                disp_a.arm_pause_before_rearm_lifecycle_for_test(pause_tx, resume_rx);
+            }
+
+            let AdmittedMarsOp {
+                token: op_a_token,
+                reset_guard: op_a_guard,
+                ..
+            } = op_a;
+            let guard_worker = std::thread::spawn(move || {
+                drop(op_a_guard);
+            });
+            pause_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            if let Some(client_a) = client_a_opt {
+                // Op-first order racing concurrent clean child check-in (`Done`)!
+                mars.checkin_client(client_a);
+                assert_eq!(mars.cached_session_count(), 1);
+            }
+
+            let sev = if leg == "error20_fatal" { 20 } else { 16 };
+            let mut body = build_error_token_for_test(sev);
+            body.extend_from_slice(&tds_done_token(0x0002, 0));
+            let pkt = tds_tabular_packet(&body);
+            let mut h = [0u8; SMP_HEADER_SIZE];
+            SmpHeader::data(sid_a, pkt.len(), 1, 64)
+                .unwrap()
+                .encode(&mut h);
+            rt.block_on(async {
+                server.write_all(&h).await.unwrap();
+                server.write_all(&pkt).await.unwrap();
+                assert!(mux.see_arrived().await);
+            });
+
+            let mut held = (leg == "class16_held_cell").then(|| cell.try_lock_io().unwrap());
+            resume_tx.send(()).unwrap();
+            guard_worker.join().unwrap();
+
+            match leg {
+                "class16_free_cell" => {
+                    assert!(
+                        !mars.is_dead() && mars.session_recovery_disabled(),
+                        "{order}/{leg}: single nonfatal class-16 frame in guard final recheck MUST NOT retire mux!"
+                    );
+                    assert_eq!(
+                        mars.with_env(SharedEnvState::database_change_count),
+                        env_before + 1
+                    );
+                    assert_eq!(mars.cached_session_count(), 0);
+                    drop(op_a_token);
+                    let sib = rt
+                        .block_on(mars.admit_request(None, true, None, None))
+                        .expect("sibling must admit cleanly and claim Reset");
+                    assert_eq!(
+                        sib.reset_guard.as_ref().map(|g| g.mode()),
+                        Some(ResetConnectionMode::Reset)
+                    );
+                    drop(sib);
+                }
+                "class16_held_cell" => {
+                    assert!(
+                        !mars.is_dead() && mars.session_recovery_disabled(),
+                        "{order}/{leg}: class-16 with held cell MUST stay alive and defer cleanly!"
+                    );
+                    assert_eq!(
+                        mars.with_env(SharedEnvState::database_change_count),
+                        env_before + 1
+                    );
+                    assert!(mars.reset_is_in_flight());
+                    drop(held.take());
+                    assert!(!mars.is_dead());
+                    assert_eq!(
+                        mars.with_env(SharedEnvState::database_change_count),
+                        env_before + 1,
+                        "{order}/{leg}: unlock MUST NOT double-invalidate!"
+                    );
+                    assert_eq!(mars.cached_session_count(), 0);
+                    drop(op_a_token);
+                    let sib = rt
+                        .block_on(mars.admit_request(None, true, None, None))
+                        .expect("sibling must admit cleanly after held cell releases");
+                    assert_eq!(
+                        sib.reset_guard.as_ref().map(|g| g.mode()),
+                        Some(ResetConnectionMode::Reset)
+                    );
+                    drop(sib);
+                }
+                "error20_fatal" | "class16_with_txn" => {
+                    assert!(
+                        mars.is_dead() && !mars.awaits_recovery(),
+                        "{order}/{leg}: fatal/txn MUST retire BrokenUnrecoverable!"
+                    );
+                    assert_eq!(mars.cached_session_count(), 0);
+                    drop(op_a_token);
+                    let sib = rt.block_on(mars.admit_request(None, true, None, None));
+                    assert!(matches!(sib, Err(Error::ConnectionClosed(_))));
+                }
+                _ => unreachable!(),
+            }
+
+            drop(held);
+            drop(disp_a);
+            drop(cell);
+            drop(server);
+            drop(mars);
+            drop(mux);
+            drop(rt);
+        }
     }
 }

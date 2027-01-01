@@ -1198,6 +1198,16 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   `lifecycle` even if a later probe saw a free cell; and that `self.multiplexer` is cloned *before*
   every final RX/epoch snapshot under `lifecycle` so commit reads `is_stopping_or_dead()` without
   blocking on `self.multiplexer` after validation.
+- **Direct non-I/O retry of inconclusive RX probes, pre-reconcile mux cloning in cache push, and
+  fenced reconciliation of non-prefix late epochs in guard final recheck.**
+  Check that op-first reset-guard drop and child check-in/drop retry inconclusive (`Some(None)`)
+  RX probes via the direct non-I/O helper just before deciding (preserving earlier positives) so
+  `task_wanted` or a cleared hold on a free cell never aborts healthy siblings; that
+  `finish_cache_push_inner` clones `self.multiplexer` *before* pushing or reconciling evicted
+  entries so no blocking mux lock sits after evicted `A`'s last check; and that a reset guard's
+  final recheck reconciles a non-prefix late epoch after disposal `Done` inside the same
+  `lifecycle` lock via the fenced cached verifier (retiring immediately on fatal/txn while keeping
+  nonfatal class-16 alive and re-arming `Reset`).
 - **A configuration knob tested alone hides its interactions.** For each new or changed
   knob, list the other knobs acting on the same response or frame path and look for a
   cross-product test asserting both effects, or a documented exclusion that fails

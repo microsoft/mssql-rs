@@ -219,7 +219,7 @@ enum DeferredCacheAction {
 }
 
 #[allow(dead_code)]
-type DeferredRxStepResult = (
+pub(super) type DeferredRxStepResult = (
     bool,
     bool,
     Vec<CachedMarsSession>,
@@ -883,8 +883,12 @@ impl MarsConnection {
             {
                 // Monotonic tier order (#6): probe `io.rx` BEFORE `entry.core`
                 // and read `(rx_unscannable, late_payload)` atomically under
-                // one `entry.core` lock (`Round-25 #5`).
-                let late_rx = sess.mux_rx_holds_payload_into(&mut deferred_hook);
+                // one `entry.core` lock (`Round-25 #5`); fall back to the direct
+                // non-I/O probe on `None` (`Round-28 #1`) so `task_wanted` on a
+                // free cell never spuriously defers.
+                let late_rx = sess
+                    .mux_rx_holds_payload_into(&mut deferred_hook)
+                    .or_else(|| sess.mux_rx_holds_payload_direct_into(&mut deferred_hook));
                 let still_owned =
                     expected_checkout_gen.is_none_or(|cg| sess.checkout_generation() == cg);
                 let (late_rx_unscannable, late_payload) = if still_owned {
@@ -1035,13 +1039,14 @@ impl MarsConnection {
     }
 
     /// Scans and reconciles a fenced cached entry inside an already-held
-    /// `lifecycle` lock (`Round-25 #3/#4/#5`), publishing stop/terminal
-    /// immediately on fatal, active-txn, or prefix evidence, or invalidating
-    /// once and re-deferring only unresolved open-SID RX.
+    /// `lifecycle` lock (`Round-25 #3/#4/#5`, `Round-28 #3`), publishing
+    /// stop/terminal immediately on fatal, active-txn, or prefix evidence, or
+    /// invalidating once and re-deferring only unresolved open-SID RX.
     #[allow(clippy::too_many_arguments)]
-    fn reconcile_fenced_cached_entry_locked(
+    pub(super) fn reconcile_fenced_cached_entry_locked(
         &self,
         lc: &mut super::LifecycleGuard<'_>,
+        current_mux: &Arc<SmpMultiplexer>,
         disp: &Arc<super::MarsClientDisposition>,
         sess: &Arc<crate::connection::transport::smp::SmpSession>,
         evicted: CachedMarsSession,
@@ -1050,7 +1055,6 @@ impl MarsConnection {
         mode: Option<ResetConnectionMode>,
         deferred_hook: &mut crate::connection::transport::smp::DeferredFailureHook,
     ) -> DeferredRxStepResult {
-        let current_mux = Arc::clone(&lock_unpoisoned(&self.multiplexer));
         let (fatal, exact_epochs) = evicted.unread_has_fatal_error_with_exact_epochs();
         let has_txn = lock_unpoisoned(&self.txn_state).descriptor() != 0;
         let nonfatal_reconcilable = !fatal
@@ -1123,6 +1127,15 @@ impl MarsConnection {
             cached.push(evicted);
             (false, true, cached, Some(mux), None)
         }
+    }
+
+    pub(super) fn remove_cached_by_identity_locked(
+        &self,
+        sid: u16,
+        session_ptr: usize,
+        checkout_gen: u64,
+    ) -> Option<CachedMarsSession> {
+        lock_unpoisoned(&self.session_cache).remove_by_identity(sid, session_ptr, checkout_gen)
     }
 
     /// Resolves a deferred `SmpReadCell` RX verification registered when a
@@ -1226,6 +1239,7 @@ impl MarsConnection {
                             if let Some(evicted) = evicted {
                                 self.reconcile_fenced_cached_entry_locked(
                                     &mut lc,
+                                    &current_mux,
                                     disp,
                                     sess,
                                     evicted,
@@ -1270,6 +1284,7 @@ impl MarsConnection {
                             if let Some(ev) = evicted {
                                 self.reconcile_fenced_cached_entry_locked(
                                     &mut lc,
+                                    &current_mux,
                                     disp,
                                     sess,
                                     ev,
@@ -1674,6 +1689,7 @@ impl MarsConnection {
                     }
                     let (action, _) = self.reconcile_rejected_cached_entry_locked(
                         &mut lc,
+                        &mux,
                         entry,
                         None,
                         &mut deferred_hook,
@@ -1725,6 +1741,7 @@ impl MarsConnection {
     fn reconcile_rejected_cached_entry_locked(
         &self,
         lc: &mut super::LifecycleGuard<'_>,
+        current_mux: &Arc<SmpMultiplexer>,
         mut entry: CachedMarsSession,
         rx_probe: Option<Option<Option<bool>>>,
         deferred_sink: &mut crate::connection::transport::smp::DeferredFailureHook,
@@ -1736,7 +1753,6 @@ impl MarsConnection {
                 hook();
             }
         }
-        let current_mux = Arc::clone(&lock_unpoisoned(&self.multiplexer));
         entry.reconcile_refused_start();
         // Preserve ONLY an earlier positive (`Some(true)`) or non-SMP (`None`)
         // probe (`Round-26 #1b`); re-probe any missing, inconclusive (`Some(None)`),
@@ -2020,19 +2036,12 @@ impl MarsConnection {
         disposition: Option<DeferredDropDisposition>,
     ) {
         let Some(sess) = entry.smp_session_weak().and_then(|w| w.upgrade()) else {
+            // Defensive guard: `entry` owns a strong `Arc<SmpSession>` whenever
+            // `defer_rx_verify == true`, so `None` is unreachable for SMP entries.
             if let Some(d) = disposition
                 && d.disp.clear_rx_verification_if_active(d.verifier_gen)
             {
-                let in_flight = matches!(
-                    *self.lifecycle.lock(),
-                    ConnectionLifecycleState::Live {
-                        reset: ResetPhase::InFlight(_),
-                        ..
-                    }
-                );
-                if in_flight {
-                    self.mark_unrecoverable();
-                }
+                self.mark_unrecoverable();
             }
             drop(entry);
             return;
@@ -2558,6 +2567,11 @@ impl MarsConnection {
         let (action, should_notify_reset, defer_rx_verify, late_abort_mux) = {
             let mut lc = self.lifecycle.lock();
             let _ = self.effective_lifecycle_locked(&mut lc);
+            // Snapshot current mux BEFORE pushing / reconciling evicted `A`
+            // (`Round-28 #2`) so no post-reconcile blocking `self.multiplexer`
+            // mutex wait sits after evicted `A`'s last RX/epoch check!
+            let current_mux = Arc::clone(&lock_unpoisoned(&self.multiplexer));
+            let mut raw_b_admitted = false;
             let dispose_item = if matches!(*lc, ConnectionLifecycleState::Live { .. }) {
                 #[cfg(test)]
                 {
@@ -2568,7 +2582,10 @@ impl MarsConnection {
                 }
                 let mut cache = lock_unpoisoned(&self.session_cache);
                 match push(&mut cache, item, &mut deferred_hook) {
-                    CachePushOutcome::Admitted => None,
+                    CachePushOutcome::Admitted => {
+                        raw_b_admitted = raw_pushed.is_some();
+                        None
+                    }
                     CachePushOutcome::Retire(entry) => {
                         // Drop `session_cache` FIRST, then publish the lock-free
                         // mux stop gate BEFORE `generation = 0` (`Round-23 #2`)
@@ -2579,7 +2596,13 @@ impl MarsConnection {
                         let mux = self.publish_unrecoverable_locked(&mut lc);
                         Some(Err(DeferredCacheAction::Retire { entry, cached, mux }))
                     }
-                    CachePushOutcome::Dispose { entry, rx_probe } => Some(Ok((entry, rx_probe))),
+                    CachePushOutcome::Dispose { entry, rx_probe } => {
+                        if let Some((sess, _)) = raw_pushed {
+                            raw_b_admitted = entry.session_identity().map(|(p, _)| p)
+                                != Some(Arc::as_ptr(sess) as usize);
+                        }
+                        Some(Ok((entry, rx_probe)))
+                    }
                 }
             } else {
                 match fallback_entry(item) {
@@ -2597,6 +2620,7 @@ impl MarsConnection {
                 Some(Err(retire)) => (retire, None),
                 Some(Ok((entry, rx_probe))) => self.reconcile_rejected_cached_entry_locked(
                     &mut lc,
+                    &current_mux,
                     entry,
                     rx_probe,
                     &mut deferred_hook,
@@ -2628,9 +2652,6 @@ impl MarsConnection {
                     (Some(a), Some(b)) => Some((a.0.max(b.0), a.1.max(b.1))),
                     (a, b) => a.or(b),
                 };
-                // Snapshot current mux BEFORE final RX/epoch probes (`Round-27 #5`)
-                // so commit reads `is_stopping_or_dead()` lock-free.
-                let current_mux = Arc::clone(&lock_unpoisoned(&self.multiplexer));
                 let mut late_must_retire = false;
                 let mut late_unscannable = false;
                 let mut evict_dirty_from_cache = false;
@@ -2639,7 +2660,9 @@ impl MarsConnection {
                 if let (Some(sess), Some(obs_epochs)) = (session, reconciled)
                     && matches!(*lc, ConnectionLifecycleState::Live { .. })
                 {
-                    let late_rx = sess.mux_rx_holds_payload_into(&mut deferred_hook);
+                    let late_rx = sess
+                        .mux_rx_holds_payload_into(&mut deferred_hook)
+                        .or_else(|| sess.mux_rx_holds_payload_direct_into(&mut deferred_hook));
                     let (late_rx_unscannable, late_payload) =
                         sess.rx_unscannable_and_late_since(late_rx, obs_epochs);
                     if late_rx == Some(true) {
@@ -2905,8 +2928,8 @@ impl MarsConnection {
                     });
                 }
             } else if let Some((sess, obs_epochs)) = raw_pushed
+                && raw_b_admitted
                 && matches!(*lc, ConnectionLifecycleState::Live { .. })
-                && lock_unpoisoned(&self.session_cache).contains_sid(sess.sid())
             {
                 // Raw `checkin_session` replacement / admission (`Round-23 #4`,
                 // `Round-24 #3/#4`): revalidate newly admitted `B` under
@@ -3178,8 +3201,10 @@ impl MarsConnection {
             let action = {
                 let mut lc = self.lifecycle.lock();
                 let _ = self.effective_lifecycle_locked(&mut lc);
+                let current_mux = Arc::clone(&lock_unpoisoned(&self.multiplexer));
                 let (action, _) = self.reconcile_rejected_cached_entry_locked(
                     &mut lc,
+                    &current_mux,
                     CachedMarsSession::Transport(Box::new(transport)),
                     Some(rx_probe),
                     &mut deferred_hook,

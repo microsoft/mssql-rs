@@ -1761,6 +1761,13 @@ impl NetworkTransport {
             .map(|session| session.mux_rx_holds_payload_direct_into(deferred_sink))
     }
 
+    /// Unlocked counterpart to [`Self::probe_smp_rx_payload_direct_into`]
+    /// (`Round-28 #1`).
+    pub(crate) fn probe_smp_rx_payload_direct(&self) -> Option<Option<bool>> {
+        self.smp_session()
+            .map(SmpSession::mux_rx_holds_payload_direct)
+    }
+
     /// Evaluates whether an already-collected [`Self::probe_smp_rx_payload`]
     /// result leaves an unscannable inbound payload possible for this session.
     pub(crate) fn rx_probe_is_unscannable(&self, rx_probe: Option<Option<bool>>) -> bool {

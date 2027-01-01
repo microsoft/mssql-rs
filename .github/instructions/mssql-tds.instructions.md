@@ -812,6 +812,26 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   settlement after stale `None` with free-cell `16` vs `20`/txn/prefix, two-hold split on rejected
   reset client `B`, and held `self.multiplexer` across `Clean` and dirty single-owner verifier
   snapshots with concurrent `16` vs `20`/txn, falsifying every guard independently.
+- Whenever a check-in, drop, or op-first reset-guard drop evaluates an earlier RX probe that
+  returned inconclusive (`Some(None)`) — whether from a transient cell hold or `task_wanted` on a
+  free cell — re-probe via the direct non-I/O helper just before deciding (preserving any earlier
+  positive) so a free cell never falsely aborts healthy siblings; clone `self.multiplexer` at the
+  top of `finish_cache_push_inner` *before* pushing or reconciling evicted entries so no blocking
+  mux mutex lock ever sits after an evicted entry's last RX/epoch check; and on a reset guard's
+  final recheck under `lifecycle`, distinguish a non-prefix late epoch after disposal `Done` from
+  a confirmed RX prefix, reconciling the cached entry inside the same `lifecycle` lock (with
+  atomic `was_done` reporting from `rollback_rearm_to_deferred` so `rx_verification_pending` is
+  never leaked on `Open` disposals). *Audit question:* can a stale `None` or `task_wanted` on a
+  free cell cause op-first guard drop or child check-in/drop to abort healthy siblings, can a
+  blocking `self.multiplexer` lock run after an evicted entry's last RX/epoch check without
+  revalidation, or can a reset guard's final recheck retire healthy siblings on a single unscanned
+  nonfatal frame once disposal is `Done`? *Required test shape:* op-first guard drop with busy
+  first probe / `task_wanted` on free cell + child check-in and drop with `task_wanted` on free
+  cell (active sibling send must succeed, `+1`, vs prefix retirement), `finish_cache_push_inner`
+  holding `self.multiplexer` across clean replacement of evicted `A` with concurrent `16`/`20`
+  (zero post-reconcile block), and guard final recheck with single class-16 vs `ERROR(20)`/active
+  txn on both child-first `Done` and op-first racing concurrent clean `Done` (plus held cell),
+  falsifying every guard independently.
   *Audit question:* can a guard release a reset barrier while disposal/invalidation is `InProgress`
   (including during `checkin_client` classification, while waiting on `lifecycle`, or between the
   `phase` check and `Armed` write, or violating the strict `phase` leaf-lock invariant), can

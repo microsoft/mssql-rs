@@ -783,6 +783,15 @@ impl SmpSession {
         )
     }
 
+    /// Unlocked counterpart to [`Self::mux_rx_holds_payload_direct_into`] that
+    /// fires any claimed deferred failure hook before returning (`Round-28 #1`).
+    pub(crate) fn mux_rx_holds_payload_direct(&self) -> Option<bool> {
+        let mut hook = crate::connection::transport::smp::DeferredFailureHook::none();
+        let probe = self.mux_rx_holds_payload_direct_into(&mut hook);
+        hook.fire();
+        probe
+    }
+
     /// Iterative non-recursive step counterpart to [`Self::verify_rx_or_defer`]
     /// (`Round-20 #1`): returns `Err(())` if the cell is already torn down,
     /// `Ok(Some(dirty))` if evaluated immediately (caller loops iteratively),

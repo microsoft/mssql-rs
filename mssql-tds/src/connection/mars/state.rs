@@ -722,29 +722,33 @@ impl MarsClientDisposition {
 
     /// Called under `lifecycle` (after `phase` dropped and `SmpReadCell` /
     /// `entry.core` detected late inbound payload or contended RX) to either
-    /// report fatal (`Some(true)`), defer `mode` (`Some(false)`) when child
-    /// disposal has not yet finished (or when `allow_when_done` is true for a
-    /// transient busy-cell deferral resolved by `SmpReadCell::verify_rx_or_defer`),
-    /// or return `None` if disposal already finished with confirmed late bytes.
+    /// report fatal (`Some((true, 0, _))`), defer `mode` (`Some((false, vgen, was_done))`)
+    /// when child disposal has not yet finished (or when `allow_when_done` is
+    /// true for a transient busy-cell or non-prefix late-epoch deferral), or
+    /// return `None` if disposal already finished with confirmed prefix bytes.
+    /// Sets `rx_verification_pending` ONLY when `arm_verifier_while_open` is
+    /// true OR `phase.disposal == DisposalStage::Done` (`Round-28 #3`).
     pub(super) fn rollback_rearm_to_deferred(
         &self,
         mode: ResetConnectionMode,
         allow_when_done: bool,
-    ) -> Option<(bool, u64)> {
+        arm_verifier_while_open: bool,
+    ) -> Option<(bool, u64, bool)> {
         let mut phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
         if self.fatal_inbound.load(Ordering::Acquire) || phase.fatal_scanner.found {
-            return Some((true, 0));
+            return Some((true, 0, phase.disposal == DisposalStage::Done));
         }
-        if phase.disposal != DisposalStage::Done || allow_when_done {
+        let was_done = phase.disposal == DisposalStage::Done;
+        if !was_done || allow_when_done {
             phase.deferred_rearm = Some(mode);
-            let verifier_gen = if allow_when_done {
+            let verifier_gen = if arm_verifier_while_open || (allow_when_done && was_done) {
                 phase.rx_verification_pending = true;
                 phase.rx_verifier_gen = phase.rx_verifier_gen.wrapping_add(1);
                 phase.rx_verifier_gen
             } else {
                 0
             };
-            Some((false, verifier_gen))
+            Some((false, verifier_gen, was_done))
         } else {
             None
         }
@@ -1532,14 +1536,25 @@ impl Drop for ResetCarrierGuard {
                                     disp.is_dirty_inbound() || refused_dirty || has_queued_bytes;
                                 if dirty {
                                     // Reverse drop order (`drop(op)` before `drop(client)`) on a
-                                    // dirty carrier (`Round-27 #1`): evaluate `(unscannable,
-                                    // post_scan_late)` atomically against the *post-scan*
-                                    // `scanned_epochs`. Retire only on genuinely unscannable
-                                    // RX; if another frame arrived after the queue scan
-                                    // (`post_scan_late`), skip blind invalidation/retirement and
-                                    // hand off to `with_rearm_allowed` (which fences `InFlight`
-                                    // until child disposal if `Open` and honors concurrent `Done`).
-                                    let (rx_unscannable, post_scan_late) = rx_probe
+                                    // dirty carrier (`Round-27 #1`, `Round-28 #1`): refresh an
+                                    // inconclusive (`Some(None)`) probe via the direct non-I/O
+                                    // helper (preserving any earlier positive, which already
+                                    // retired above) so a free cell with `task_wanted = true` or
+                                    // a cleared transient hold never falsely retires healthy
+                                    // siblings; evaluate `(unscannable, post_scan_late)`
+                                    // atomically against *post-scan* `scanned_epochs`. Retire
+                                    // only on genuinely unscannable RX; if another frame arrived
+                                    // after the queue scan (`post_scan_late`), skip blind
+                                    // invalidation/retirement and hand off to `with_rearm_allowed`
+                                    // (which fences `InFlight` until child disposal if `Open` and
+                                    // honors concurrent `Done`).
+                                    let effective_rx = match rx_probe {
+                                        Some(None) => session.as_deref().map(
+                                            crate::connection::transport::smp::SmpSession::mux_rx_holds_payload_direct,
+                                        ),
+                                        other => other,
+                                    };
+                                    let (rx_unscannable, post_scan_late) = effective_rx
                                         .and_then(|probe| {
                                             session.as_deref().map(|s| {
                                                 if let Some(ep) = scanned_epochs {
@@ -1603,7 +1618,14 @@ impl Drop for ResetCarrierGuard {
             // revalidation, and `ResetPhase::InFlight -> Armed`.
             let (rearmed, retired, detached, abort_mux, defer_rx_verify) = {
                 let mut lc = self.mars.lifecycle.lock();
-                let mux_dead = self.mars.multiplexer_is_dead_locked();
+                let current_mux = Arc::clone(
+                    &self
+                        .mars
+                        .multiplexer
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner),
+                );
+                let mux_dead = current_mux.is_stopping_or_dead();
                 let mut retired = false;
                 let mut apply_rearm = |must_retire: bool| {
                     if let ConnectionLifecycleState::Live {
@@ -1648,6 +1670,8 @@ impl Drop for ResetCarrierGuard {
                 // ownership generation (`#1`) so re-checked-out SIDs are never
                 // attributed back to an old guard.
                 let mut defer_rx_verify = None;
+                let mut reconciled_detached = Vec::new();
+                let mut reconciled_abort_mux = None;
                 if rearmed
                     && !retired
                     && let Some((ref sess, obs_epochs, expected_checkout_gen)) = session_epochs
@@ -1656,7 +1680,9 @@ impl Drop for ResetCarrierGuard {
                     let effective_obs = reconciled_epochs
                         .map(|rec| (obs_epochs.0.max(rec.0), obs_epochs.1.max(rec.1)))
                         .unwrap_or(obs_epochs);
-                    let late_rx = sess.mux_rx_holds_payload_into(&mut deferred_hook);
+                    let late_rx = sess
+                        .mux_rx_holds_payload_into(&mut deferred_hook)
+                        .or_else(|| sess.mux_rx_holds_payload_direct_into(&mut deferred_hook));
                     #[cfg(test)]
                     if let Some(disp) = disp_for_rearm.as_deref() {
                         disp.maybe_pause_between_rearm_tiers_for_test();
@@ -1667,13 +1693,16 @@ impl Drop for ResetCarrierGuard {
                     } else {
                         (false, false)
                     };
-                    let confirmed_late = still_owned && (late_payload || late_rx == Some(true));
-                    let unscannable = still_owned && !confirmed_late && rx_unscannable;
-                    if confirmed_late || unscannable {
+                    let confirmed_prefix = still_owned && late_rx == Some(true);
+                    let late_epoch = still_owned && !confirmed_prefix && late_payload;
+                    let unscannable =
+                        still_owned && !confirmed_prefix && !late_epoch && rx_unscannable;
+                    if confirmed_prefix || late_epoch || unscannable {
+                        let allow_when_done = unscannable || late_epoch;
                         match disp_for_rearm.as_deref().and_then(|disp| {
-                            disp.rollback_rearm_to_deferred(self.mode, unscannable)
+                            disp.rollback_rearm_to_deferred(self.mode, allow_when_done, unscannable)
                         }) {
-                            Some((false, verifier_gen)) => {
+                            Some((false, verifier_gen, was_done)) => {
                                 if let ConnectionLifecycleState::Live {
                                     reset: reset @ ResetPhase::Armed(_),
                                     ..
@@ -1682,33 +1711,96 @@ impl Drop for ResetCarrierGuard {
                                     *reset = ResetPhase::InFlight(self.mode);
                                 }
                                 rearmed = false;
-                                if unscannable && let Some(disp) = disp_for_rearm.as_ref() {
-                                    // Fence any already-cached session instance
-                                    // from `MarsSessionCache::pop()` under this
-                                    // same `lifecycle` lock before unlocking
-                                    // (`Round-21 #1`) so a raw `checkout_session`
-                                    // cannot pop it and advance `checkout_generation`
-                                    // ahead of the verifier callback.
-                                    self.mars.mark_pending_rx_locked(
-                                        sess,
-                                        expected_checkout_gen,
-                                        Arc::clone(disp),
-                                    );
-                                    defer_rx_verify = Some((
-                                        Arc::clone(sess),
-                                        effective_obs,
-                                        expected_checkout_gen,
-                                        verifier_gen,
-                                        Arc::clone(disp),
-                                    ));
+                                if let Some(disp) = disp_for_rearm.as_ref() {
+                                    if late_epoch && was_done {
+                                        // Non-prefix late epoch after disposal `Done`
+                                        // (`Round-28 #3`): reconcile the fenced cached
+                                        // entry inside THIS SAME `lifecycle` lock so
+                                        // nonfatal class-16 invalidates once, evicts
+                                        // the dirty session, and re-arms `Reset` (or
+                                        // defers cleanly if held) while fatal `ERROR(20)`
+                                        // or active txn still retires immediately before
+                                        // any held cell unlocks!
+                                        let evicted = self.mars.remove_cached_by_identity_locked(
+                                            sess.sid(),
+                                            Arc::as_ptr(sess) as usize,
+                                            expected_checkout_gen,
+                                        );
+                                        if let Some(evicted) = evicted {
+                                            let (
+                                                should_notify,
+                                                step_retired,
+                                                step_detached,
+                                                step_abort_mux,
+                                                step_re_defer,
+                                            ) = self.mars.reconcile_fenced_cached_entry_locked(
+                                                &mut lc,
+                                                &current_mux,
+                                                disp,
+                                                sess,
+                                                evicted,
+                                                effective_obs,
+                                                verifier_gen,
+                                                Some(self.mode),
+                                                &mut deferred_hook,
+                                            );
+                                            reconciled_detached = step_detached;
+                                            reconciled_abort_mux = step_abort_mux;
+                                            if step_retired {
+                                                retired = true;
+                                            } else if let Some(watermark) = step_re_defer {
+                                                self.mars.mark_pending_rx_locked(
+                                                    sess,
+                                                    expected_checkout_gen,
+                                                    Arc::clone(disp),
+                                                );
+                                                defer_rx_verify = Some((
+                                                    Arc::clone(sess),
+                                                    watermark,
+                                                    expected_checkout_gen,
+                                                    verifier_gen,
+                                                    Arc::clone(disp),
+                                                ));
+                                            } else if should_notify {
+                                                rearmed = true;
+                                            } else {
+                                                *lc = ConnectionLifecycleState::BrokenUnrecoverable;
+                                                retired = true;
+                                            }
+                                        } else {
+                                            let _ =
+                                                disp.clear_rx_verification_if_active(verifier_gen);
+                                            *lc = ConnectionLifecycleState::BrokenUnrecoverable;
+                                            retired = true;
+                                        }
+                                    } else if unscannable {
+                                        // Fence any already-cached session instance
+                                        // from `MarsSessionCache::pop()` under this
+                                        // same `lifecycle` lock before unlocking
+                                        // (`Round-21 #1`) so a raw `checkout_session`
+                                        // cannot pop it and advance `checkout_generation`
+                                        // ahead of the verifier callback.
+                                        self.mars.mark_pending_rx_locked(
+                                            sess,
+                                            expected_checkout_gen,
+                                            Arc::clone(disp),
+                                        );
+                                        defer_rx_verify = Some((
+                                            Arc::clone(sess),
+                                            effective_obs,
+                                            expected_checkout_gen,
+                                            verifier_gen,
+                                            Arc::clone(disp),
+                                        ));
+                                    }
                                 }
                             }
-                            Some((true, _)) => {
+                            Some((true, _, _)) => {
                                 *lc = ConnectionLifecycleState::BrokenUnrecoverable;
                                 retired = true;
                                 rearmed = false;
                             }
-                            None if confirmed_late => {
+                            None if confirmed_prefix || late_epoch => {
                                 *lc = ConnectionLifecycleState::BrokenUnrecoverable;
                                 retired = true;
                                 rearmed = false;
@@ -1721,11 +1813,16 @@ impl Drop for ResetCarrierGuard {
                 // stop gate and terminal generation BEFORE waiting on
                 // `session_cache` (`Round-22 #2`).
                 let (detached, abort_mux) = if retired {
-                    let mux = self.mars.publish_unrecoverable_locked(&mut lc);
-                    let cached = self.mars.clear_session_cache_locked();
-                    (cached, Some(mux))
+                    if let Some(mux) = reconciled_abort_mux {
+                        (reconciled_detached, Some(mux))
+                    } else {
+                        let mux = self.mars.publish_unrecoverable_locked(&mut lc);
+                        let mut cached = self.mars.clear_session_cache_locked();
+                        cached.append(&mut reconciled_detached);
+                        (cached, Some(mux))
+                    }
                 } else {
-                    (Vec::new(), None)
+                    (reconciled_detached, None)
                 };
                 (rearmed, retired, detached, abort_mux, defer_rx_verify)
             };
@@ -2746,6 +2843,19 @@ impl MarsSessionCache {
             .sessions
             .iter()
             .position(|cached| cached.sid() == Some(sid))?;
+        Some(self.sessions.remove(pos))
+    }
+
+    pub(super) fn remove_by_identity(
+        &mut self,
+        sid: u16,
+        session_ptr: usize,
+        checkout_gen: u64,
+    ) -> Option<CachedMarsSession> {
+        let pos = self.sessions.iter().position(|cached| {
+            cached.sid() == Some(sid)
+                && cached.session_identity() == Some((session_ptr, checkout_gen))
+        })?;
         Some(self.sessions.remove(pos))
     }
 
