@@ -693,6 +693,31 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   and ready-on-expired-poll queued completion (including sub-millisecond expiry) asserting
   `TimeoutError` and preserved committed-send facts while keeping `PacketWriter` unaffected,
   falsifying both checks independently.
+- Publish verified scanned epochs atomically under the disposition lock when a deferred verifier
+  reconciles a cached non-fatal entry and clears `rx_verification_pending` (so a subsequent
+  carrier-guard drop never double-invalidates the same frame while still retiring on fresh fatal
+  arrivals); publish the lock-free multiplexer write-stop gate strictly *before* publishing terminal
+  `generation = 0` at every live-mux retirement site (including cache-push `Retire` and
+  carrier-guard retirement) so `is_dead()` is never visible while an already-built sibling can
+  still write; use `rx_probe_is_unscannable` (not strict `Some(false)`) and direct non-I/O
+  stream-cell probes (`probe_rx_payload_direct_into` / `mux_rx_holds_payload_direct_into`) on
+  post-wait and deferred-verifier checks so scannable `FinReceived` closes and free cells with
+  `task_wanted` set never falsely abort, while genuine open-SID empty-cell contention re-defers
+  fenced outside locks; route initially dirty raw `checkin_session` calls through locked
+  reconciliation and revalidate both evicted `A` and admitted replacement `B` under `lifecycle`;
+  and keep `await_write = false` enqueue-only success consistent across inline, handed-over, and
+  queued paths. *Audit question:* can a carrier guard drop after verifier reconciliation double-bump
+  environment version, can `generation = 0` appear ahead of `request_abort_lock_free()` while
+  `multiplexer` is contended, can a second empty-cell hold or `task_wanted` on a free cell abort a
+  scannable `FinReceived`/non-fatal session, can raw `checkin_session` bypass post-wait
+  revalidation on either dirty `A` or replacing `B`, or can `await_write = false` diverge across
+  inline vs. queued paths? *Required test shape:* reset-carrier check-in with held cell + class-16 +
+  guard drop after verifier vs. fresh fatal; holding `mars.multiplexer` across cache-push `Retire`
+  and guard retirement asserting zero sibling wire bytes once `is_dead()` flips; second empty-cell
+  hold before and after scan for class-16+`FIN`, open class-16, and fatal; raw `checkin_session`
+  dirty-`A` prefix-during-`shared_env` and replacing-`B` fatal/prefix/class-16; parked-runtime
+  `task_wanted` free-cell post-wait check without a runtime turn; and `await_write = false` across
+  inline, handed-over, and queued callbacks crossing expiry, falsifying every guard independently.
   *Audit question:* can a guard release a reset barrier while disposal/invalidation is `InProgress`
   (including during `checkin_client` classification, while waiting on `lifecycle`, or between the
   `phase` check and `Armed` write, or violating the strict `phase` leaf-lock invariant), can

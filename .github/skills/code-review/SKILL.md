@@ -1135,6 +1135,21 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   check that standalone `send_until` futures enforce exact per-poll and post-synchronous-completion
   `Instant::now() >= deadline` checks (never `timeout_at` over a ready completion channel), while
   preserving committed-send facts and leaving `PacketWriter`'s separate accounting path untouched.
+- **Atomic epoch publication on verifier reconciliation, stop-gate-before-`gen=0` ordering,
+  `rx_probe_is_unscannable` / direct post-wait probes, and raw check-in dual-participant checks.**
+  When a deferred RX verifier reconciles a cached non-fatal entry and clears pending verification,
+  ask whether it stores the scanned epochs atomically under the disposition lock so a later
+  carrier-guard drop never double-invalidates the same frame; on every live-mux retirement
+  (including cache-push `Retire` and carrier-guard drop), ask whether `request_abort_lock_free()`
+  always precedes `generation = 0` so `is_dead()` can never turn true while an already-built
+  sibling can still write; on post-wait and verifier rechecks, ask whether the code uses
+  `rx_probe_is_unscannable` and direct non-I/O cell probes (never strict `Some(false)` or
+  `task_wanted`-yielding inline probes) so `FinReceived` closes and free cells with `task_wanted`
+  survive while open-SID contention re-defers fenced; on raw `checkin_session`, ask whether
+  initially dirty entries enter locked reconciliation and whether replacement pushes revalidate both
+  evicted `A` and admitted `B` under `lifecycle`; and on `await_write = false`, ask whether inline,
+  handed-over, and queued paths report the same enqueue-only outcome. Require paused-clock tests
+  (never live-clock growth or `thread::sleep` flush delays) and independent mutant falsification.
 - **A configuration knob tested alone hides its interactions.** For each new or changed
   knob, list the other knobs acting on the same response or frame path and look for a
   cross-product test asserting both effects, or a documented exclusion that fails

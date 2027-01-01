@@ -532,16 +532,30 @@ impl MarsClientDisposition {
         }
     }
 
+    /// Updates `phase.reconciled_epochs` monotonically without clearing
+    /// `rx_verification_pending`, used when a post-scan second empty-cell hold
+    /// forces re-deferral after non-fatal reconciliation (`Round-23 #3`).
+    pub(super) fn record_reconciled_epochs(&self, reconciled_epochs: Option<(u64, u64)>) {
+        if let Some(ep) = reconciled_epochs {
+            let mut phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
+            phase.reconciled_epochs = Some(match phase.reconciled_epochs {
+                Some(prev) => (prev.0.max(ep.0), prev.1.max(ep.1)),
+                None => ep,
+            });
+        }
+    }
+
     /// Called when a deferred `SmpReadCell` RX check resolves `dirty == false`
-    /// after a transient busy-cell rollback or child-first busy drop (`#9`, `#10`,
-    /// `Round-20 #6`): checks ownership of `expected_gen`, clears
-    /// `rx_verification_pending` under `lifecycle -> phase`, and releases any
-    /// matching `deferred_rearm` if no fatal error or active disposal /
-    /// invalidation took over meanwhile.
+    /// or reconciles a cached nonfatal payload (`#9`, `#10`, `Round-20 #6`,
+    /// `Round-23 #1`): checks ownership of `expected_gen`, clears
+    /// `rx_verification_pending` and publishes `reconciled_epochs` atomically
+    /// under `lifecycle -> phase`, and releases any matching `deferred_rearm`
+    /// if no fatal error or active disposal / invalidation took over meanwhile.
     pub(super) fn complete_deferred_rx_rearm(
         &self,
         expected_gen: u64,
         mode: Option<ResetConnectionMode>,
+        reconciled_epochs: Option<(u64, u64)>,
         on_rearm: impl FnOnce(ResetConnectionMode),
     ) -> bool {
         let mut phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
@@ -550,6 +564,12 @@ impl MarsClientDisposition {
         }
         phase.rx_verification_pending = false;
         phase.rx_verifier_gen = phase.rx_verifier_gen.wrapping_add(1);
+        if let Some(ep) = reconciled_epochs {
+            phase.reconciled_epochs = Some(match phase.reconciled_epochs {
+                Some(prev) => (prev.0.max(ep.0), prev.1.max(ep.1)),
+                None => ep,
+            });
+        }
         if self.fatal_inbound.load(Ordering::Acquire)
             || phase.fatal_scanner.found
             || phase.disposal == DisposalStage::InProgress
@@ -1508,7 +1528,9 @@ impl Drop for ResetCarrierGuard {
                     } = &mut *lc
                     {
                         if mux_dead || must_retire {
-                            lc.publish_unrecoverable();
+                            // Keep `generation != 0` until `publish_unrecoverable_locked`
+                            // publishes the mux stop gate FIRST below (`Round-23 #2`).
+                            *lc = ConnectionLifecycleState::BrokenUnrecoverable;
                             retired = true;
                             true
                         } else {
@@ -1595,12 +1617,12 @@ impl Drop for ResetCarrierGuard {
                                 }
                             }
                             Some((true, _)) => {
-                                lc.publish_unrecoverable();
+                                *lc = ConnectionLifecycleState::BrokenUnrecoverable;
                                 retired = true;
                                 rearmed = false;
                             }
                             None if confirmed_late => {
-                                lc.publish_unrecoverable();
+                                *lc = ConnectionLifecycleState::BrokenUnrecoverable;
                                 retired = true;
                                 rearmed = false;
                             }
@@ -2411,6 +2433,22 @@ impl CachedMarsSession {
         }
     }
 
+    /// Direct non-I/O counterpart to [`Self::probe_rx_payload_into`] that
+    /// inspects a free cell even when driver demand (`task_wanted`) is set
+    /// (`Round-23 #5`).
+    pub(super) fn probe_rx_payload_direct_into(
+        &self,
+        deferred_sink: &mut crate::connection::transport::smp::DeferredFailureHook,
+    ) -> Option<Option<bool>> {
+        match self {
+            Self::Client(client) => client
+                .transport
+                .as_network()
+                .and_then(|net| net.probe_smp_rx_payload_direct_into(deferred_sink)),
+            Self::Transport(net) => net.probe_smp_rx_payload_direct_into(deferred_sink),
+        }
+    }
+
     pub(super) fn probe_rx_payload(&self) -> Option<Option<bool>> {
         match self {
             Self::Client(client) => client
@@ -2597,6 +2635,29 @@ impl MarsSessionCache {
             .sessions
             .iter()
             .position(|cached| cached.sid() == Some(sid))?;
+        Some(self.sessions.remove(pos))
+    }
+
+    pub(super) fn contains_sid(&self, sid: u16) -> bool {
+        self.sessions.iter().any(|cached| cached.sid() == Some(sid))
+    }
+
+    /// Re-inserts a fenced `pending_rx` entry back into `session_cache` when a
+    /// post-scan second empty-cell hold forces re-deferral (`Round-23 #3`),
+    /// avoiding dropping the transport while the second cell hold is active.
+    pub(super) fn push_fenced_redefer(&mut self, entry: CachedMarsSession) {
+        self.sessions.push(entry);
+    }
+
+    /// Removes and returns the cached entry matching `sid` only when it is no
+    /// longer clean (`!is_smp_clean()`), used after a post-scan re-deferred
+    /// verifier completes cleanly so an already-invalidated entry is never
+    /// left behind for reuse (`Round-23 #3`).
+    pub(super) fn remove_if_not_clean_by_sid(&mut self, sid: u16) -> Option<CachedMarsSession> {
+        let pos = self
+            .sessions
+            .iter()
+            .position(|cached| cached.sid() == Some(sid) && !cached.is_smp_clean())?;
         Some(self.sessions.remove(pos))
     }
 

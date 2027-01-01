@@ -1121,15 +1121,9 @@ impl SmpSession {
             waited_for_peer |= promote;
         };
         let Some(done_rx) = done_rx else {
-            // Inline write+flush finished synchronously. On standalone
-            // `send_until` (`postcommit_interrupt = true`), report timeout if
-            // the synchronous flush completed at/after the deadline while
-            // preserving already-recorded committed-send facts (`thread:5116795875`).
-            if postcommit_interrupt && deadline.is_some_and(|dl| Instant::now() >= dl) {
-                return Err(Error::TimeoutError(TimeoutErrorType::String(
-                    "Timed out waiting for SMP frame write completion".to_string(),
-                )));
-            }
+            // `done_rx == None` is the queued `await_write == false` path; keep
+            // enqueue-only success consistent with inline / handed-over
+            // `await_write == false` (`Round-23 #6`).
             return Ok(waited_for_peer);
         };
 
