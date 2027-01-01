@@ -18,45 +18,57 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
 
 ## A strict oracle
 
-- **Validate peer input against the spec, match SQL Server's response shape per procedure, and
-  separate unsupported spec-valid features from client violations.** When adding or changing
-  request parsers or protocol checks, verify the rules `[MS-TDS]` puts on the client and follow the
-  server reaction the spec names (closing the connection or rejecting the request as required)
-  rather than silently falling back to defaults (`unwrap_or`, `.ok()`, or catch-all match arms) on
-  malformed packets. Never dispatch prepare-only or unimplemented system procedures (such as
-  `sp_prepare`, `sp_cursor*`, or `sp_prepexecrpc`) through a row-returning execution path that emits
-  results SQL Server never sends. Model the measured response or classify unimplemented spec-valid
-  calls as `UnsupportedByMock`. Does omitting an optional argument really match explicit `DEFAULT`,
-  `NULL` or zero? Probe each separately against SQL Server alongside the documented value and wrong
-  wire types. Vary the default flag independently of the encoded payload. For both name and ID,
-  pin metadata separately from rows, diagnostics, output direction, echoed names, NULL versus
-  missing output tokens and subsequent execution. Apply each such parameter contract to every
-  procedure sharing the parameter, probed per procedure: a by-value output handle must not run or
-  release anything, and error states differ. Validate the full request before reporting a
-  procedure error; it must not allocate a handle or count as malformed framing.
-  When rejecting a spec-valid wire feature the mock does not execute (such as unimplemented TDS data
-  types, unimplemented system procedures, or multi-command request batching), verify every token ID,
-  parameter/column flag bit against that exact structure's own bit chart rather than a sibling
-  token's (including TVP `StatusFlags` requiring clear `fByRefValue` and `fDefaultValue` per
-  `MS-TDS 2.2.6.6` while ignoring `FRESERVEDBIT` per `2.2.5.1`; `TVP_COLMETADATA` ignoring
-  `usReserved` bits 10–15 including `0x0800` per `MS-TDS 2.2.5.5.5.1`; and BulkLoad `COLMETADATA`
-  / RPC `StatusFlags` rejecting unnegotiated `fEncrypted` per `MS-TDS 2.2.7.4` / `2.2.6.6`), context-specific allowed type set (such as `MS-TDS 2.2.5.5.5.3`
-  forbidding legacy fixed/non-nullable types in TVP columns), header format/version, required-zero
-  field (such as TVP `DbName` and `ColName`), identifier length cap, max-length bound (such as 2 GB
-  `MAX_LONG_LOB_BYTES` and 8,009-byte `sql_variant`), optional-name rule, and
-  per-base-type property/value width and discrete value domain (such as `DECIMAL`/`NUMERIC` sign
-  `0x00`/`0x01`, `BIT`/`BITN` `0x00`/`0x01`, and date and time values within the ranges SQL
-  Server accepts, including `DATETIMEOFFSET` offsets within ±840 minutes and its local time, per
-  `MS-TDS 2.2.5.5.1.8`, consistently across RPC, TVP, BulkLoad, and `sql_variant`) against
-  the exact `[MS-TDS]` section (and sibling `mssql-tds` encoder/decoder) rather than checking
-  only outer byte bounds, validate
-  its full metadata/value framing and the entire remaining message (all parameters, trailing
-  commands, rows, and terminal tokens) before classifying valid unimplemented input as
-  `ProtocolError::UnsupportedByMock` (closing with zero recorded client protocol violations),
-  reserving `ProtocolError::Protocol` strictly for malformed wire syntax; document the limitation
-  in `mssql-mock-tds/README.md` and test spec-valid unimplemented inputs (including non-NULL
-  payloads, optional metadata tokens, omitted defaulted cells, and empty optional names) separately
-  from truncated or malformed metadata, values, and tails.
+- **Validate peer input against the spec.** When adding or changing request parsers or protocol
+  checks, verify the rules `[MS-TDS]` puts on the client and follow the server reaction the spec
+  names (closing the connection or rejecting the request as required) rather than silently falling
+  back to defaults (`unwrap_or`, `.ok()`, or catch-all match arms) on malformed packets.
+- **Match SQL Server's response shape per procedure.** Never dispatch prepare-only or unimplemented
+  system procedures (such as `sp_prepare`, `sp_cursor*`, or `sp_prepexecrpc`) through a
+  row-returning execution path that emits results SQL Server never sends. Model the measured
+  response or classify unimplemented spec-valid calls as `UnsupportedByMock`. Does omitting an
+  optional argument really match explicit `DEFAULT`, `NULL` or zero? Probe each separately against
+  SQL Server alongside the documented value and wrong wire types. Vary the default flag
+  independently of the encoded payload. For both name and ID, pin metadata separately from rows,
+  diagnostics, output direction, echoed names, NULL versus missing output tokens and subsequent
+  execution. Apply each such parameter contract to every procedure sharing the parameter, probed per
+  procedure: a by-value output handle must not run or release anything, and error states differ.
+  Validate the full request before reporting a procedure error; it must not allocate a handle or
+  count as malformed framing.
+- **Reject spec-valid input the mock does not execute as a mock limitation, never as a client
+  violation.** Such input includes unimplemented system procedures, multi-command request batching,
+  and unimplemented TDS data types (such as `BulkLoad` legacy LOB, `SQL_VARIANT`, or `VECTOR`
+  columns, or `RPCRequest` `SQL_VARIANT`, `UDT`, `TVP`, or `VECTOR` parameters).
+  - **Validity:** Audit every type ID in the spec table 1:1 against the spec's explicit prohibition
+    list (never excluding a type family merely because one client rewrites it), and ask whether a
+    validator rejects any type absent from that list as a client violation. The allowed type set
+    depends on context: a TVP column can be every type `MS-TDS 2.2.5.5.5.3` does not explicitly
+    prohibit (it forbids legacy fixed/non-nullable types), such as CLR `UDT` with
+    `UDT_INFO_IN_RPC` + `PLP` cells and `IMAGE`/`TEXT`/`NTEXT` with `TYPE_INFO` + `TYPE_VARBYTE`.
+    Path-specific forbidden types like `UDTTYPE`/`TVPTYPE` on `BulkLoad` stay client violations.
+  - **Whole-message validation first:** Before classifying the input, validate its full
+    metadata/value framing and the entire remaining message (all parameters, trailing commands,
+    rows, and terminal tokens), and verify it against the exact `[MS-TDS]` section (and sibling
+    `mssql-tds` encoder/decoder) rather than checking only outer byte bounds: every token ID,
+    parameter/column flag bit, header format/version, required-zero field (such as TVP `DbName` and
+    `ColName`), identifier length cap, max-length bound (such as 2 GB `MAX_LONG_LOB_BYTES` and
+    8,009-byte `sql_variant`), optional-name rule, and per-base-type property/value width and
+    discrete value domain (such as `DECIMAL`/`NUMERIC` sign `0x00`/`0x01`, `BIT`/`BITN`
+    `0x00`/`0x01`, and date and time values within the ranges SQL Server accepts, including
+    `DATETIMEOFFSET` offsets within ±840 minutes and its local time, per `MS-TDS 2.2.5.5.1.8`,
+    consistently across RPC, TVP, BulkLoad, and `sql_variant`).
+  - **Flag bits:** Verify each bit against that exact structure's own bit chart rather than a
+    sibling token's. For example, TVP `StatusFlags` require clear `fByRefValue` and `fDefaultValue`
+    per `MS-TDS 2.2.6.6` while ignoring `FRESERVEDBIT` per `2.2.5.1`; `TVP_COLMETADATA` ignores
+    `usReserved` bits 10–15 including `0x0800` per `MS-TDS 2.2.5.5.5.1`; and BulkLoad `COLMETADATA`
+    / RPC `StatusFlags` reject unnegotiated `fEncrypted` per `MS-TDS 2.2.7.4` / `2.2.6.6`.
+  - **Classification:** Close valid unimplemented input cleanly with
+    `ProtocolError::UnsupportedByMock` and zero recorded client protocol violations, reserve
+    `ProtocolError::Protocol` strictly for malformed wire syntax, and document the gap in
+    `mssql-mock-tds/README.md` under `Current limitations`.
+  - **Tests:** Cover spec-valid unimplemented inputs (including non-NULL payloads, optional metadata
+    tokens, omitted defaulted cells, empty optional names, and CLR `UDT` and `IMAGE`/`TEXT`/`NTEXT`
+    TVP columns) asserting zero client violations, separately from truncated or malformed metadata,
+    values, and tails.
 - **Separate storage width from numeric range.** Can a padded value fit its precision and a
   shorter one exceed it? For `DECIMAL`/`NUMERIC`, treat the declared maximum only as a bound
   on encoded width, valid even below the precision's usual width, and accept compact
@@ -83,62 +95,64 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   Drive each rejected request down both transports and assert the close and the unchanged state,
   compare each measured response token by token, and pin each range at its maximum and one past
   it in every container that carries the type.
-- **Propagate framing, header, and request-body parse errors on every connection and dispatch
-  path, preserve buffered bytes across protocol-phase handoffs, and never silently ignore accepted
-  packet types.** Whenever a packet-header, frame, PRELOGIN packet framing (`MS-TDS 2.2.3.1.2`:
-  status `0x00` multi-packet continuation up to `u16::MAX + u16::MAX` = 131,070 bytes — matching the
-  farthest reachable `u16 PL_OFFSET + u16 PL_OPTION_LENGTH` — or `0x01` `EOM` only, rejecting
-  `IGNORE` and either reset bit while ignoring undefined status bits, any EOF or non-`PreLogin`
-  packet before
-  PRELOGIN completes — guarded on the phase-completion boolean rather than accumulator emptiness so
-  0-byte EOF, truncated headers, truncated payloads, empty continuation packets followed by EOF or
-  `LOGIN7`, and direct `LOGIN7` without `PreLogin` all fail — and mid-PRELOGIN packet-type changes)
-  and option-directory (`MS-TDS 2.2.6.5`: required first 6-byte `VERSION` token, `0xFF`
-  `TERMINATOR`, no duplicate or undefined option tokens, all offsets at or after the directory and
-  within the body, exact contiguous non-overlapping partition of the data section with no gaps or
-  trailing bytes, NUL-terminated `INSTOPT`, and exact lengths and client value domains for every
-  spec-defined option — `ENCRYPTION` rejecting `0x82` and undefined values in TDS 7.x while
-  ignoring its 1-byte value in TDS 8.0 strict mode, 4-byte client `THREADID`, `MARS`, `TRACEID`,
-  `FEDAUTHREQUIRED` requiring `0x01`, `NONCEOPT` — not only the option being extracted), or
-  request-body/parameter parser rejects malformed peer input, every
-  connection loop, pre-handshake reader (plain, TDS-wrapped TLS, strict TLS, and legacy),
-  mid-delay attention reader, and request dispatcher must return `Result` and propagate the error
-  rather than collapsing malformed requests into `Ok(None)`, `false`, a lookup-miss `DONE`, or
-  unconsumed bytes pinned at the head of the buffer. Whenever a connection transitions between
-  protocol phases (such as `PRELOGIN` → `LOGIN7` or
-  `LOGIN7`/`FedAuthToken` → `[MC-SMP]`), reassemble multi-packet `LOGIN7` and `FedAuthToken`
-  through `EOM` before replying or switching phases, enforce a message's spec maximum (such as
-  `LOGIN7`'s 128K-1 bytes, `MS-TDS 2.2.6.4`) on each buffered packet rather than at `EOM`,
-  never discard bytes already read into the
-  previous phase's buffer — and during a delayed handshake wait (such as `LOGIN_DELAY_KEY` on a
-  MARS-negotiated connection), recognize `Attention` by type and header-only length (MS-TDS 4.10),
-  leaving every other buffered byte (valid or malformed `[MC-SMP]` framing) to the next phase:
-  read exact phase lengths or replay buffered trailing bytes ahead of the underlying stream so
-  coalesced valid, partial, and malformed follow-up frames are handled identically to separate
-  writes. Whenever a protocol check depends on negotiated configuration (such as `MS-TDS
-  2.2.5.3.3` Trace Activity rejection below TDS 7.4), thread the configured version into both
-  multiplexed and non-multiplexed dispatchers rather than relying on a hard-coded default inside a
-  helper. When publishing per-frame telemetry from a multiplexing loop to a shared store, append
-  `O(1)` incremental deltas rather than cloning full accumulated histories on every frame.
-  Similarly, never silently discard an unfinished multi-packet request when a different packet
-  type arrives mid-message (`MS-TDS 2.2.1.7` requires `EOM | IGNORE` before ending an incomplete
-  request): reject packet-type changes mid-message with a `ProtocolError` on both SMP and non-SMP
-  paths, never accept a request packet type in the header parser without a live response or
-  disconnect path, and reject unexpected packet types in the dispatcher rather than falling into a
-  wildcard returning `Ok(None)` that stalls clients. Pin each path, malformed PRELOGIN directory
-  (missing/non-first `VERSION`, missing `TERMINATOR`, directory-overlapping, pairwise-overlapping,
-  and out-of-bounds option payloads alongside valid adjacent ranges, invalid `MARS`), coalesced
-  phase-handoff reads (valid, partial, and malformed trailing frames, including under
-  `LOGIN_DELAY_KEY`, on plain, wrapped-TLS and strict-TLS listeners), version-gated Trace Activity
-  rejection across SQL batch, RPC, and transaction manager requests on both SMP and non-SMP
-  paths, incremental delta telemetry publication, mid-message packet-type change, and unexpected
-  packet type with a socket-level test asserting immediate EOF or expected response, and test
-  malformed request headers/parameters separately from valid lookup misses so both outcomes stay
-  distinct.
-- Can malformed next-phase bytes mimic cancellation? Test a genuine `Attention` beside a
-  matching type with a wrong length and a matching length with a wrong type. Check the login
-  reply and final violation record, not just the disconnect. On each transport, withhold the
-  last login packet and check for no reply, then send it together with the next phase's frames.
+- **Propagate framing, header, and request-body parse errors on every connection and dispatch path,
+  preserve buffered bytes across protocol-phase handoffs, and never silently ignore accepted packet
+  types.**
+  - **Propagation:** Whenever a packet-header, frame, PRELOGIN framing, option-directory, or
+    request-body/parameter parser rejects malformed peer input, every connection loop, pre-handshake
+    reader (plain, TDS-wrapped TLS, strict TLS, and legacy), mid-delay attention reader, and request
+    dispatcher must return `Result` and propagate the error rather than collapsing malformed
+    requests into `Ok(None)`, `false`, a lookup-miss `DONE`, or unconsumed bytes pinned at the head
+    of the buffer.
+  - **PRELOGIN packet framing (`MS-TDS 2.2.3.1.2`):** Accept status `0x00` (multi-packet
+    continuation up to `u16::MAX + u16::MAX` = 131,070 bytes, matching the farthest reachable
+    `u16 PL_OFFSET + u16 PL_OPTION_LENGTH`) or `0x01` `EOM` only, ignoring undefined status bits.
+    Reject `IGNORE`, either reset bit, mid-PRELOGIN packet-type changes, and any EOF or
+    non-`PreLogin` packet before PRELOGIN completes — guarded on the phase-completion boolean rather
+    than accumulator emptiness so 0-byte EOF, truncated headers, truncated payloads, empty
+    continuation packets followed by EOF or `LOGIN7`, and direct `LOGIN7` without `PreLogin` all
+    fail.
+  - **PRELOGIN option directory (`MS-TDS 2.2.6.5`):** Require a 6-byte `VERSION` token first, the
+    `0xFF` `TERMINATOR`, no duplicate or undefined option tokens, all offsets at or after the
+    directory and within the body, an exact contiguous non-overlapping partition of the data section
+    with no gaps or trailing bytes, NUL-terminated `INSTOPT`, and exact lengths and client value
+    domains for every spec-defined option — `ENCRYPTION` rejecting `0x82` and undefined values in
+    TDS 7.x while ignoring its 1-byte value in TDS 8.0 strict mode, 4-byte client `THREADID`,
+    `MARS`, `TRACEID`, `FEDAUTHREQUIRED` requiring `0x01`, `NONCEOPT` — not only the option being
+    extracted.
+  - **Phase handoffs:** Whenever a connection transitions between protocol phases (such as
+    `PRELOGIN` → `LOGIN7` or `LOGIN7`/`FedAuthToken` → `[MC-SMP]`), reassemble multi-packet `LOGIN7`
+    and `FedAuthToken` through `EOM` before replying or switching phases, enforce a message's spec
+    maximum (such as `LOGIN7`'s 128K-1 bytes, `MS-TDS 2.2.6.4`) on each buffered packet rather than
+    at `EOM`, never discard bytes already read into the previous phase's buffer — and during a
+    delayed handshake wait (such as `LOGIN_DELAY_KEY` on a MARS-negotiated connection), recognize
+    `Attention` by type and header-only length (MS-TDS 4.10), leaving every other buffered byte
+    (valid or malformed `[MC-SMP]` framing) to the next phase: read exact phase lengths or replay
+    buffered trailing bytes ahead of the underlying stream so coalesced valid, partial, and
+    malformed follow-up frames are handled identically to separate writes. Can malformed next-phase
+    bytes mimic cancellation? Test a genuine `Attention` beside a matching type with a wrong length
+    and a matching length with a wrong type. Check the login reply and final violation record, not
+    just the disconnect. On each transport, withhold the last login packet and check for no reply,
+    then send it together with the next phase's frames.
+  - **Negotiated configuration:** Whenever a protocol check depends on negotiated configuration
+    (such as `MS-TDS 2.2.5.3.3` Trace Activity rejection below TDS 7.4), thread the configured
+    version into both multiplexed and non-multiplexed dispatchers rather than relying on a
+    hard-coded default inside a helper.
+  - **Packet types:** Never silently discard an unfinished multi-packet request when a different
+    packet type arrives mid-message (`MS-TDS 2.2.1.7` requires `EOM | IGNORE` before ending an
+    incomplete request): reject packet-type changes mid-message with a `ProtocolError` on both SMP
+    and non-SMP paths, never accept a request packet type in the header parser without a live
+    response or disconnect path, and reject unexpected packet types in the dispatcher rather than
+    falling into a wildcard returning `Ok(None)` that stalls clients.
+  - **Tests:** Pin each path, malformed PRELOGIN directory (missing/non-first `VERSION`, missing
+    `TERMINATOR`, directory-overlapping, pairwise-overlapping, and out-of-bounds option payloads
+    alongside valid adjacent ranges, invalid `MARS`), coalesced phase-handoff reads (valid, partial,
+    and malformed trailing frames, including under `LOGIN_DELAY_KEY`, on plain, wrapped-TLS and
+    strict-TLS listeners), version-gated Trace Activity rejection across SQL batch, RPC, and
+    transaction manager requests on both SMP and non-SMP paths, mid-message packet-type change, and
+    unexpected packet type with a socket-level test asserting immediate EOF or expected response,
+    and test malformed request headers/parameters separately from valid lookup misses so both
+    outcomes stay distinct.
 - **Continue in-flight packet numbering and route every cancellation exit through response
   finalization.** When a response flushes non-EOM packet(s) before a wait or delay, every exit
   that finishes that response — normal completion and an interrupting `Attention` acknowledgment
@@ -210,35 +224,22 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   non-closing sessions in both SID orderings, truncated-header and truncated-payload EOFs, and
   partial-frame rejection in test readers.
 - **Validate every accepted client request stream against `[MS-TDS]` per-request rules before
-  acknowledging it — without blaming conformant clients for mock limitations or optional spec
-  clauses.** Do not accept arbitrary placeholder bytes or unvalidated payloads for any request
-  packet type — including `BulkLoad` `0x07` (`COLMETADATA -> ROW* -> DONE`, rejecting forbidden
-  `XMLTYPE` `0xF1` / `UDTTYPE` `0xF0` / `DECIMALTYPE` `0x37` / `NUMERICTYPE` `0x3F` per MS-TDS
-  2.2.6.1, matching MS-TDS 2.2.5.4.2 native `JSONTYPE` `0xF4` without an invented schema byte, and
-  validating terminal `DONE` Status flags against MS-TDS 2.2.7.6 across both accepted 8- and
-  12-byte body widths rather than checking length alone) and `TransactionManager` `0x0E` (validating
-  the complete `RequestPayload` for every defined `RequestType` per MS-TDS 2.2.6.9 —
-  `ISOLATION_LEVEL`, UTF-16LE name lengths, `XACT_FLAGS.fBeginXact`, optional bracketed
-  `[ISOLATION_LEVEL BEGIN_XACT_NAME]` when `fBeginXact = 1`, non-empty `SAVE_XACT_NAME`, exact
-  lengths, and zero trailing bytes — rather than only checking the 2-byte `RequestType` header);
-  permissive acceptance of malformed streams requires an explicit fault-injection knob. Conversely,
-  when a spec-valid type or feature is not yet implemented by the mock (such as `BulkLoad` legacy
-  LOB, `SQL_VARIANT`, or `VECTOR` columns, or `RPCRequest` `SQL_VARIANT`, `UDT`, `TVP` — including
-  every type not explicitly prohibited by `MS-TDS 2.2.5.5.5.3`, such as CLR `UDT` with
-  `UDT_INFO_IN_RPC` + `PLP` cells and `IMAGE`/`TEXT`/`NTEXT` with `TYPE_INFO` + `TYPE_VARBYTE` —
-  or `VECTOR` parameters, keeping path-specific forbidden types like `UDTTYPE`/`TVPTYPE` on
-  `BulkLoad` as client violations), audit every type ID in the spec table 1:1 against the spec's
-  explicit prohibition list (never excluding a type family merely because one client rewrites it),
-  validate full metadata/value framing first, reject valid unimplemented constructs with a
-  dedicated mock-limitation error that closes cleanly without recording a client protocol
-  violation, and document the gap in `mssql-mock-tds/README.md` under `Current limitations`. Ask
-  whether a validator rejects any type absent from the spec's explicit prohibition list (such as
-  CLR `UDT` or `IMAGE`/`TEXT`/`NTEXT` inside a TVP) or an optional bracketed grammar clause as a
-  client violation, and test valid payloads for every request variant (including omitted optional
-  clauses), spec-valid unimplemented types (including CLR `UDT` and `IMAGE`/`TEXT`/`NTEXT` TVP
-  columns) asserting zero client violations, truncated/partial optional clauses,
-  invalid enum/flag values (across every accepted token width), odd/empty names, forbidden types,
-  and trailing bytes.
+  acknowledging it — without blaming conformant clients for optional spec clauses.** Do not accept
+  arbitrary placeholder bytes or unvalidated payloads for any request packet type — including
+  `BulkLoad` `0x07` (`COLMETADATA -> ROW* -> DONE`, rejecting forbidden `XMLTYPE` `0xF1` / `UDTTYPE`
+  `0xF0` / `DECIMALTYPE` `0x37` / `NUMERICTYPE` `0x3F` per MS-TDS 2.2.6.1, matching MS-TDS 2.2.5.4.2
+  native `JSONTYPE` `0xF4` without an invented schema byte, and validating terminal `DONE` Status
+  flags against MS-TDS 2.2.7.6 across both accepted 8- and 12-byte body widths rather than checking
+  length alone) and `TransactionManager` `0x0E` (validating the complete `RequestPayload` for every
+  defined `RequestType` per MS-TDS 2.2.6.9 — `ISOLATION_LEVEL`, UTF-16LE name lengths,
+  `XACT_FLAGS.fBeginXact`, optional bracketed `[ISOLATION_LEVEL BEGIN_XACT_NAME]` when
+  `fBeginXact = 1`, non-empty `SAVE_XACT_NAME`, exact lengths, and zero trailing bytes — rather than
+  only checking the 2-byte `RequestType` header); permissive acceptance of malformed streams
+  requires an explicit fault-injection knob. Ask whether a validator rejects an optional bracketed
+  grammar clause as a client violation, and test valid payloads for every request variant (including
+  omitted optional clauses), truncated/partial optional clauses, invalid enum/flag values (across
+  every accepted token width), odd/empty names, forbidden types, and trailing bytes. Spec-valid
+  requests the mock does not execute follow the mock-limitation rule above.
 - Does a flag check distinguish `FRESERVEDBIT` (ignore on receipt, MS-TDS 2.2.5.1) from reserved
   fields with no specified receiver action? Test `COMMIT` and `ROLLBACK` with the seven reserved
   `XACT_FLAGS` bits set, both values of `fBeginXact`, and malformed follow-up bytes. Label stricter
@@ -339,13 +340,15 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   telemetry must wait (with a timeout) until every expected connection reports
   `is_transport_closed` (`transport_closed` in bindings) before reading `protocol_violations` or
   final packet/header logs, so late `FIN`/EOF violations cannot escape unread.
-- **Keep incremental telemetry stores coherent after a mid-connection `clear()` without eager
-  pre-lock copies.** An incremental delta publisher appending into a multi-map store while a
-  connection is active can recreate only one map after `clear()` and leave joined views empty or
-  out of sync until disconnect overwrites them; conversely, pre-building an owned fallback snapshot
-  before awaiting the store lock restores quadratic copying whenever another connection or
-  telemetry reader contends on the lock without clearing. If the store is cleared while a live
-  connection is active, does the next
+- **Publish per-frame telemetry as `O(1)` deltas, and keep incremental stores coherent after a
+  mid-connection `clear()` without eager pre-lock copies.** When publishing per-frame telemetry from
+  a multiplexing loop to a shared store, append `O(1)` incremental deltas rather than cloning full
+  accumulated histories on every frame, and pin that publication with a socket-level test. An
+  incremental delta publisher appending into a multi-map store while a connection is active can
+  recreate only one map after `clear()` and leave joined views empty or out of sync until disconnect
+  overwrites them; conversely, pre-building an owned fallback snapshot before awaiting the store
+  lock restores quadratic copying whenever another connection or telemetry reader contends on the
+  lock without clearing. If the store is cleared while a live connection is active, does the next
   published event borrow the accumulated histories across the lock `.await` and build a full
   snapshot across every joined map only after acquiring the lock and seeing the entry missing?
   Publish on a live connection, test contended publication *without* `clear()` (verifying the
