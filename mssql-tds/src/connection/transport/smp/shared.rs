@@ -729,11 +729,16 @@ impl SmpShared {
             && self.caught_up.load(Ordering::SeqCst) < state >> STREAMING_BITS
     }
 
-    /// Registers a one-shot callback fired atomically on the first physical
-    /// transport failure (before waking sessions), with a probe answering whether
-    /// a session retired the connection (see [`PhysicalFailureHook`]). A callback
-    /// registered after the failure was published runs at once, on the caller's
-    /// thread: the driver task can fail before its caller registers.
+    /// Registers a one-shot callback fired on the first physical transport
+    /// failure, with a probe answering whether a session retired the connection
+    /// (see [`PhysicalFailureHook`]). When [`SmpReadCell`] is uncontended, the
+    /// hook runs synchronously on the publishing thread before waking sessions;
+    /// when contended by an active cell holder, publication is deferred until
+    /// that holder releases the cell (and any outer `MarsConnection` locks via
+    /// [`DeferredFailureHook`]) so exact `!io.rx().is_empty()` is observed
+    /// without lock inversion, and sessions are woken again once the hook runs.
+    /// A callback registered after the hook has already fired runs immediately
+    /// on the caller's thread.
     pub(crate) fn set_on_physical_failure(
         &self,
         hook: impl Fn(&dyn Fn() -> bool) + Send + Sync + 'static,
@@ -761,8 +766,9 @@ impl SmpShared {
 
     /// Asks the driver to end the connection as [`FatalSmpError::Retired`], and
     /// marks it retired even when it already failed, so its failure hook never
-    /// recovers it. It takes no lock, so it is safe from any `Drop`; the hook runs
-    /// on the driver task.
+    /// recovers it. It takes no lock, so it is safe from any `Drop`; the hook
+    /// runs on the driver task or on the releasing [`SmpReadCell`] holder if
+    /// terminal publication is deferred across contention.
     pub(crate) fn request_retire(&self) {
         self.retire_requested.store(true, Ordering::Release);
         self.request_abort();
@@ -832,6 +838,7 @@ impl SmpShared {
     /// [`FatalSmpError::Retired`], whichever path publishes it (an abort, an end
     /// of stream, a write error). The hook does not take that from the error: its
     /// probe still answers a retirement requested after the failure is published.
+    #[cfg(test)]
     pub(crate) fn mark_dead(&self, error: FatalSmpError) {
         self.mark_dead_with_cell(error, None);
     }

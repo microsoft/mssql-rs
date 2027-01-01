@@ -266,20 +266,35 @@ impl ActiveRequestToken {
 
 impl Drop for ActiveRequestToken {
     fn drop(&mut self) {
-        let became_idle = {
+        let (became_idle, retired, detached) = {
             let mut lc = self.mars.lifecycle.lock();
             match &mut *lc {
                 ConnectionLifecycleState::Live {
                     active_requests, ..
                 } => {
-                    *active_requests = active_requests.saturating_sub(1);
-                    *active_requests == 0
+                    if self.mars.multiplexer_is_dead_locked() {
+                        // Physical failure already occurred while this request
+                        // was active (deferred failure hook still pending):
+                        // transition directly to `BrokenUnrecoverable` so
+                        // decrementing `active_requests` to 0 cannot allow the
+                        // delayed hook to publish `BrokenIdle`.
+                        *lc = ConnectionLifecycleState::BrokenUnrecoverable;
+                        let detached = self.mars.clear_session_cache_locked();
+                        (true, true, detached)
+                    } else {
+                        *active_requests = active_requests.saturating_sub(1);
+                        (*active_requests == 0, false, Vec::new())
+                    }
                 }
-                _ => false,
+                _ => (false, false, Vec::new()),
             }
         };
+        drop(detached);
         if became_idle {
             self.mars.idle_notify.notify_waiters();
+        }
+        if retired {
+            self.mars.reset_notify.notify_waiters();
         }
     }
 }
@@ -789,14 +804,29 @@ impl ResetCarrierGuard {
             return;
         }
         self.acknowledged = true;
-        if let ConnectionLifecycleState::Live {
-            reset: reset @ ResetPhase::InFlight(_),
-            ..
-        } = &mut *self.mars.lifecycle.lock()
-        {
-            *reset = ResetPhase::Idle;
-        }
+        let (retired, detached) = {
+            let mut lc = self.mars.lifecycle.lock();
+            if let ConnectionLifecycleState::Live {
+                reset: reset @ ResetPhase::InFlight(_),
+                ..
+            } = &mut *lc
+            {
+                if self.mars.multiplexer_is_dead_locked() {
+                    *lc = ConnectionLifecycleState::BrokenUnrecoverable;
+                    (true, self.mars.clear_session_cache_locked())
+                } else {
+                    *reset = ResetPhase::Idle;
+                    (false, Vec::new())
+                }
+            } else {
+                (false, Vec::new())
+            }
+        };
+        drop(detached);
         self.mars.reset_notify.notify_waiters();
+        if retired {
+            self.mars.idle_notify.notify_waiters();
+        }
     }
 
     pub(super) fn attach_client(
@@ -920,27 +950,41 @@ impl Drop for ResetCarrierGuard {
             // and keep `phase` locked across the `ResetPhase::InFlight -> Armed`
             // write so no concurrent `claim_disposal` / `claim_invalidation` can
             // slip between the phase check and publishing `Armed`.
-            let rearmed = {
+            let (rearmed, retired, detached) = {
                 let mut lc = self.mars.lifecycle.lock();
+                let mut retired = false;
+                let mut detached = Vec::new();
                 let mut apply_rearm = || {
                     if let ConnectionLifecycleState::Live {
                         reset: reset @ ResetPhase::InFlight(_),
                         ..
                     } = &mut *lc
                     {
-                        *reset = ResetPhase::Armed(self.mode);
-                        true
+                        if self.mars.multiplexer_is_dead_locked() {
+                            *lc = ConnectionLifecycleState::BrokenUnrecoverable;
+                            detached = self.mars.clear_session_cache_locked();
+                            retired = true;
+                            true
+                        } else {
+                            *reset = ResetPhase::Armed(self.mode);
+                            true
+                        }
                     } else {
                         false
                     }
                 };
-                match disp_for_rearm.as_deref() {
+                let rearmed = match disp_for_rearm.as_deref() {
                     Some(disp) => disp.with_rearm_allowed(self.mode, apply_rearm),
                     None => apply_rearm(),
-                }
+                };
+                (rearmed, retired, detached)
             };
+            drop(detached);
             if rearmed {
                 self.mars.reset_notify.notify_waiters();
+            }
+            if retired {
+                self.mars.idle_notify.notify_waiters();
             }
         } else {
             warn!(
@@ -1572,7 +1616,7 @@ pub(crate) struct MarsSettlementCounts {
 /// bare [`NetworkTransport`] returned by primary-client or background settlement.
 pub(super) enum CachedMarsSession {
     Client(Box<TdsClient>),
-    Transport(NetworkTransport),
+    Transport(Box<NetworkTransport>),
 }
 
 impl CachedMarsSession {
@@ -1796,7 +1840,9 @@ impl MarsSessionCache {
     /// session it replaces, for the caller to drop once the lock is released.
     #[cfg(test)]
     pub(super) fn push(&mut self, transport: NetworkTransport) -> Option<CachedMarsSession> {
-        match self.push_with_outcome(transport) {
+        let (outcome, hook) = self.push_with_outcome(transport);
+        hook.fire();
+        match outcome {
             CachePushOutcome::Admitted => None,
             CachePushOutcome::Dispose { entry, .. } | CachePushOutcome::Retire(entry) => {
                 Some(entry)
@@ -1804,38 +1850,61 @@ impl MarsSessionCache {
         }
     }
 
-    /// Caches a clean transport, returning a typed [`CachePushOutcome`] so a
-    /// confirmed same-SID `io.rx` prefix or known-fatal session retires
-    /// immediately unlocked without re-probing.
+    /// True if any cached session currently holds unread or fatal data.
+    pub(super) fn has_any_unread_or_fatal_data(&self) -> bool {
+        self.sessions
+            .iter()
+            .any(CachedMarsSession::has_unread_or_fatal_data)
+    }
+
+    /// Caches a clean transport, returning a typed [`CachePushOutcome`] and any
+    /// deferred physical-failure hook so callers holding `lifecycle` +
+    /// `session_cache` release both locks before firing the hook (avoiding
+    /// self-deadlock) while retiring confirmed same-SID `io.rx` prefixes or
+    /// known-fatal sessions without re-probing.
     pub(super) fn push_with_outcome(
         &mut self,
         mut transport: NetworkTransport,
-    ) -> CachePushOutcome {
-        let rx_probe = transport.probe_smp_rx_payload();
+    ) -> (
+        CachePushOutcome,
+        crate::connection::transport::smp::DeferredFailureHook,
+    ) {
+        let (rx_probe, deferred_hook) = transport.probe_smp_rx_payload_deferring_hook();
         if transport.unread_has_fatal_error() || rx_probe == Some(Some(true)) {
-            return CachePushOutcome::Retire(CachedMarsSession::Transport(transport));
+            return (
+                CachePushOutcome::Retire(CachedMarsSession::Transport(Box::new(transport))),
+                deferred_hook,
+            );
         }
         if !transport.is_smp_clean() {
-            return CachePushOutcome::Dispose {
-                entry: CachedMarsSession::Transport(transport),
-                rx_probe: Some(rx_probe),
-            };
+            return (
+                CachePushOutcome::Dispose {
+                    entry: CachedMarsSession::Transport(Box::new(transport)),
+                    rx_probe: Some(rx_probe),
+                },
+                deferred_hook,
+            );
         }
         let admission = self.admission(transport.smp_granted_growth());
         if matches!(admission, Admission::Reject) {
-            return CachePushOutcome::Dispose {
-                entry: CachedMarsSession::Transport(transport),
-                rx_probe: Some(rx_probe),
-            };
+            return (
+                CachePushOutcome::Dispose {
+                    entry: CachedMarsSession::Transport(Box::new(transport)),
+                    rx_probe: Some(rx_probe),
+                },
+                deferred_hook,
+            );
         }
         prepare_for_session_cache(&mut transport);
-        match self.admit(CachedMarsSession::Transport(transport), admission) {
+        let outcome = match self.admit(CachedMarsSession::Transport(Box::new(transport)), admission)
+        {
             None => CachePushOutcome::Admitted,
             Some(evicted) => CachePushOutcome::Dispose {
                 entry: evicted,
                 rx_probe: None,
             },
-        }
+        };
+        (outcome, deferred_hook)
     }
 
     /// Caches a clean, already-reset child [`TdsClient`] whose settlement was
@@ -1846,7 +1915,9 @@ impl MarsSessionCache {
         &mut self,
         client: Box<TdsClient>,
     ) -> Option<CachedMarsSession> {
-        match self.push_clean_client_with_outcome(client) {
+        let (outcome, hook) = self.push_clean_client_with_outcome(client);
+        hook.fire();
+        match outcome {
             CachePushOutcome::Admitted => None,
             CachePushOutcome::Dispose { entry, .. } | CachePushOutcome::Retire(entry) => {
                 Some(entry)
@@ -1855,43 +1926,60 @@ impl MarsSessionCache {
     }
 
     /// Caches a clean, already-reset child [`TdsClient`], returning a typed
-    /// [`CachePushOutcome`] so a confirmed same-SID `io.rx` prefix or
-    /// known-fatal session retires immediately unlocked without re-probing.
+    /// [`CachePushOutcome`] and any deferred physical-failure hook so callers
+    /// holding `lifecycle` + `session_cache` release both locks before firing
+    /// the hook.
     pub(super) fn push_clean_client_with_outcome(
         &mut self,
         mut client: Box<TdsClient>,
-    ) -> CachePushOutcome {
+    ) -> (
+        CachePushOutcome,
+        crate::connection::transport::smp::DeferredFailureHook,
+    ) {
         let Some(transport) = client.transport.as_network_mut() else {
-            return CachePushOutcome::Dispose {
-                entry: CachedMarsSession::Client(client),
-                rx_probe: None,
-            };
+            return (
+                CachePushOutcome::Dispose {
+                    entry: CachedMarsSession::Client(client),
+                    rx_probe: None,
+                },
+                crate::connection::transport::smp::DeferredFailureHook::none(),
+            );
         };
-        let rx_probe = transport.probe_smp_rx_payload();
+        let (rx_probe, deferred_hook) = transport.probe_smp_rx_payload_deferring_hook();
         if transport.unread_has_fatal_error() || rx_probe == Some(Some(true)) {
-            return CachePushOutcome::Retire(CachedMarsSession::Client(client));
+            return (
+                CachePushOutcome::Retire(CachedMarsSession::Client(client)),
+                deferred_hook,
+            );
         }
         if !transport.is_smp_clean() {
-            return CachePushOutcome::Dispose {
-                entry: CachedMarsSession::Client(client),
-                rx_probe: Some(rx_probe),
-            };
+            return (
+                CachePushOutcome::Dispose {
+                    entry: CachedMarsSession::Client(client),
+                    rx_probe: Some(rx_probe),
+                },
+                deferred_hook,
+            );
         }
         let admission = self.admission(transport.smp_granted_growth());
         if matches!(admission, Admission::Reject) {
-            return CachePushOutcome::Dispose {
-                entry: CachedMarsSession::Client(client),
-                rx_probe: Some(rx_probe),
-            };
+            return (
+                CachePushOutcome::Dispose {
+                    entry: CachedMarsSession::Client(client),
+                    rx_probe: Some(rx_probe),
+                },
+                deferred_hook,
+            );
         }
         prepare_for_session_cache(transport);
-        match self.admit(CachedMarsSession::Client(client), admission) {
+        let outcome = match self.admit(CachedMarsSession::Client(client), admission) {
             None => CachePushOutcome::Admitted,
             Some(evicted) => CachePushOutcome::Dispose {
                 entry: evicted,
                 rx_probe: None,
             },
-        }
+        };
+        (outcome, deferred_hook)
     }
 
     /// Empties the cache, handing the sessions back to be dropped unlocked.

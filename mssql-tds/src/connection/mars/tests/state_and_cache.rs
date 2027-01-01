@@ -1339,7 +1339,7 @@ async fn session_cache_grown_priority_tie_replacement_and_full_displacement() {
         panic!("expected transport");
     };
     let displaced = cache
-        .push(d_net)
+        .push(*d_net)
         .expect("full cache displaces oldest ungrown entry for grown session");
     assert_eq!(cached_sid(&displaced), (oldest_sid, 0));
     drop(displaced);
@@ -1784,7 +1784,7 @@ async fn session_cache_rejects_session_with_pending_queued_send_after_stale_eom(
                 assert_eq!(cache.len(), 0, "{case}");
                 if armed_reset && !split_stale {
                     assert_eq!(
-                        NetworkWriter::take_settled_reset_dispatched(&mut transport),
+                        NetworkWriter::take_settled_reset_dispatched(&mut *transport),
                         None,
                         "{case}: tracking handle preserved across rejected push"
                     );
@@ -1837,12 +1837,12 @@ async fn session_cache_rejects_session_with_pending_queued_send_after_stale_eom(
                 assert!(transport.is_smp_clean(), "{case}");
                 if armed_reset {
                     assert_eq!(
-                        NetworkWriter::take_settled_reset_dispatched(&mut transport),
+                        NetworkWriter::take_settled_reset_dispatched(&mut *transport),
                         Some(false),
                         "{case}: refused queued reset must report Some(false)"
                     );
                 }
-                assert!(cache.push(transport).is_none(), "{case}: cached");
+                assert!(cache.push(*transport).is_none(), "{case}: cached");
                 assert_eq!(cache.len(), 1, "{case}");
             }
         }

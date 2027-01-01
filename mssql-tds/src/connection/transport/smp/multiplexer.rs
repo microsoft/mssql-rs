@@ -16,7 +16,7 @@ use crate::connection::transport::smp::driver::{SmpDriver, SmpDriverCmd};
 use crate::connection::transport::smp::header::SMP_HEADER_SIZE;
 use crate::connection::transport::smp::io::{
     InlineRead, InlineWrite, MAX_INLINE_FRAMES, SmpReadCell, WriteGate, read_inline,
-    read_inline_for_reuse, write_ack_inline, write_inline,
+    write_ack_inline, write_inline,
 };
 use crate::connection::transport::smp::session::{
     SmpRecvGrowthPool, SmpRecvWindow, SmpSessionCore, SmpSessionState,
@@ -181,18 +181,35 @@ impl SmpMultiplexer {
     /// surface peer `FIN` frames that arrived while outside `block_on` should
     /// await [`Self::see_arrived`].
     pub(crate) fn probe_arrived(&self) -> ReuseProbe {
+        let (probe, hook) = self.probe_arrived_deferring_hook();
+        hook.fire();
+        probe
+    }
+
+    /// As [`Self::probe_arrived`], returning any deferred physical-failure hook
+    /// so callers holding outer `MarsConnection` locks can release them first.
+    pub(crate) fn probe_arrived_deferring_hook(
+        &self,
+    ) -> (ReuseProbe, super::io::DeferredFailureHook) {
         if self.is_dead() {
-            return ReuseProbe::Stopped;
+            return (ReuseProbe::Stopped, super::io::DeferredFailureHook::none());
         }
         let mut budget = MAX_INLINE_FRAMES;
-        match read_inline_for_reuse(&self.io, &self.shared, &self.driver_waker, &mut budget) {
+        let (res, hook) = super::io::read_inline_for_reuse_deferring_hook(
+            &self.io,
+            &self.shared,
+            &self.driver_waker,
+            &mut budget,
+        );
+        let probe = match res {
             InlineRead::WouldBlock => ReuseProbe::Clean,
             InlineRead::Stopped => ReuseProbe::Stopped,
             InlineRead::Busy
             | InlineRead::Budget
             | InlineRead::Incomplete
             | InlineRead::OwnData => ReuseProbe::Busy,
-        }
+        };
+        (probe, hook)
     }
 
     /// Returns `true` only when [`Self::probe_arrived`] finds the stream alive
@@ -332,6 +349,14 @@ impl SmpMultiplexer {
             Ok(res) => res,
             Err(_) => Ok(()),
         }
+    }
+
+    /// Lock-free, callback-free stop gate: marks the multiplexer dead so no
+    /// sibling can open a new SID (`SYN`) or send a frame while the caller
+    /// still holds outer locks (such as `MarsConnection::lifecycle`), before
+    /// the unlocked `abort()` completes terminal publication.
+    pub(crate) fn request_abort_lock_free(&self) {
+        self.shared.request_abort();
     }
 
     /// Synchronously aborts the physical transport without awaiting graceful
@@ -531,6 +556,18 @@ impl SmpSession {
     /// Returns `None` when the I/O cell is contended or torn down.
     pub(crate) fn mux_rx_holds_payload(&self) -> Option<bool> {
         super::io::probe_rx_holds_payload_for(&self.mux.io, &self.mux.shared, self.entry.sid)
+    }
+
+    /// As [`Self::mux_rx_holds_payload`], returning any deferred failure hook
+    /// so callers holding `MarsConnection` locks can release them first.
+    pub(crate) fn mux_rx_holds_payload_deferring_hook(
+        &self,
+    ) -> (Option<bool>, super::io::DeferredFailureHook) {
+        super::io::probe_rx_holds_payload_for_deferring_hook(
+            &self.mux.io,
+            &self.mux.shared,
+            self.entry.sid,
+        )
     }
 
     /// True when the multiplexer's undispatched read buffer (`io.rx`) is

@@ -3225,7 +3225,6 @@ impl TdsPacketReader for NetworkTransport {
     }
 
     async fn read_byte(&mut self) -> TdsResult<u8> {
-        self.set_smp_verified_token_boundary(false);
         loop {
             if let Some(value) = self.try_read_byte() {
                 return Ok(value);
@@ -3336,7 +3335,6 @@ impl TdsPacketReader for NetworkTransport {
     }
 
     async fn read_bytes(&mut self, buffer: &mut [u8]) -> TdsResult<usize> {
-        self.set_smp_verified_token_boundary(false);
         let mut total_read = 0;
         let mut length_to_read = buffer.len();
         let mut offset = 0;
@@ -3399,7 +3397,6 @@ impl TdsPacketReader for NetworkTransport {
         &mut self,
         buffer: &mut [std::mem::MaybeUninit<u8>],
     ) -> TdsResult<usize> {
-        self.set_smp_verified_token_boundary(false);
         let mut total_read = 0;
         let mut length_to_read = buffer.len();
         let mut offset = 0;
@@ -3513,7 +3510,6 @@ impl TdsPacketReader for NetworkTransport {
     }
 
     async fn skip_bytes(&mut self, skip_count: usize) -> TdsResult<()> {
-        self.set_smp_verified_token_boundary(false);
         let mut length_to_read = skip_count;
         let mut empty_messages = 0u32;
         while length_to_read > 0 {
@@ -3604,6 +3600,7 @@ impl NetworkTransport {
         if ends_response {
             self.note_response_done();
         }
+        self.mark_smp_verified_token_boundary();
         Ok(())
     }
 
@@ -3624,7 +3621,6 @@ impl NetworkTransport {
 
         if token == TokenType::Row as u8 {
             self.tds_read_buffer.consume_bytes(1)?;
-            self.set_smp_verified_token_boundary(false);
             return Ok(Some(RowPauseState {
                 next_column_index: 0,
                 metadata: Arc::clone(metadata),
@@ -3654,7 +3650,6 @@ impl NetworkTransport {
             bitmap
         };
         self.tds_read_buffer.consume_bytes(1 + bitmap_len)?;
-        self.set_smp_verified_token_boundary(false);
         Ok(Some(RowPauseState {
             next_column_index: 0,
             metadata: Arc::clone(metadata),
@@ -3680,6 +3675,9 @@ impl NetworkTransport {
             .as_ref()
             .is_some_and(|bitmap| bitmap[target / 8] & (1 << (target % 8)) != 0)
         {
+            if target + 1 == pause_state.metadata.columns.len() {
+                self.mark_smp_verified_token_boundary();
+            }
             return Ok(Some(ColumnValues::Null));
         }
         if pause_state.decryptor.is_some() {
@@ -3693,7 +3691,9 @@ impl NetworkTransport {
             return Ok(None);
         };
         self.tds_read_buffer.consume_bytes(used)?;
-        self.set_smp_verified_token_boundary(target + 1 == pause_state.metadata.columns.len());
+        if target + 1 == pause_state.metadata.columns.len() {
+            self.mark_smp_verified_token_boundary();
+        }
         Ok(Some(value))
     }
 
@@ -3714,7 +3714,9 @@ impl NetworkTransport {
             .as_ref()
             .is_some_and(|bitmap| bitmap[target / 8] & (1 << (target % 8)) != 0)
         {
-            self.set_smp_verified_token_boundary(target + 1 == pause_state.metadata.columns.len());
+            if target + 1 == pause_state.metadata.columns.len() {
+                self.mark_smp_verified_token_boundary();
+            }
             return Ok(Some((ColumnValues::Null, None)));
         }
         if metadata.data_type != TdsDataType::SsVariant {
@@ -3732,7 +3734,9 @@ impl NetworkTransport {
             return Ok(None);
         };
         self.tds_read_buffer.consume_bytes(used)?;
-        self.set_smp_verified_token_boundary(target + 1 == pause_state.metadata.columns.len());
+        if target + 1 == pause_state.metadata.columns.len() {
+            self.mark_smp_verified_token_boundary();
+        }
         Ok(Some((value, base)))
     }
 
@@ -3759,9 +3763,9 @@ impl NetworkTransport {
             return Ok(None);
         };
         self.tds_read_buffer.consume_bytes(used)?;
-        self.set_smp_verified_token_boundary(
-            stream.is_none() && target + 1 == pause_state.metadata.columns.len(),
-        );
+        if stream.is_none() && target + 1 == pause_state.metadata.columns.len() {
+            self.mark_smp_verified_token_boundary();
+        }
         Ok(Some(stream))
     }
 
@@ -3789,7 +3793,9 @@ impl NetworkTransport {
         };
         let Some(mut stream) = stream else {
             self.tds_read_buffer.consume_bytes(header_used)?;
-            self.set_smp_verified_token_boundary(target + 1 == pause_state.metadata.columns.len());
+            if target + 1 == pause_state.metadata.columns.len() {
+                self.mark_smp_verified_token_boundary();
+            }
             return Ok(Some(None));
         };
         let Some(remaining) = buffered.get(header_used..) else {
@@ -3805,7 +3811,9 @@ impl NetworkTransport {
         let known_total = stream.known_len();
         let total_read = stream.total_read();
         self.tds_read_buffer.consume_bytes(total_used)?;
-        self.set_smp_verified_token_boundary(target + 1 == pause_state.metadata.columns.len());
+        if target + 1 == pause_state.metadata.columns.len() {
+            self.mark_smp_verified_token_boundary();
+        }
         Ok(Some(Some((written, known_total, total_read))))
     }
 
@@ -3821,7 +3829,6 @@ impl NetworkTransport {
         plp_state: &mut PlpPauseState,
         out: &mut ReadBuf<'_>,
     ) -> TdsResult<Option<usize>> {
-        self.set_smp_verified_token_boundary(false);
         let mut budget = MAX_INLINE_FRAMES;
         loop {
             if let Some((used, written)) = plp_state
@@ -3829,6 +3836,12 @@ impl NetworkTransport {
                 .try_read_buffered(self.tds_read_buffer.get_buffered_slice(), out)?
             {
                 self.tds_read_buffer.consume_bytes(used)?;
+                if plp_state.reached_end()
+                    && plp_state.row_pause_state.next_column_index
+                        >= plp_state.row_pause_state.columns().len()
+                {
+                    self.mark_smp_verified_token_boundary();
+                }
                 return Ok(Some(written));
             }
             if !self.try_read_tds_packet_with_budget(&mut budget)? {
@@ -3913,10 +3926,10 @@ impl NetworkTransport {
             outcome
         };
         self.tds_read_buffer.consume_bytes(consumed)?;
-        let whole_row_done = matches!(outcome, Ok(true))
-            && pause_state.next_column_index >= pause_state.metadata.columns.len();
-        if consumed > 0 || whole_row_done {
-            self.set_smp_verified_token_boundary(whole_row_done);
+        if matches!(outcome, Ok(true))
+            && pause_state.next_column_index >= pause_state.metadata.columns.len()
+        {
+            self.mark_smp_verified_token_boundary();
         }
         outcome.map(|complete| {
             complete
@@ -3931,7 +3944,6 @@ impl NetworkTransport {
         remaining_request_timeout: Option<Duration>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<Tokens> {
-        self.set_smp_verified_token_boundary(false);
         if let ParserContext::ColumnEncryption(enabled) = context {
             self.column_encryption_supported = *enabled;
         }
@@ -3951,7 +3963,7 @@ impl NetworkTransport {
             {
                 self.note_response_done();
             }
-            self.set_smp_verified_token_boundary(true);
+            self.mark_smp_verified_token_boundary();
             return Ok(token);
         }
         let attention_stream = self.attention_sender();
@@ -3970,11 +3982,14 @@ impl NetworkTransport {
         let (error, boundary) = match outcome {
             InterruptibleRead::Completed(result) => {
                 if result.is_ok() {
-                    self.set_smp_verified_token_boundary(true);
+                    self.mark_smp_verified_token_boundary();
                 }
                 return result;
             }
-            InterruptibleRead::Interrupted { error, boundary } => (error, boundary),
+            InterruptibleRead::Interrupted { error, boundary } => {
+                self.clear_smp_verified_token_boundary();
+                (error, boundary)
+            }
         };
         let Some((deadline, completed)) = boundary else {
             self.set_known_dead();
@@ -4048,8 +4063,16 @@ impl NetworkTransport {
             .await
         };
         let (error, boundary) = match outcome {
-            InterruptibleRead::Completed(result) => return result,
-            InterruptibleRead::Interrupted { error, boundary } => (error, boundary),
+            InterruptibleRead::Completed(result) => {
+                if result.is_ok() {
+                    self.mark_smp_verified_token_boundary();
+                }
+                return result;
+            }
+            InterruptibleRead::Interrupted { error, boundary } => {
+                self.clear_smp_verified_token_boundary();
+                (error, boundary)
+            }
         };
         let Some((deadline, completed)) = boundary else {
             self.set_known_dead();
@@ -4098,7 +4121,6 @@ impl NetworkTransport {
         // below must stay unconditional, and no `?` may be introduced between
         // these two points: an early return would drop the cached bitmap and
         // silently cost an allocation on every subsequent row.
-        self.set_smp_verified_token_boundary(false);
         self.attention_settlement = None;
         let attention_stream = self.attention_sender();
         let already_dead = self.is_known_dead_cached();
@@ -4128,11 +4150,14 @@ impl NetworkTransport {
                     result,
                     Ok(RowReadResult::RowWritten | RowReadResult::Token(_))
                 ) {
-                    self.set_smp_verified_token_boundary(true);
+                    self.mark_smp_verified_token_boundary();
                 }
                 return result;
             }
-            InterruptibleRead::Interrupted { error, boundary } => (error, boundary),
+            InterruptibleRead::Interrupted { error, boundary } => {
+                self.clear_smp_verified_token_boundary();
+                (error, boundary)
+            }
         };
         let Some((deadline, completed)) = boundary else {
             self.set_known_dead();
@@ -4168,7 +4193,6 @@ impl NetworkTransport {
     ) -> TdsResult<RowHeader> {
         // Same take/restore as `receive_row_into`: unconditional restore, no `?`
         // between the two points.
-        self.set_smp_verified_token_boundary(false);
         self.attention_settlement = None;
         let attention_stream = self.attention_sender();
         let already_dead = self.is_known_dead_cached();
@@ -4193,11 +4217,14 @@ impl NetworkTransport {
         let (error, boundary) = match outcome {
             InterruptibleRead::Completed(result) => {
                 if matches!(result, Ok(RowHeader::Token(_))) {
-                    self.set_smp_verified_token_boundary(true);
+                    self.mark_smp_verified_token_boundary();
                 }
                 return result;
             }
-            InterruptibleRead::Interrupted { error, boundary } => (error, boundary),
+            InterruptibleRead::Interrupted { error, boundary } => {
+                self.clear_smp_verified_token_boundary();
+                (error, boundary)
+            }
         };
         let Some((deadline, completed)) = boundary else {
             self.set_known_dead();
@@ -4242,7 +4269,6 @@ impl NetworkTransport {
     where
         W: RowWriter + Send + ?Sized,
     {
-        self.set_smp_verified_token_boundary(false);
         self.attention_settlement = None;
         let attention_stream = self.attention_sender();
         let already_dead = self.is_known_dead_cached();
@@ -4265,11 +4291,14 @@ impl NetworkTransport {
                     result,
                     Ok(RowReadResult::RowWritten | RowReadResult::Token(_))
                 ) {
-                    self.set_smp_verified_token_boundary(true);
+                    self.mark_smp_verified_token_boundary();
                 }
                 return result;
             }
-            InterruptibleRead::Interrupted { error, boundary } => (error, boundary),
+            InterruptibleRead::Interrupted { error, boundary } => {
+                self.clear_smp_verified_token_boundary();
+                (error, boundary)
+            }
         };
         let Some((deadline, completed)) = boundary else {
             self.set_known_dead();
@@ -4312,7 +4341,6 @@ impl NetworkTransport {
         cancel_handle: Option<&CancelHandle>,
         out: &mut ReadBuf<'_>,
     ) -> TdsResult<usize> {
-        self.set_smp_verified_token_boundary(false);
         self.attention_settlement = None;
         let attention_stream = self.attention_sender();
         let already_dead = self.is_known_dead_cached();
@@ -4330,8 +4358,20 @@ impl NetworkTransport {
             .await
         };
         let (error, boundary) = match outcome {
-            InterruptibleRead::Completed(result) => return result,
-            InterruptibleRead::Interrupted { error, boundary } => (error, boundary),
+            InterruptibleRead::Completed(result) => {
+                if result.is_ok()
+                    && plp_state.reached_end()
+                    && plp_state.row_pause_state.next_column_index
+                        >= plp_state.row_pause_state.columns().len()
+                {
+                    self.mark_smp_verified_token_boundary();
+                }
+                return result;
+            }
+            InterruptibleRead::Interrupted { error, boundary } => {
+                self.clear_smp_verified_token_boundary();
+                (error, boundary)
+            }
         };
         let Some((deadline, completed)) = boundary else {
             self.set_known_dead();
@@ -4486,7 +4526,7 @@ impl crate::connection::transport::tds_transport::TdsTransport for NetworkTransp
     }
 
     fn reset_reader(&mut self) {
-        self.set_smp_verified_token_boundary(false);
+        self.clear_smp_verified_token_boundary();
         self.tds_read_buffer.change_packet_size(self.packet_size);
         self.tds_read_buffer.reset_to_length(0);
     }

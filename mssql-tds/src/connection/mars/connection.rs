@@ -180,6 +180,26 @@ impl MarsConnection {
         ns.clone_for_mars_session()
     }
 
+    pub(super) fn multiplexer_is_dead_locked(&self) -> bool {
+        lock_unpoisoned(&self.multiplexer).is_dead()
+    }
+
+    pub(super) fn clear_session_cache_locked(&self) -> Vec<CachedMarsSession> {
+        lock_unpoisoned(&self.session_cache).clear()
+    }
+
+    fn is_recovery_eligible_locked(&self) -> bool {
+        self.login_context
+            .as_deref()
+            .is_some_and(|c| c.connect_retry_count > 0)
+            && {
+                let rec = lock_unpoisoned(&self.shared_recovery);
+                rec.session_recovery_negotiated
+                    && !rec.validation_failed
+                    && rec.session_state_table.is_session_recoverable()
+            }
+    }
+
     /// Atomically records physical transport failure (`MS-TDS 2.2.6.4`): enters
     /// `BrokenIdle` only when idle with no active transaction, no in-flight reset,
     /// recovery negotiated and eligible, and not retired by an unsettled session.
@@ -195,16 +215,7 @@ impl MarsConnection {
                     generation,
                 } => {
                     let has_active_txn = lock_unpoisoned(&self.txn_state).descriptor() != 0;
-                    let recovery_eligible = self
-                        .login_context
-                        .as_deref()
-                        .is_some_and(|c| c.connect_retry_count > 0)
-                        && {
-                            let rec = lock_unpoisoned(&self.shared_recovery);
-                            rec.session_recovery_negotiated
-                                && !rec.validation_failed
-                                && rec.session_state_table.is_session_recoverable()
-                        };
+                    let recovery_eligible = self.is_recovery_eligible_locked();
                     // Detach and inspect cached sessions under `lifecycle -> session_cache`
                     // before publishing `BrokenIdle`: unsolicited unread/fatal `DATA`
                     // queued on an idle cached session or a truncated frame left in
@@ -251,6 +262,7 @@ impl MarsConnection {
             *lc = ConnectionLifecycleState::BrokenUnrecoverable;
             let cached = lock_unpoisoned(&self.session_cache).clear();
             let mux = Arc::clone(&lock_unpoisoned(&self.multiplexer));
+            mux.request_abort_lock_free();
             (cached, mux)
         };
         mux.abort();
@@ -416,6 +428,28 @@ impl MarsConnection {
                 if matches!(reset, ResetPhase::InFlight(_)) {
                     return Err(Error::UsageError(format!(
                         "Cannot {action} MARS connection while a connection reset is in flight"
+                    )));
+                }
+                if self.multiplexer_is_dead_locked() {
+                    // Physical transport already died while a deferred failure
+                    // hook has not yet run: never wipe `txn_state` or
+                    // `shared_recovery` disqualifiers before RX classification.
+                    let has_active_txn = lock_unpoisoned(&self.txn_state).descriptor() != 0;
+                    let recovery_eligible = self.is_recovery_eligible_locked();
+                    let has_dirty_cached =
+                        lock_unpoisoned(&self.session_cache).has_any_unread_or_fatal_data();
+                    let detached = if has_active_txn || !recovery_eligible || has_dirty_cached {
+                        *lc = ConnectionLifecycleState::BrokenUnrecoverable;
+                        lock_unpoisoned(&self.session_cache).clear()
+                    } else {
+                        Vec::new()
+                    };
+                    drop(lc);
+                    drop(detached);
+                    self.reset_notify.notify_waiters();
+                    self.idle_notify.notify_waiters();
+                    return Err(Error::ConnectionClosed(format!(
+                        "Cannot {action} on a closed or broken MARS connection"
                     )));
                 }
                 if let Some(mode) = reset_mode {
@@ -596,6 +630,7 @@ impl MarsConnection {
                 *lc = ConnectionLifecycleState::BrokenUnrecoverable;
                 let cached = lock_unpoisoned(&self.session_cache).clear();
                 let mux = Arc::clone(&lock_unpoisoned(&self.multiplexer));
+                mux.request_abort_lock_free();
                 Some((cached, mux))
             } else {
                 None
@@ -842,6 +877,11 @@ impl MarsConnection {
     }
 
     fn checkout_cached_or_open(&self) -> TdsResult<CachedMarsSession> {
+        if self.is_dead() {
+            return Err(Error::ConnectionClosed(
+                "MARS connection is closed or broken".to_string(),
+            ));
+        }
         let mux = Arc::clone(&lock_unpoisoned(&self.multiplexer));
         // Drain unread frames (such as a server FIN or unsolicited DATA for a
         // cached session) first; refuse to open a new SID on a known-EOF mux.
@@ -870,14 +910,14 @@ impl MarsConnection {
             }
         }
         let session = mux.open_session()?;
-        Ok(CachedMarsSession::Transport(
+        Ok(CachedMarsSession::Transport(Box::new(
             NetworkTransport::from_smp_session(session, &self.template()),
-        ))
+        )))
     }
 
     pub(crate) fn checkout_session(&self) -> TdsResult<NetworkTransport> {
         match self.checkout_cached_or_open()? {
-            CachedMarsSession::Transport(net) => Ok(net),
+            CachedMarsSession::Transport(net) => Ok(*net),
             CachedMarsSession::Client(mut client) => {
                 let net = client
                     .take_network_transport_with_template(&self.template())
@@ -896,7 +936,13 @@ impl MarsConnection {
     fn finish_cache_push<T>(
         &self,
         item: T,
-        push: impl FnOnce(&mut MarsSessionCache, T) -> CachePushOutcome,
+        push: impl FnOnce(
+            &mut MarsSessionCache,
+            T,
+        ) -> (
+            CachePushOutcome,
+            crate::connection::transport::smp::DeferredFailureHook,
+        ),
         fallback_entry: impl FnOnce(T) -> CachePushOutcome,
     ) {
         enum DeferredAction {
@@ -912,6 +958,10 @@ impl MarsConnection {
             },
         }
 
+        // Declared BEFORE `lifecycle` / `session_cache` locks so both locks are
+        // guaranteed to drop before any deferred failure hook fires (normal exit
+        // or panic unwind).
+        let mut deferred_hook = crate::connection::transport::smp::DeferredFailureHook::none();
         let action = {
             let mut lc = self.lifecycle.lock();
             if matches!(*lc, ConnectionLifecycleState::Live { .. }) {
@@ -921,12 +971,15 @@ impl MarsConnection {
                     hook();
                 }
                 let mut cache = lock_unpoisoned(&self.session_cache);
-                match push(&mut cache, item) {
+                let (outcome, hook) = push(&mut cache, item);
+                deferred_hook = hook;
+                match outcome {
                     CachePushOutcome::Admitted => DeferredAction::None,
                     CachePushOutcome::Retire(entry) => {
                         *lc = ConnectionLifecycleState::BrokenUnrecoverable;
                         let cached = cache.clear();
                         let mux = Arc::clone(&lock_unpoisoned(&self.multiplexer));
+                        mux.request_abort_lock_free();
                         DeferredAction::Retire { entry, cached, mux }
                     }
                     CachePushOutcome::Dispose { entry, rx_probe } => {
@@ -940,6 +993,7 @@ impl MarsConnection {
                         *lc = ConnectionLifecycleState::BrokenUnrecoverable;
                         let cached = lock_unpoisoned(&self.session_cache).clear();
                         let mux = Arc::clone(&lock_unpoisoned(&self.multiplexer));
+                        mux.request_abort_lock_free();
                         DeferredAction::Retire { entry, cached, mux }
                     }
                     CachePushOutcome::Dispose { entry, rx_probe } => {
@@ -948,6 +1002,7 @@ impl MarsConnection {
                 }
             }
         };
+        deferred_hook.fire();
 
         #[cfg(test)]
         if let Some(hook) = lock_unpoisoned(&self.after_cache_push_for_test).take() {
@@ -982,10 +1037,7 @@ impl MarsConnection {
         if let Some(hook) = lock_unpoisoned(&self.after_checkin_session_rx_probe_for_test).take() {
             hook();
         }
-        if transport.unread_has_fatal_error()
-            || transport.unread_from_token_boundary_has_fatal_error()
-            || rx_probe == Some(Some(true))
-        {
+        if transport.unread_has_fatal_error() || rx_probe == Some(Some(true)) {
             transport.retire_if_request_may_be_active(
                 "checked-in session holds fatal or confirmed inbound SMP prefix",
             );
@@ -998,13 +1050,13 @@ impl MarsConnection {
                 transport,
                 MarsSessionCache::push_with_outcome,
                 |transport| CachePushOutcome::Dispose {
-                    entry: CachedMarsSession::Transport(transport),
+                    entry: CachedMarsSession::Transport(Box::new(transport)),
                     rx_probe: Some(rx_probe),
                 },
             );
         } else {
             self.dispose_rejected_cached_session_with_probe(
-                CachedMarsSession::Transport(transport),
+                CachedMarsSession::Transport(Box::new(transport)),
                 Some(rx_probe),
             );
         }
@@ -1077,7 +1129,7 @@ impl MarsConnection {
                 );
                 return Ok(client);
             }
-            CachedMarsSession::Transport(net) => net,
+            CachedMarsSession::Transport(net) => *net,
         };
         let spare = lock_unpoisoned(&self.spare_settings).pop();
         let mut ns = {
@@ -1218,6 +1270,9 @@ impl MarsConnection {
                 WaitGate,
             }
 
+            // Declared BEFORE `lifecycle` lock so `lc` drops before any
+            // deferred failure hook fires (normal exit or unwind).
+            let mut deferred_hook = crate::connection::transport::smp::DeferredFailureHook::none();
             let step = {
                 let mut lc = self.lifecycle.lock();
                 match &mut *lc {
@@ -1234,7 +1289,9 @@ impl MarsConnection {
                         } else if *active_requests == 0 && mux.idle_catch_up_pending() {
                             Step::CatchUp(mux)
                         } else if *active_requests == 0 {
-                            match mux.probe_arrived() {
+                            let (probe, hook) = mux.probe_arrived_deferring_hook();
+                            deferred_hook = hook;
+                            match probe {
                                 ReuseProbe::Clean => {
                                     // `probe_arrived()` may invoke `poll_read`, inspect
                                     // the socket, and take session locks; recheck bounds
@@ -1291,6 +1348,7 @@ impl MarsConnection {
                     }
                 }
             };
+            deferred_hook.fire();
 
             let wait_failure = match step {
                 Step::Admitted(op) => return Ok(op),

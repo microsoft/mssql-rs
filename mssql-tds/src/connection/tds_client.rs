@@ -1362,9 +1362,9 @@ impl TdsClient {
         if parked_fatal {
             return true;
         }
-        self.transport.as_network().is_some_and(|net| {
-            net.unread_has_fatal_error() || net.unread_from_token_boundary_has_fatal_error()
-        })
+        self.transport
+            .as_network()
+            .is_some_and(NetworkTransport::unread_has_fatal_error)
     }
 
     /// Evaluates check-in disposition *before* `prepare_for_mars_cache` clears state.

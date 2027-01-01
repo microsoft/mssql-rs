@@ -22,7 +22,7 @@ use std::io::ErrorKind;
 use std::ops::Range;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering, fence};
-use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 use std::task::{Context, Poll, Waker, ready};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -81,13 +81,46 @@ pub(crate) struct SmpReadCell {
     delimits_writes: bool,
 }
 
-/// Guard over [`SmpReadCell`]'s [`SmpIo`]. On drop, observes exact
-/// `!io.rx.is_empty()` while still holding the mutex, releases the mutex, and
-/// completes any deferred terminal failure-hook publication via the `SeqCst`
-/// Dekker handshake paired with [`SmpReadCell::publish_terminal_hook`].
+/// Physical-failure hook whose execution was deferred so a caller that probed
+/// [`SmpReadCell`] while holding outer locks (such as `MarsConnection::lifecycle`
+/// or `session_cache`) can drop those locks first and fire the hook unlocked.
+/// Also fires on `Drop` so an unwinding panic never loses the deferred hook.
+#[must_use]
+pub(crate) struct DeferredFailureHook(Option<Arc<SmpShared>>);
+
+impl DeferredFailureHook {
+    pub(crate) fn none() -> Self {
+        Self(None)
+    }
+
+    fn fire_inner(&mut self) {
+        if let Some(shared) = self.0.take() {
+            shared.fire_physical_failure_hook();
+            shared.wake_all_waiters();
+        }
+    }
+
+    pub(crate) fn fire(mut self) {
+        self.fire_inner();
+    }
+}
+
+impl Drop for DeferredFailureHook {
+    fn drop(&mut self) {
+        self.fire_inner();
+    }
+}
+
+/// Guard over [`SmpReadCell`]'s [`SmpIo`]. On release, claims any
+/// `terminal_hook_deferred` strictly under exclusive `SmpIo` ownership (never
+/// swapping `terminal_hook_deferred` while unlocked), records exact
+/// `!io.rx.is_empty()` and `io.stopped = true`, wakes the driver if
+/// `task_wanted` was set, and either fires or returns a [`DeferredFailureHook`]
+/// after unlocking.
 pub(crate) struct SmpIoGuard<'a> {
     io: Option<MutexGuard<'a, SmpIo>>,
     cell: &'a SmpReadCell,
+    wake_driver_on_drop: bool,
 }
 
 impl std::ops::Deref for SmpIoGuard<'_> {
@@ -104,36 +137,62 @@ impl std::ops::DerefMut for SmpIoGuard<'_> {
     }
 }
 
-impl Drop for SmpIoGuard<'_> {
-    fn drop(&mut self) {
-        let rx_non_empty = self.io.as_mut().is_some_and(|io| {
-            if self.cell.terminal_hook_deferred.load(Ordering::Acquire)
-                || self
-                    .cell
-                    .shared
-                    .as_ref()
-                    .and_then(Weak::upgrade)
-                    .is_some_and(|s| s.is_dead())
-            {
+impl SmpIoGuard<'_> {
+    fn release_deferring_hook_inner(&mut self) -> DeferredFailureHook {
+        let Some(mut io) = self.io.take() else {
+            return DeferredFailureHook::none();
+        };
+        let shared = self.cell.shared.as_ref().and_then(Weak::upgrade);
+        // Step 1: check and claim `terminal_hook_deferred` strictly UNDER
+        // exclusive `SmpIo` ownership so the snapshot of `!io.rx.is_empty()`
+        // is guaranteed current and no prior guard can steal a later reader's
+        // handoff.
+        if let Some(shared) = shared.as_ref() {
+            if shared.is_dead() {
                 io.stopped = true;
             }
-            !io.rx.is_empty()
-        });
-        // Release the I/O mutex before firing any deferred failure hook.
-        drop(self.io.take());
-        fence(Ordering::SeqCst);
-        if self
-            .cell
-            .terminal_hook_deferred
-            .swap(false, Ordering::AcqRel)
-            && let Some(shared) = self.cell.shared.as_ref().and_then(Weak::upgrade)
-        {
-            if rx_non_empty {
-                shared.note_truncated_rx_on_failure();
+            if let Some(hook) = self.cell.claim_under_lock(&mut io, shared) {
+                drop(io);
+                if self.wake_driver_on_drop {
+                    self.cell.notify_driver_if_wanted(shared);
+                }
+                return hook;
             }
-            shared.fire_physical_failure_hook();
-            shared.wake_all_waiters();
         }
+        // Step 2: unlock `SmpIo` and notify any driver that set `task_wanted`.
+        drop(io);
+        if self.wake_driver_on_drop
+            && let Some(shared) = shared.as_ref()
+        {
+            self.cell.notify_driver_if_wanted(shared);
+        }
+        #[cfg(test)]
+        tests::run_after_io_guard_unlock();
+        // Step 3: SeqCst Dekker re-check after unlock. Never swap `deferred`
+        // while unlocked: re-acquire exclusive `SmpIo` ownership via `try_lock_io`
+        // first. If `try_lock_io` fails, the current owner holds the cell and is
+        // guaranteed to observe `deferred` before or after it unlocks.
+        fence(Ordering::SeqCst);
+        if self.cell.terminal_hook_deferred.load(Ordering::Acquire)
+            && let Some(shared) = shared
+            && let Some(mut io) = try_lock_io(&self.cell.io)
+        {
+            let hook = self.cell.claim_under_lock(&mut io, &shared);
+            drop(io);
+            if self.wake_driver_on_drop {
+                self.cell.notify_driver_if_wanted(&shared);
+            }
+            if let Some(hook) = hook {
+                return hook;
+            }
+        }
+        DeferredFailureHook::none()
+    }
+}
+
+impl Drop for SmpIoGuard<'_> {
+    fn drop(&mut self) {
+        self.release_deferring_hook_inner().fire();
     }
 }
 
@@ -235,35 +294,59 @@ impl SmpReadCell {
         }
     }
 
-    /// Raw non-blocking mutex lock used only inside terminal publication and
-    /// driver teardown (never fires a recursive deferred hook on drop).
-    pub(crate) fn try_lock_raw_io(&self) -> Option<MutexGuard<'_, SmpIo>> {
-        try_lock_io(&self.io)
+    /// Claims `terminal_hook_deferred` strictly under exclusive `SmpIo`
+    /// ownership, stopping future reads and recording exact `!io.rx.is_empty()`.
+    fn claim_under_lock(
+        &self,
+        io: &mut SmpIo,
+        shared: &Arc<SmpShared>,
+    ) -> Option<DeferredFailureHook> {
+        if self.terminal_hook_deferred.swap(false, Ordering::AcqRel) {
+            io.stopped = true;
+            if !io.rx.is_empty() {
+                shared.note_truncated_rx_on_failure();
+            }
+            Some(DeferredFailureHook(Some(Arc::clone(shared))))
+        } else {
+            None
+        }
+    }
+
+    /// Pairs with `lock_for_driver`'s `SeqCst` fence: wakes the driver task if
+    /// it observed this cell busy and parked with `task_wanted = true`.
+    fn notify_driver_if_wanted(&self, shared: &SmpShared) {
+        fence(Ordering::SeqCst);
+        if self.task_wanted.load(Ordering::Relaxed) {
+            shared.wake_driver();
+        }
     }
 
     /// Synchronizes terminal failure-hook publication with any active holder of
-    /// this cell (paired with [`SmpIoGuard::drop`]).
+    /// this cell (paired with [`SmpIoGuard::release_deferring_hook_inner`]).
+    /// Must only be called when no outer `MarsConnection` locks are held.
     pub(crate) fn publish_terminal_hook(&self, shared: &SmpShared) {
-        if let Some(mut io) = self.try_lock_raw_io() {
-            io.stopped = true;
-            if !io.rx.is_empty() {
-                shared.note_truncated_rx_on_failure();
-            }
-            drop(io);
-            shared.fire_physical_failure_hook();
-            return;
-        }
+        // Store deferred FIRST, then SeqCst fence, then try_lock: either this
+        // try_lock claims exclusive ownership (and wakes the driver if wanted
+        // on unlock), or the current `SmpIoGuard` holder sees `deferred == true`
+        // before or after it unlocks and claims it under exclusive ownership.
         self.terminal_hook_deferred.store(true, Ordering::Release);
         fence(Ordering::SeqCst);
-        if let Some(mut io) = self.try_lock_raw_io() {
-            io.stopped = true;
-            if !io.rx.is_empty() {
-                shared.note_truncated_rx_on_failure();
+        let mut claimed = false;
+        if let Some(mut io) = try_lock_io(&self.io) {
+            #[cfg(test)]
+            tests::run_inside_publish_terminal_hook();
+            if self.terminal_hook_deferred.swap(false, Ordering::AcqRel) {
+                io.stopped = true;
+                if !io.rx.is_empty() {
+                    shared.note_truncated_rx_on_failure();
+                }
+                claimed = true;
             }
             drop(io);
-            if self.terminal_hook_deferred.swap(false, Ordering::AcqRel) {
-                shared.fire_physical_failure_hook();
-            }
+            self.notify_driver_if_wanted(shared);
+        }
+        if claimed {
+            shared.fire_physical_failure_hook();
         }
     }
 
@@ -279,11 +362,14 @@ impl SmpReadCell {
         !self.delimits_writes
     }
 
-    /// Non-blocking lock without setting `task_wanted`.
+    /// Non-blocking lock without setting `task_wanted` (used by inline readers,
+    /// `SmpDriver::drop`, and tests; participates in deferred terminal-hook
+    /// handoff and driver-wake notification on drop).
     pub(crate) fn try_lock_io(&self) -> Option<SmpIoGuard<'_>> {
         try_lock_io(&self.io).map(|io| SmpIoGuard {
             io: Some(io),
             cell: self,
+            wake_driver_on_drop: true,
         })
     }
 
@@ -297,11 +383,13 @@ impl SmpReadCell {
             return Some(SmpIoGuard {
                 io: Some(io),
                 cell: self,
+                wake_driver_on_drop: false,
             });
         }
         self.task_wanted.store(true, Ordering::Relaxed);
-        // Pairs with the fence in `ReleaseNotice::drop`: either this retry sees the
-        // holder's unlock, or the holder sees `task_wanted` and wakes the task.
+        // Pairs with the fence in `ReleaseNotice::drop` / `notify_driver_if_wanted`:
+        // either this retry sees the holder's unlock, or the holder sees
+        // `task_wanted` and wakes the task.
         fence(Ordering::SeqCst);
         #[cfg(test)]
         tests::run_before_driver_retry();
@@ -310,6 +398,7 @@ impl SmpReadCell {
         Some(SmpIoGuard {
             io: Some(io),
             cell: self,
+            wake_driver_on_drop: false,
         })
     }
 
@@ -332,6 +421,7 @@ impl SmpReadCell {
         SmpIoGuard {
             io: Some(io),
             cell: self,
+            wake_driver_on_drop: true,
         }
     }
 
@@ -378,6 +468,14 @@ struct InlineIo<'a> {
     _notice: ReleaseNotice<'a>,
 }
 
+impl InlineIo<'_> {
+    /// Releases the I/O lock (and wakes the driver if wanted), returning any
+    /// claimed deferred physical-failure hook to be fired after outer locks drop.
+    fn release_deferring_hook(mut self) -> DeferredFailureHook {
+        self.io.release_deferring_hook_inner()
+    }
+}
+
 /// How a session reader's own read of the stream ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InlineRead {
@@ -419,7 +517,9 @@ pub(crate) fn read_inline(
     own: Option<u16>,
     budget: &mut usize,
 ) -> InlineRead {
-    read_inline_inner(cell, shared, driver, own, budget, false)
+    let (res, hook) = read_inline_inner(cell, shared, driver, own, budget, false);
+    hook.fire();
+    res
 }
 
 /// Non-blocking check for whether the driver's inbound read buffer (`rx`)
@@ -435,8 +535,25 @@ pub(crate) fn probe_rx_holds_payload_for(
     shared: &SmpShared,
     sid: u16,
 ) -> Option<bool> {
-    let cell = cell.upgrade()?;
-    let io = lock_for_inline(&cell)?;
+    let (probe, hook) = probe_rx_holds_payload_for_deferring_hook(cell, shared, sid);
+    hook.fire();
+    probe
+}
+
+/// As [`probe_rx_holds_payload_for`], returning any deferred physical-failure
+/// hook instead of firing it synchronously so callers holding outer
+/// `MarsConnection` locks (`lifecycle`, `session_cache`) can drop them first.
+pub(crate) fn probe_rx_holds_payload_for_deferring_hook(
+    cell: &Weak<SmpReadCell>,
+    shared: &SmpShared,
+    sid: u16,
+) -> (Option<bool>, DeferredFailureHook) {
+    let Some(cell) = cell.upgrade() else {
+        return (None, DeferredFailureHook::none());
+    };
+    let Some(io) = lock_for_inline(&cell) else {
+        return (None, DeferredFailureHook::none());
+    };
     let held = InlineIo {
         io,
         _notice: ReleaseNotice {
@@ -447,20 +564,23 @@ pub(crate) fn probe_rx_holds_payload_for(
     let holds = holds_payload_for(held.io.rx(), sid);
     #[cfg(test)]
     tests::run_before_probe_rx_unlock();
-    Some(holds)
+    let hook = held.release_deferring_hook();
+    (Some(holds), hook)
 }
 
 /// Like [`read_inline`] with `own = None`, plus a non-destructive OS-level
 /// [`Stream::is_connection_dead`] check when `poll_read` returns `Pending` at
 /// a clean frame boundary so synchronous reuse checks (`saw_arrived`) reject
 /// dead sockets immediately even on a `current_thread` runtime whose I/O
-/// driver has not turned since peer EOF/RST.
-pub(crate) fn read_inline_for_reuse(
+/// driver has not turned since peer EOF/RST, returning any deferred
+/// physical-failure hook so callers holding `MarsConnection::lifecycle` can
+/// drop it first.
+pub(crate) fn read_inline_for_reuse_deferring_hook(
     cell: &Weak<SmpReadCell>,
     shared: &SmpShared,
     driver: &Waker,
     budget: &mut usize,
-) -> InlineRead {
+) -> (InlineRead, DeferredFailureHook) {
     read_inline_inner(cell, shared, driver, None, budget, true)
 }
 
@@ -471,12 +591,12 @@ fn read_inline_inner(
     own: Option<u16>,
     budget: &mut usize,
     check_dead: bool,
-) -> InlineRead {
+) -> (InlineRead, DeferredFailureHook) {
     let Some(cell) = cell.upgrade() else {
-        return InlineRead::Stopped;
+        return (InlineRead::Stopped, DeferredFailureHook::none());
     };
     let Some(io) = lock_for_inline(&cell) else {
-        return InlineRead::Busy;
+        return (InlineRead::Busy, DeferredFailureHook::none());
     };
     let mut held = InlineIo {
         io,
@@ -490,11 +610,11 @@ fn read_inline_inner(
         next_buffered_frame(&held.io.rx),
         Ok(BufferedFrame::Complete(_))
     );
-    drop(held);
+    let hook = held.release_deferring_hook();
     if backlog || outcome == InlineRead::Stopped {
         shared.wake_driver();
     }
-    outcome
+    (outcome, hook)
 }
 
 fn read_held(
@@ -1118,7 +1238,10 @@ pub(crate) fn dispatch_frame(
 }
 
 #[cfg(test)]
-pub(crate) use tests::set_before_write_inline_core_lock;
+pub(crate) use tests::{
+    set_after_io_guard_unlock, set_before_probe_rx_unlock_for_test,
+    set_before_write_inline_core_lock, set_inside_publish_terminal_hook,
+};
 
 #[cfg(test)]
 mod tests {
@@ -1145,14 +1268,42 @@ mod tests {
         static BEFORE_WRITE_INLINE_CORE_LOCK: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static BEFORE_WRITE_ACK_INLINE_CORE_LOCK: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static BEFORE_PROBE_RX_UNLOCK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static AFTER_IO_GUARD_UNLOCK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static INSIDE_PUBLISH_TERMINAL_HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
     }
 
     fn set_before_probe_rx_unlock(hook: impl FnOnce() + 'static) {
         BEFORE_PROBE_RX_UNLOCK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
     }
 
+    pub(crate) fn set_before_probe_rx_unlock_for_test(hook: impl FnOnce() + 'static) {
+        set_before_probe_rx_unlock(hook);
+    }
+
     pub(super) fn run_before_probe_rx_unlock() {
         let hook = BEFORE_PROBE_RX_UNLOCK.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    pub(crate) fn set_after_io_guard_unlock(hook: impl FnOnce() + 'static) {
+        AFTER_IO_GUARD_UNLOCK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn run_after_io_guard_unlock() {
+        let hook = AFTER_IO_GUARD_UNLOCK.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    pub(crate) fn set_inside_publish_terminal_hook(hook: impl FnOnce() + 'static) {
+        INSIDE_PUBLISH_TERMINAL_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn run_inside_publish_terminal_hook() {
+        let hook = INSIDE_PUBLISH_TERMINAL_HOOK.with(|slot| slot.borrow_mut().take());
         if let Some(hook) = hook {
             hook();
         }

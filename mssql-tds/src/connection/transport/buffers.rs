@@ -27,6 +27,11 @@ pub(crate) struct TdsReadBuffer {
     /// Advances whenever bytes may enter or move within `working_buffer`; see
     /// [`ReadMark`].
     generation: u32,
+    /// Monotonic count of TDS payload bytes consumed from this buffer via
+    /// [`Self::consume_bytes`]. Stamped by `NetworkTransport` at verified token
+    /// and whole-row exits so any `>= 1`-byte raw read invalidates boundary
+    /// provenance automatically while a zero-progress dropped wait preserves it.
+    consumed_bytes: u64,
 }
 
 /// Where a read began, so the bytes it consumed can be recovered afterwards.
@@ -49,7 +54,13 @@ impl TdsReadBuffer {
             pending_bytes_offset: 0,
             end_of_message: false,
             generation: 0,
+            consumed_bytes: 0,
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn consumed_bytes(&self) -> u64 {
+        self.consumed_bytes
     }
 
     pub(crate) fn change_packet_size(&mut self, packet_size: u32) {
@@ -180,6 +191,7 @@ impl TdsReadBuffer {
         }
 
         self.buffer_position += byte_count;
+        self.consumed_bytes = self.consumed_bytes.wrapping_add(byte_count as u64);
         if self.buffer_length == self.buffer_position {
             self.buffer_length = 0;
             self.buffer_position = 0;

@@ -229,22 +229,28 @@ impl SmpDriver {
         // Registers this task's waker before anything else, so every later wake
         // (an abort, a reader, the stream) reaches this poll or the next.
         let abort = self.shared.poll_abort_requested(cx);
+        #[cfg(test)]
+        run_before_driver_cell_lock();
         let cell = Arc::clone(&self.cell);
         let Some(mut io) = cell.lock_for_driver() else {
             // Its holder wakes this task once it lets go.
             return Poll::Pending;
         };
+        // Recheck abort/death AFTER acquiring the cell so a `mux.abort()` that
+        // published while we waited on the cell cannot be followed by queued
+        // writes or shutdown-drain reads.
+        let abort = abort || self.shared.poll_abort_requested(cx) || self.shared.is_dead();
         let need_self_wake = self.poll_io(cx, &mut io, abort);
         if let Some(terminal) = &mut self.terminal {
             io.stopped = true;
+            if !io.rx().is_empty() {
+                self.shared.note_truncated_rx_on_failure();
+            }
             if let Terminal::Failed { .. } = terminal {
                 // Any graceful shutdown under way when the task failed hears why,
                 // even when an explicit ungraceful Shutdown owns `active_tx`.
                 if let WriteState::ShuttingDown { done_tx } = &mut io.write {
                     self.orphaned_done.extend(done_tx.take());
-                }
-                if !io.rx().is_empty() {
-                    self.shared.note_truncated_rx_on_failure();
                 }
                 io.stream.abort();
             }
@@ -939,6 +945,9 @@ impl SmpDriver {
     /// outbound writes, flushes, or stream shutdown remain pending, so a peer
     /// blocked sending its response before reading ours cannot deadlock teardown.
     fn poll_drain_shutdown_reads(&mut self, cx: &mut Context<'_>, io: &mut SmpIo) -> LoopStep {
+        if self.shared.is_dead() {
+            return LoopStep::Done;
+        }
         if !io.rx().is_empty() {
             io.advance_rx(io.rx().len());
         }
@@ -1104,8 +1113,10 @@ impl SmpDriver {
         self.published = true;
         let (error, active_tx) = match terminal {
             Terminal::ShutDown { result, done_tx } => {
-                self.shared
-                    .mark_dead(FatalSmpError::Closed("SMP connection closed".to_string()));
+                self.shared.mark_dead_with_cell(
+                    FatalSmpError::Closed("SMP connection closed".to_string()),
+                    Some(&self.cell),
+                );
                 for tx in self.orphaned_done.drain(..) {
                     let _ = tx.send(Err(self.shared.dead_error()));
                 }
@@ -1212,7 +1223,7 @@ impl SmpDriver {
 impl Drop for SmpDriver {
     fn drop(&mut self) {
         if !self.published {
-            if let Some(mut io) = self.cell.try_lock_raw_io() {
+            if let Some(mut io) = self.cell.try_lock_io() {
                 io.stopped = true;
                 if !matches!(self.terminal, Some(Terminal::ShutDown { .. })) {
                     io.stream.abort();
@@ -1245,6 +1256,26 @@ fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
     match (a, b) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
+    }
+}
+
+#[cfg(test)]
+static BEFORE_DRIVER_CELL_LOCK_GLOBAL: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_before_driver_cell_lock(hook: impl FnOnce() + Send + 'static) {
+    *BEFORE_DRIVER_CELL_LOCK_GLOBAL.lock().unwrap() = Some(Box::new(hook));
+}
+
+#[cfg(test)]
+fn run_before_driver_cell_lock() {
+    let hook = BEFORE_DRIVER_CELL_LOCK_GLOBAL
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    if let Some(hook) = hook {
+        hook();
     }
 }
 
