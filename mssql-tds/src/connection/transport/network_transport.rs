@@ -2124,19 +2124,25 @@ impl NetworkTransport {
         self.read_tds_packet().await
     }
 
+    fn finish_framed_tds_packet(&mut self, packet_size: usize) {
+        self.tds_read_buffer.remove_header_from_packet(packet_size);
+        if let Some(TransportIo::Smp(smp)) = self.stream.as_mut() {
+            smp.delivered_payload_bytes +=
+                packet_size.saturating_sub(PacketWriter::PACKET_HEADER_SIZE) as u64;
+        }
+    }
+
     async fn read_tds_packet(&mut self) -> TdsResult<()> {
         let remaining_bytes = self.tds_read_buffer.get_remaining_byte_count();
         if remaining_bytes > 0 {
             // Move the remaining bytes to the beginning of the buffer.
             self.tds_read_buffer.shift_data_to_front();
             let new_packet_size = self.get_new_tds_packet().await?;
-            self.tds_read_buffer
-                .remove_header_from_packet(new_packet_size);
+            self.finish_framed_tds_packet(new_packet_size);
         } else {
             self.tds_read_buffer.reset_to_length(0);
             let new_packet_size = self.get_new_tds_packet().await?;
-            self.tds_read_buffer
-                .remove_header_from_packet(new_packet_size);
+            self.finish_framed_tds_packet(new_packet_size);
         }
         Ok(())
     }
@@ -2181,8 +2187,7 @@ impl NetworkTransport {
         else {
             return Ok(false);
         };
-        self.tds_read_buffer
-            .remove_header_from_packet(new_packet_size);
+        self.finish_framed_tds_packet(new_packet_size);
         Ok(true)
     }
 
@@ -2237,7 +2242,7 @@ impl NetworkTransport {
                 }
                 match self.poll_new_tds_packet_with_budget(context, true, &mut budget) {
                     Ok(Some(packet_size)) => {
-                        self.tds_read_buffer.remove_header_from_packet(packet_size);
+                        self.finish_framed_tds_packet(packet_size);
                     }
                     Ok(None) => {
                         if let Some(TransportIo::Smp(smp)) = self.stream.as_ref() {
@@ -2603,6 +2608,11 @@ impl NetworkTransport {
                         if smp.session.is_dead() {
                             self.set_known_dead();
                         }
+                        if self
+                            .try_expose_retired_fatal_partial_packet(base_offset, bytes_available)
+                        {
+                            return Ok(Some(bytes_available));
+                        }
                         return Err(error);
                     }
                     Poll::Ready(Ok(bytes_read)) => Poll::Ready(bytes_read),
@@ -2613,7 +2623,13 @@ impl NetworkTransport {
                     self.park_partial_packet(base_offset, bytes_available);
                     return Ok(None);
                 }
-                Poll::Ready(0) => return Err(self.closed_mid_packet(bytes_available)),
+                Poll::Ready(0) => {
+                    if self.try_expose_retired_fatal_partial_packet(base_offset, bytes_available) {
+                        self.set_known_dead();
+                        return Ok(Some(bytes_available));
+                    }
+                    return Err(self.closed_mid_packet(bytes_available));
+                }
                 Poll::Ready(bytes_read) => bytes_available += bytes_read,
             }
         }
@@ -3611,15 +3627,7 @@ impl NetworkTransport {
         if length >= 3 {
             self.note_smp_buffered_control_token(&head);
         }
-        // Only non-scanner-walked tokens can sit at an `Inactive` boundary;
-        // buffered DONE/control tokens are already walked natively by
-        // `UnframedTdsServerErrorScanner::feed_prefix`.
-        if !matches!(
-            token_type_byte,
-            0xFD..=0xFF | 0xAA | 0xAB | 0x79 | 0xA9 | 0xAD | 0xED | 0xE4 | 0xA4 | 0xA5 | 0x78
-        ) {
-            self.rearm_smp_fatal_scanner_at_token_boundary();
-        }
+        self.rearm_smp_fatal_scanner_at_token_boundary();
         Ok(())
     }
 

@@ -3,7 +3,6 @@
 
 //! Core [`MarsConnection`] lifecycle, session pool, admission, and carrier hooks.
 
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use tokio::sync::Notify;
@@ -1380,7 +1379,11 @@ impl MarsConnection {
                     net.set_carrier_disposition(Some(Arc::clone(disp)));
                 }
             }
-            client.arm_mars_reset_carrier(guard.mode(), guard.dispatched_hook());
+            client.arm_mars_reset_carrier(
+                guard.mode(),
+                guard.dispatch_gate(),
+                guard.dispatched_hook(),
+            );
         }
         Ok(client)
     }
@@ -1412,7 +1415,9 @@ impl MarsConnection {
                 Some(ResetCarrierGuard {
                     mars: Arc::clone(self),
                     mode,
-                    dispatched: Arc::new(AtomicBool::new(false)),
+                    carrier_state: Arc::new(std::sync::atomic::AtomicU8::new(
+                        crate::connection::transport::smp::shared::CARRIER_OPEN,
+                    )),
                     stamp_track: Arc::new(Mutex::new(None)),
                     attached: Mutex::new(None),
                     settled_for_rearm: false,

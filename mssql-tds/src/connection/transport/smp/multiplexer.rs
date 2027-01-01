@@ -22,7 +22,8 @@ use crate::connection::transport::smp::session::{
     SmpRecvGrowthPool, SmpRecvWindow, SmpSessionCore, SmpSessionState,
 };
 use crate::connection::transport::smp::shared::{
-    FatalSmpError, SendCreditGuard, SmpSessionEntry, SmpShared, TrackedSendHandle,
+    CARRIER_DISPATCHED, CARRIER_OPEN, FatalSmpError, SendCreditGuard, SmpSessionEntry, SmpShared,
+    TrackedSendHandle,
 };
 use crate::core::{CancelHandle, TdsResult};
 use crate::error::{Error, TimeoutErrorType};
@@ -114,22 +115,20 @@ impl SmpMultiplexer {
         self.io.upgrade()
     }
 
-    /// Writes one `DATA` frame on the sender's thread; see [`write_inline`].
+    /// Writes one `DATA` frame on the sender's thread; see [`super::io::write_inline`].
     fn write_inline(
         &self,
         entry: &SmpSessionEntry,
         payload: &[u8],
         gate: WriteGate<'_>,
-        on_committed: impl FnMut(),
     ) -> InlineWrite {
-        super::io::write_inline_with_commit(
+        super::io::write_inline(
             &self.io,
             &self.shared,
             &self.driver_waker,
             entry,
             payload,
             gate,
-            on_committed,
         )
     }
 
@@ -207,7 +206,13 @@ impl SmpMultiplexer {
             &mut budget,
             deferred_sink,
         ) {
-            InlineRead::WouldBlock => ReuseProbe::Clean,
+            InlineRead::WouldBlock => {
+                if self.is_stopping_or_dead() {
+                    ReuseProbe::Stopped
+                } else {
+                    ReuseProbe::Clean
+                }
+            }
             InlineRead::Stopped => ReuseProbe::Stopped,
             InlineRead::Busy
             | InlineRead::Budget
@@ -264,7 +269,7 @@ impl SmpMultiplexer {
             }
             let mut budget = MAX_INLINE_FRAMES;
             match self.read_inline(None, &mut budget) {
-                InlineRead::WouldBlock => return true,
+                InlineRead::WouldBlock => return !self.shared.is_stopping_or_dead(),
                 InlineRead::Stopped => return false,
                 InlineRead::Incomplete => {
                     // A partial frame sits in `rx` and `driver_waker` is already
@@ -470,6 +475,13 @@ pub(crate) struct SendOptions {
 impl SmpSession {
     pub(crate) fn sid(&self) -> u16 {
         self.entry.sid
+    }
+
+    /// Lock-free `(enqueued_payload_epoch, dequeued_payload_epoch)` snapshot
+    /// for detecting late inbound `DATA` arrival or pre-mirror dequeue without
+    /// acquiring `entry.core`.
+    pub(crate) fn payload_epochs(&self) -> (u64, u64) {
+        self.entry.payload_epochs()
     }
 
     /// The multiplexer this session runs on, kept as a connection would keep it.
@@ -747,25 +759,22 @@ impl SmpSession {
                 require_drained: false,
                 track_stamp_refusal: false,
             },
+            None,
             move |_| on_enqueued(),
         )
     }
 
-    /// As [`Self::send_data_with_hook`], configured by [`SendOptions`]. When
-    /// `options.require_drained` is set, inbound payload bytes queued on the
-    /// session or buffered in the stream's read buffer are rejected with
-    /// `Error::ProtocolError` at reservation and again at stamping (see
-    /// [`crate::connection::transport::smp::io::holds_payload_for`]). A sender
-    /// that stops waiting once the frame is queued does not hear a refusal at
-    /// the stamp, unless `options.track_stamp_refusal` is set — in which case
-    /// `on_enqueued` receives a `Some(handle)` whose
-    /// [`TrackedSendHandle::was_refused`] reports stamp or peer-`FIN` refusal.
+    /// As [`Self::send_data_with_hook`], configured by [`SendOptions`] plus an
+    /// optional lock-free `dispatch_gate` (`CARRIER_OPEN -> CARRIER_DISPATCHED`)
+    /// claimed under `entry.core` strictly before stamping/queuing so
+    /// `on_enqueued` always runs outside `entry.core` and `SmpReadCell`.
     pub(crate) async fn send_data_gated(
         &self,
         payload: &[u8],
         deadline: Option<Instant>,
         cancel: Option<&CancelHandle>,
         options: SendOptions,
+        dispatch_gate: Option<&std::sync::atomic::AtomicU8>,
         mut on_enqueued: impl FnMut(Option<TrackedSendHandle>),
     ) -> TdsResult<bool> {
         let SendOptions {
@@ -778,6 +787,7 @@ impl SmpSession {
             deadline,
             cancel,
             require_drained,
+            dispatch_gate,
         };
         // Whether the last wait suspended for the peer's credit, and whether any did.
         let mut promote = false;
@@ -802,13 +812,11 @@ impl SmpSession {
                 tokio::task::coop::consume_budget().await;
             }
 
-            // Written on this thread when nothing else writes ([`write_inline_with_commit`]).
+            // Written on this thread when nothing else writes ([`write_inline`]).
             if inline || promote {
-                match self
-                    .mux
-                    .write_inline(&self.entry, payload, gate, || on_enqueued(None))
-                {
+                match self.mux.write_inline(&self.entry, payload, gate) {
                     InlineWrite::Written => {
+                        on_enqueued(None);
                         #[cfg(test)]
                         self.mux.shared.note_data_frame(true);
                         // As for a queued frame found written, cancellation wins.
@@ -820,12 +828,18 @@ impl SmpSession {
                         return Ok(waited_for_peer);
                     }
                     InlineWrite::HandedOver(done_rx) => {
+                        on_enqueued(None);
                         #[cfg(test)]
                         self.mux.shared.note_data_frame(true);
                         if !await_write {
                             return Ok(waited_for_peer);
                         }
                         break Some(done_rx);
+                    }
+                    InlineWrite::Rejected => {
+                        return Err(Error::ConnectionClosed(
+                            "MARS reset carrier guard was dropped before dispatch".to_string(),
+                        ));
                     }
                     InlineWrite::NotNow => {}
                 }
@@ -958,6 +972,7 @@ impl SmpSession {
             deadline,
             cancel,
             require_drained,
+            dispatch_gate,
         } = gate;
         let mut core = self
             .entry
@@ -993,6 +1008,21 @@ impl SmpSession {
             return Ok(Enqueued::NoCredit {
                 peer: core.awaits_peer_credit(),
             });
+        }
+        if let Some(gate_state) = dispatch_gate
+            && gate_state
+                .compare_exchange(
+                    CARRIER_OPEN,
+                    CARRIER_DISPATCHED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err()
+        {
+            core.release_reserved_send();
+            return Err(Error::ConnectionClosed(
+                "MARS reset carrier guard was dropped before dispatch".to_string(),
+            ));
         }
         // The payload's only copy: the driver stamps the header slot in place and
         // writes this buffer as is, then hands it back for a later frame.
@@ -1031,14 +1061,21 @@ impl SmpSession {
                 credit.disarm();
             }
             core.release_reserved_send();
+            if let Some(gate_state) = dispatch_gate {
+                let _ = gate_state.compare_exchange(
+                    CARRIER_DISPATCHED,
+                    CARRIER_OPEN,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
             drop(core);
             return Err(self.mux.dead_error());
         }
-        // Publish `dispatched = true` + `stamp_track` strictly BEFORE releasing
-        // `entry.core` so `SmpDriver::stamp_cmd` cannot stamp or write byte 0
-        // ahead of a concurrent `ResetCarrierGuard::drop`.
-        on_enqueued(stamp_track);
         drop(core);
+        // Run caller hook strictly OUTSIDE `entry.core` so re-entrant hooks
+        // (e.g. querying `session.state()`) never self-deadlock.
+        on_enqueued(stamp_track);
         #[cfg(test)]
         self.mux.shared.note_data_frame(false);
         Ok(Enqueued::Committed(done_rx))
@@ -1270,6 +1307,11 @@ impl SmpSession {
                 let pre_stamp = core.reserved_sends() > 0;
                 let consumed = core.consume_recv_packet(Instant::now);
                 let recv_epoch = core.recv_payload_epoch();
+                if let Some((ref payload, _)) = consumed
+                    && !payload.is_empty()
+                {
+                    self.entry.note_dequeued_payload();
+                }
                 if consumed.is_none() && !self.is_read_terminal(&core) {
                     let maybe_dropped_unstamped = core.is_closing() && !core.is_syn_stamped();
                     drop(core);

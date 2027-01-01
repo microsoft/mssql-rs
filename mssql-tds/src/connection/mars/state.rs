@@ -473,31 +473,41 @@ impl MarsClientDisposition {
     }
 
     /// Atomically decides whether `ResetCarrierGuard::drop` may release
-    /// `ResetPhase::InFlight -> Armed(mode)` now and runs `on_allowed(fatal)`
+    /// `ResetPhase::InFlight -> Armed(mode)` now and runs `on_allowed(must_retire)`
     /// *while keeping `phase` locked* (caller holds `lifecycle` — strict
     /// `lifecycle -> phase` order), so no concurrent `claim_disposal`,
-    /// `claim_invalidation`, or late fatal mirror (`mark_fatal_inbound` /
-    /// `sync_fatal_scanner`) can slip between the check and the `Armed` write:
-    /// - If `fatal_inbound` or `fatal_scanner.found` is set, calls `on_allowed(true)`
-    ///   so the caller retires to `BrokenUnrecoverable` under `lifecycle`.
+    /// `claim_invalidation`, late outbound reset commitment, late inbound
+    /// `DATA` enqueue/pre-mirror dequeue, or late fatal mirror can slip between
+    /// the check and the `Armed` write:
+    /// - Calls `seal_carrier()` FIRST: if an unacknowledged outbound send won
+    ///   `CARRIER_OPEN -> CARRIER_DISPATCHED`, calls `on_allowed(true)` so the
+    ///   caller retires to `BrokenUnrecoverable` under `lifecycle`.
+    /// - If `fatal_inbound` or `fatal_scanner.found` is set, calls `on_allowed(true)`.
     /// - If `disposal` or `invalidation` is `InProgress`, or if `disposal == Open`
-    ///   and `scanner_sync_gen` advanced since `observed_sync_gen` (child just
-    ///   consumed `COLMETADATA` or dequeued a new chunk while waiting on
-    ///   `lifecycle`), hands off `mode` in `deferred_rearm` and returns `false`.
+    ///   and either `scanner_sync_gen` OR the session's lock-free
+    ///   `(enqueued_payload_epoch, dequeued_payload_epoch)` advanced since the
+    ///   snapshot, hands off `mode` in `deferred_rearm` and returns `false`.
     pub(super) fn with_rearm_allowed(
         &self,
         mode: ResetConnectionMode,
         observed_sync_gen: Option<u64>,
+        session_epochs: Option<(&crate::connection::transport::smp::SmpSession, (u64, u64))>,
+        seal_carrier: impl FnOnce() -> bool,
         on_allowed: impl FnOnce(bool) -> bool,
     ) -> bool {
         let mut phase = self.phase.lock().unwrap_or_else(PoisonError::into_inner);
+        if !seal_carrier() {
+            return on_allowed(true);
+        }
         if self.fatal_inbound.load(Ordering::Acquire) || phase.fatal_scanner.found {
             return on_allowed(true);
         }
+        let late_payload =
+            session_epochs.is_some_and(|(session, observed)| session.payload_epochs() != observed);
         if phase.disposal == DisposalStage::InProgress
             || phase.invalidation == DisposalStage::InProgress
             || (phase.disposal == DisposalStage::Open
-                && observed_sync_gen.is_some_and(|g| phase.scanner_sync_gen != g))
+                && (observed_sync_gen.is_some_and(|g| phase.scanner_sync_gen != g) || late_payload))
         {
             phase.deferred_rearm = Some(mode);
             false
@@ -877,7 +887,7 @@ type AttachedCarrierClient = (
 pub(crate) struct ResetCarrierGuard {
     pub(super) mars: Arc<MarsConnection>,
     pub(super) mode: ResetConnectionMode,
-    pub(super) dispatched: Arc<AtomicBool>,
+    pub(super) carrier_state: Arc<std::sync::atomic::AtomicU8>,
     /// Leaf mutex storing the queued send's refusal handle (`None` for inline
     /// writes or before enqueue); never held while acquiring another lock.
     pub(super) stamp_track: Arc<Mutex<Option<TrackedSendHandle>>>,
@@ -896,7 +906,7 @@ impl std::fmt::Debug for ResetCarrierGuard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ResetCarrierGuard")
             .field("mode", &self.mode)
-            .field("dispatched", &self.dispatched.load(Ordering::Acquire))
+            .field("dispatched", &self.is_dispatched())
             .field("acknowledged", &self.acknowledged)
             .finish()
     }
@@ -907,24 +917,68 @@ impl ResetCarrierGuard {
         self.mode
     }
 
+    pub(crate) fn dispatch_gate(&self) -> Arc<std::sync::atomic::AtomicU8> {
+        Arc::clone(&self.carrier_state)
+    }
+
+    fn is_dispatched(&self) -> bool {
+        self.carrier_state.load(Ordering::Acquire)
+            == crate::connection::transport::smp::shared::CARRIER_DISPATCHED
+    }
+
+    /// Atomically seals this carrier as `CARRIER_RELEASED` when undispatched
+    /// (or confirmed zero-byte refused / cleanly withdrawn), returning `true`
+    /// iff re-arm is permitted and `false` iff an unacknowledged outbound send
+    /// already won `CARRIER_OPEN -> CARRIER_DISPATCHED`.
+    fn seal_undispatched_carrier(&self, refused_unstamped: bool) -> bool {
+        use crate::connection::transport::smp::shared::{CARRIER_OPEN, CARRIER_RELEASED};
+        if self.settled_for_rearm || refused_unstamped {
+            self.carrier_state
+                .store(CARRIER_RELEASED, Ordering::Release);
+            return true;
+        }
+        match self.carrier_state.compare_exchange(
+            CARRIER_OPEN,
+            CARRIER_RELEASED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) | Err(CARRIER_RELEASED) => true,
+            Err(_) => {
+                if self.was_refused_unstamped() {
+                    self.carrier_state
+                        .store(CARRIER_RELEASED, Ordering::Release);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
     pub(crate) fn dispatched_hook(&self) -> Arc<dyn Fn(Option<TrackedSendHandle>) + Send + Sync> {
-        let flag = Arc::clone(&self.dispatched);
+        let state = Arc::clone(&self.carrier_state);
         let track = Arc::clone(&self.stamp_track);
         Arc::new(move |handle| {
             *track.lock().unwrap_or_else(PoisonError::into_inner) = handle;
-            flag.store(true, Ordering::Release);
+            let _ = state.compare_exchange(
+                crate::connection::transport::smp::shared::CARRIER_OPEN,
+                crate::connection::transport::smp::shared::CARRIER_DISPATCHED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
         })
     }
 
     #[cfg(test)]
     pub(super) fn is_dispatched_for_test(&self) -> bool {
-        self.dispatched.load(Ordering::Acquire)
+        self.is_dispatched()
     }
 
     /// True iff this carrier's reset frame was queued to `SmpDriver` and then
     /// definitively refused with zero wire bytes written.
     pub(super) fn was_refused_unstamped(&self) -> bool {
-        if !self.dispatched.load(Ordering::Acquire) {
+        if !self.is_dispatched() {
             return false;
         }
         let guard = self
@@ -935,7 +989,7 @@ impl ResetCarrierGuard {
     }
 
     pub(super) fn was_refused_dirty(&self) -> bool {
-        if !self.dispatched.load(Ordering::Acquire) {
+        if !self.is_dispatched() {
             return false;
         }
         let guard = self
@@ -996,7 +1050,10 @@ impl ResetCarrierGuard {
     pub(crate) fn release_withdrawn(mut self) {
         if !self.acknowledged {
             self.settled_for_rearm = true;
-            self.dispatched.store(false, Ordering::Release);
+            self.carrier_state.store(
+                crate::connection::transport::smp::shared::CARRIER_RELEASED,
+                Ordering::Release,
+            );
         }
     }
 }
@@ -1007,9 +1064,13 @@ impl Drop for ResetCarrierGuard {
             return;
         }
         let refused_unstamped = self.was_refused_unstamped();
-        if !self.dispatched.load(Ordering::Acquire) || refused_unstamped {
+        if !self.is_dispatched() || refused_unstamped {
             let mut disp_for_rearm: Option<Arc<MarsClientDisposition>> = None;
             let mut observed_sync_gen: Option<u64> = None;
+            let mut session_epochs: Option<(
+                Arc<crate::connection::transport::smp::SmpSession>,
+                (u64, u64),
+            )> = None;
             if !self.settled_for_rearm {
                 let attached = self
                     .attached
@@ -1019,9 +1080,9 @@ impl Drop for ResetCarrierGuard {
                 if let Some((weak_session, disp)) = attached {
                     match disp.on_carrier_guard_drop(self.mode) {
                         CarrierDropAction::DeferredToDisposal => {
-                            // Disposal or invalidation is actively running on another
-                            // thread; leave `ResetPhase::InFlight` held until the
-                            // finisher releases or retires it.
+                            if !self.seal_undispatched_carrier(refused_unstamped) {
+                                self.mars.mark_unrecoverable();
+                            }
                             return;
                         }
                         CarrierDropAction::DisposalFinished => {
@@ -1036,6 +1097,9 @@ impl Drop for ResetCarrierGuard {
                             );
                             let confirmed_rx = rx_probe == Some(Some(true));
                             let refused_dirty = self.was_refused_dirty();
+                            let pre_epochs = session
+                                .as_deref()
+                                .map(crate::connection::transport::smp::SmpSession::payload_epochs);
                             let (
                                 in_flight_dequeue,
                                 has_queued_bytes,
@@ -1054,6 +1118,10 @@ impl Drop for ResetCarrierGuard {
                             if in_flight_dequeue {
                                 #[cfg(test)]
                                 disp.maybe_pause_before_defer_for_test();
+                                if !self.seal_undispatched_carrier(refused_unstamped) {
+                                    self.mars.mark_unrecoverable();
+                                    return;
+                                }
                                 if disp.defer_rearm_until_disposal(self.mode) {
                                     // A non-empty chunk was dequeued on the child and
                                     // has not yet mirrored into `carrier_disposition`:
@@ -1116,6 +1184,9 @@ impl Drop for ResetCarrierGuard {
                                 #[cfg(test)]
                                 disp.maybe_pause_before_rearm_lifecycle_for_test();
                                 observed_sync_gen = Some(sync_gen);
+                                if let (Some(sess), Some(ep)) = (session, pre_epochs) {
+                                    session_epochs = Some((sess, ep));
+                                }
                                 disp_for_rearm = Some(disp);
                             }
                         }
@@ -1123,20 +1194,19 @@ impl Drop for ResetCarrierGuard {
                 }
             }
             // Acquire `lifecycle` BEFORE leaf lock `phase` (`lifecycle -> phase`)
-            // and keep `phase` locked across the `ResetPhase::InFlight -> Armed`
-            // write so no concurrent `claim_disposal`, `claim_invalidation`, or
-            // late fatal mirror can slip between the phase check and `Armed`.
+            // and keep `phase` locked across carrier sealing, payload-epoch
+            // revalidation, and `ResetPhase::InFlight -> Armed`.
             let (rearmed, retired, detached, abort_mux) = {
                 let mut lc = self.mars.lifecycle.lock();
                 let mux_dead = self.mars.multiplexer_is_dead_locked();
                 let mut retired = false;
-                let mut apply_rearm = |late_fatal: bool| {
+                let mut apply_rearm = |must_retire: bool| {
                     if let ConnectionLifecycleState::Live {
                         reset: reset @ ResetPhase::InFlight(_),
                         ..
                     } = &mut *lc
                     {
-                        if mux_dead || late_fatal {
+                        if mux_dead || must_retire {
                             *lc = ConnectionLifecycleState::BrokenUnrecoverable;
                             retired = true;
                             true
@@ -1149,10 +1219,17 @@ impl Drop for ResetCarrierGuard {
                     }
                 };
                 let rearmed = match disp_for_rearm.as_deref() {
-                    Some(disp) => {
-                        disp.with_rearm_allowed(self.mode, observed_sync_gen, apply_rearm)
+                    Some(disp) => disp.with_rearm_allowed(
+                        self.mode,
+                        observed_sync_gen,
+                        session_epochs.as_ref().map(|(s, ep)| (s.as_ref(), *ep)),
+                        || self.seal_undispatched_carrier(refused_unstamped),
+                        apply_rearm,
+                    ),
+                    None => {
+                        let sealed = self.seal_undispatched_carrier(refused_unstamped);
+                        apply_rearm(!sealed)
                     }
-                    None => apply_rearm(false),
                 };
                 // Keep `phase` a strict leaf lock: clear `session_cache` and
                 // publish the lock-free mux stop gate after `with_rearm_allowed`

@@ -148,6 +148,23 @@ impl TrackedSendHandle {
     }
 }
 
+/// Lock-free atomic state shared between a MARS [`ResetCarrierGuard`] and the
+/// `[MC-SMP]` outbound send path (`write_inline` / `try_enqueue_data`) so
+/// outbound dispatch commitment (`Open -> Dispatched`) and carrier guard re-arm
+/// release (`Open -> Released`) have a single lock-free atomic winner without
+/// running any callback under `entry.core` or `SmpReadCell`.
+pub(crate) const CARRIER_OPEN: u8 = 0;
+pub(crate) const CARRIER_DISPATCHED: u8 = 1;
+pub(crate) const CARRIER_RELEASED: u8 = 2;
+
+const LIFECYCLE_DEAD: u8 = 1 << 0;
+const LIFECYCLE_RETIRE_REQUESTED: u8 = 1 << 1;
+
+const FLAG_FAILURE_PENDING: u8 = 1 << 0;
+const FLAG_TERMINAL_RX_FINALIZED: u8 = 1 << 1;
+const FLAG_TRUNCATED_RX: u8 = 1 << 2;
+const FLAG_PEER_EOF_OBSERVED: u8 = 1 << 3;
+
 /// Shared state for a single SMP session (`SID`).
 pub(crate) struct SmpSessionEntry {
     pub(crate) sid: u16,
@@ -161,6 +178,13 @@ pub(crate) struct SmpSessionEntry {
     /// Serializes transitions of [`Self::streaming`] with [`SmpShared::stream_state`]
     /// so a concurrent start and clear cannot interleave between flag and count updates.
     streaming_lock: Mutex<()>,
+    /// Lock-free monotonic count of nonempty inbound `DATA` payloads pushed into
+    /// (or discarded post-death from) this session (`dispatch_frame`).
+    enqueued_payload_epoch: AtomicU64,
+    /// Lock-free monotonic mirror of `SmpSessionCore::recv_payload_epoch` bumped
+    /// on every nonempty `DATA` dequeue, allowing `MarsClientDisposition::with_rearm_allowed`
+    /// to detect late queued or pre-mirror dequeued payloads without acquiring `entry.core`.
+    dequeued_payload_epoch: AtomicU64,
     /// Stamp outcome of the latest queued `DATA` frame that opted into refusal
     /// tracking (`SendOptions::track_stamp_refusal`), packed as
     /// `(generation << 2) | status` (`0` = none/stamped, `1` = pending,
@@ -194,12 +218,29 @@ impl SmpSessionEntry {
             send_window_notify: Notify::new(),
             streaming: AtomicBool::new(false),
             streaming_lock: Mutex::new(()),
+            enqueued_payload_epoch: AtomicU64::new(0),
+            dequeued_payload_epoch: AtomicU64::new(0),
             tracked_send: Arc::new(AtomicU64::new(TRACKED_SEND_NONE)),
             #[cfg(test)]
             before_state_lock: Mutex::new(None),
             #[cfg(test)]
             before_dispatch_core_lock: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn note_enqueued_payload(&self) {
+        self.enqueued_payload_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    pub(crate) fn note_dequeued_payload(&self) {
+        self.dequeued_payload_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    pub(crate) fn payload_epochs(&self) -> (u64, u64) {
+        (
+            self.enqueued_payload_epoch.load(Ordering::Acquire),
+            self.dequeued_payload_epoch.load(Ordering::Acquire),
+        )
     }
 
     #[cfg(test)]
@@ -372,7 +413,11 @@ impl SessionTable {
 
 /// Shared state owned jointly by the SMP multiplexer and its I/O driver.
 pub(crate) struct SmpShared {
-    dead: AtomicBool,
+    /// Single `AtomicU8` packing `LIFECYCLE_DEAD` and `LIFECYCLE_RETIRE_REQUESTED`
+    /// so lock-free `request_retire()` and `mark_dead_with_cell`'s
+    /// `fetch_or(LIFECYCLE_DEAD, SeqCst)` share one exact `SeqCst` RMW
+    /// linearization point (a retirement ordered before `dead` always wins).
+    lifecycle_bits: std::sync::atomic::AtomicU8,
     fatal_error: Mutex<Option<FatalSmpError>>,
     sessions: Mutex<SessionTable>,
     on_physical_failure: Mutex<Option<PhysicalFailureHook>>,
@@ -380,15 +425,12 @@ pub(crate) struct SmpShared {
     /// [`Self::request_retire`]). Unlike a queued command, the driver sees it on
     /// its next poll even while a frame write is pending on the stream.
     abort_requested: AtomicBool,
-    /// A session retired the connection ([`Self::request_retire`]), possibly
-    /// after a failure was published.
-    retire_requested: AtomicBool,
-    /// Set as soon as an inline read/write records `io.fatal` or the driver
-    /// begins terminal teardown (`stream.abort()` / `Terminal::ShutDown` /
-    /// `SmpDriver::drop`). Kept distinct from `abort_requested` so inline
-    /// failures still publish their original `io.fatal` error while
-    /// `MarsConnection` already observes that physical failure is pending.
-    failure_pending: AtomicBool,
+    /// Single atomic bitmask packing `FLAG_FAILURE_PENDING`,
+    /// `FLAG_TERMINAL_RX_FINALIZED`, `FLAG_TRUNCATED_RX`, and
+    /// `FLAG_PEER_EOF_OBSERVED` so `fatal_error` staging, stop-gate visibility,
+    /// RX-finalization, and truncated-RX status publish in one atomic
+    /// `fetch_or(..., Release)` with zero split-window in either direction.
+    terminal_flags: std::sync::atomic::AtomicU8,
     /// Waker of the driver task, woken by an abort request and by inline I/O.
     driver_waker: AtomicWaker,
     /// Sessions a response is being streamed to ([`Self::set_session_streaming`])
@@ -413,21 +455,6 @@ pub(crate) struct SmpShared {
     /// deferred to an active `SmpReadCell` holder still observes exact post-read
     /// `truncated_rx_on_failure` instead of firing early.
     hook_fired: AtomicBool,
-    /// Set strictly when the terminal owner (`SmpDriver::poll_loop`,
-    /// `SmpDriver::drop`, `SmpReadCell::claim_under_lock`, or
-    /// `SmpReadCell::publish_terminal_hook`) has set `io.stopped = true` and
-    /// finalized the post-read `!io.rx().is_empty()` snapshot. Remains `false`
-    /// while another thread still holds an in-flight read on `SmpReadCell`.
-    terminal_rx_finalized: AtomicBool,
-    /// Set when `SmpDriver::poll_reads` observes peer EOF (`Ok(0)`), including
-    /// during the bounded `eof_grace_cmds` yield before `Terminal::Failed`, so
-    /// `MarsConnection` refuses to clear active-transaction or recovery
-    /// disqualifiers while preserving bounded half-close `Shutdown` grace.
-    peer_eof_observed: AtomicBool,
-    /// Set before publishing physical transport failure when `io.rx` still held
-    /// undispatched/truncated bytes (an incomplete SMP header or `DATA` frame),
-    /// disqualifying idle session recovery (`BrokenIdle`).
-    truncated_rx_on_failure: AtomicBool,
     /// Buffers of written `DATA` frames, which the driver task hands back for the
     /// next queued frame, at most [`SPARE_FRAMES`].
     spare_frames: Mutex<Vec<Vec<u8>>>,
@@ -471,13 +498,12 @@ impl Wake for SmpShared {
 impl SmpShared {
     pub(crate) fn new() -> Self {
         Self {
-            dead: AtomicBool::new(false),
+            lifecycle_bits: std::sync::atomic::AtomicU8::new(0),
             fatal_error: Mutex::new(None),
             sessions: Mutex::new(SessionTable::default()),
             on_physical_failure: Mutex::new(None),
             abort_requested: AtomicBool::new(false),
-            retire_requested: AtomicBool::new(false),
-            failure_pending: AtomicBool::new(false),
+            terminal_flags: std::sync::atomic::AtomicU8::new(0),
             driver_waker: AtomicWaker::new(),
             stream_state: AtomicU64::new(0),
             read_waiters: AtomicUsize::new(0),
@@ -485,9 +511,6 @@ impl SmpShared {
             caught_up_notify: Notify::new(),
             queued_cmds: AtomicUsize::new(0),
             hook_fired: AtomicBool::new(false),
-            terminal_rx_finalized: AtomicBool::new(false),
-            peer_eof_observed: AtomicBool::new(false),
-            truncated_rx_on_failure: AtomicBool::new(false),
             spare_frames: Mutex::new(Vec::new()),
             #[cfg(test)]
             frame_buffers_allocated: AtomicUsize::new(0),
@@ -505,11 +528,12 @@ impl SmpShared {
     }
 
     pub(crate) fn note_truncated_rx_on_failure(&self) {
-        self.truncated_rx_on_failure.store(true, Ordering::Release);
+        self.terminal_flags
+            .fetch_or(FLAG_TRUNCATED_RX, Ordering::Release);
     }
 
     pub(crate) fn truncated_rx_on_failure(&self) -> bool {
-        self.truncated_rx_on_failure.load(Ordering::Acquire)
+        (self.terminal_flags.load(Ordering::Acquire) & FLAG_TRUNCATED_RX) != 0
     }
 
     // The demand counters are changed and read `SeqCst`. A reader counts its wait
@@ -814,11 +838,11 @@ impl SmpShared {
     /// runs on the driver task or on the releasing [`super::io::SmpReadCell`]
     /// holder if terminal publication is deferred across contention.
     pub(crate) fn request_retire(&self) {
-        // Lock-free (safe from any `Drop`): `stage_fatal_failure`,
-        // `mark_dead_with_cell`, and `dead_error` all synchronize `fatal_error`
-        // and `dead` under `fatal_error`'s mutex while rechecking `SeqCst`
-        // `retire_requested` so pre-publication retirement always wins.
-        self.retire_requested.store(true, Ordering::SeqCst);
+        // Lock-free (safe from any `Drop`): shares one `SeqCst` atomic with
+        // `LIFECYCLE_DEAD` so `mark_dead_with_cell`'s `fetch_or(LIFECYCLE_DEAD)`
+        // strictly linearizes every pre-publication retirement.
+        self.lifecycle_bits
+            .fetch_or(LIFECYCLE_RETIRE_REQUESTED, Ordering::SeqCst);
         self.request_abort();
     }
 
@@ -830,74 +854,94 @@ impl SmpShared {
 
     /// A session retired the connection (see [`Self::request_retire`]).
     pub(crate) fn retire_requested(&self) -> bool {
-        self.retire_requested.load(Ordering::Acquire)
+        (self.lifecycle_bits.load(Ordering::Acquire) & LIFECYCLE_RETIRE_REQUESTED) != 0
     }
 
     /// Stages the original physical failure error (first writer wins for plain
     /// abort, preserving `Io(ErrorKind)` / `Protocol` over generic `Closed`,
     /// while pre-publication `request_retire` always wins under the same
-    /// `fatal_error` mutex) and flips the callback-free `failure_pending` stop
-    /// gate immediately — before `io.stream.abort()`, before cell unlock, and
-    /// before driver publication.
+    /// `fatal_error` mutex) and flips `FLAG_FAILURE_PENDING` immediately.
     pub(crate) fn stage_fatal_failure(&self, error: FatalSmpError) {
-        {
-            let mut slot = self
-                .fatal_error
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if !self.dead.load(Ordering::SeqCst) {
-                if self.retire_requested.load(Ordering::SeqCst) {
-                    *slot = Some(FatalSmpError::Retired(RETIRED_MESSAGE.to_string()));
-                } else {
-                    slot.get_or_insert(error);
-                }
+        self.store_staged_fatal_error(error);
+        self.terminal_flags
+            .fetch_or(FLAG_FAILURE_PENDING, Ordering::Release);
+    }
+
+    /// As [`Self::stage_fatal_failure`], atomically publishing
+    /// `FLAG_FAILURE_PENDING | FLAG_TERMINAL_RX_FINALIZED | (if truncated { FLAG_TRUNCATED_RX } else { 0 })`
+    /// in a single `fetch_or(..., Release)` strictly after storing `fatal_error`,
+    /// so no concurrent reader can observe `terminal_rx_finalized` before
+    /// `failure_pending` or `failure_pending` before `terminal_rx_finalized`.
+    pub(crate) fn stage_fatal_failure_with_rx(&self, error: FatalSmpError, truncated: bool) {
+        self.store_staged_fatal_error(error);
+        let bits = FLAG_FAILURE_PENDING
+            | FLAG_TERMINAL_RX_FINALIZED
+            | if truncated { FLAG_TRUNCATED_RX } else { 0 };
+        self.terminal_flags.fetch_or(bits, Ordering::Release);
+    }
+
+    fn store_staged_fatal_error(&self, error: FatalSmpError) {
+        let mut slot = self
+            .fatal_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let bits = self.lifecycle_bits.load(Ordering::SeqCst);
+        if (bits & LIFECYCLE_DEAD) == 0 {
+            if (bits & LIFECYCLE_RETIRE_REQUESTED) != 0 {
+                *slot = Some(FatalSmpError::Retired(RETIRED_MESSAGE.to_string()));
+            } else {
+                slot.get_or_insert(error);
             }
         }
-        self.failure_pending.store(true, Ordering::Release);
     }
 
-    /// True once an inline read/write recorded `io.fatal` or driver teardown
-    /// staged a terminal failure awaiting publication.
-    pub(crate) fn is_failure_pending(&self) -> bool {
-        self.failure_pending.load(Ordering::Acquire)
+    /// Finalizes the terminal RX snapshot atomically (`TERMINAL_RX_FINALIZED`
+    /// plus `TRUNCATED_RX` iff `truncated`) once the terminal owner holds `SmpIo`
+    /// exclusively with `io.stopped = true`.
+    pub(crate) fn finalize_terminal_rx(&self, truncated: bool) {
+        let bits = FLAG_TERMINAL_RX_FINALIZED | if truncated { FLAG_TRUNCATED_RX } else { 0 };
+        self.terminal_flags.fetch_or(bits, Ordering::Release);
     }
 
-    /// Records that the terminal owner set `io.stopped = true` and finished
-    /// inspecting `io.rx` (`note_truncated_rx_on_failure` has already run if
-    /// `io.rx` was non-empty).
-    pub(crate) fn note_terminal_rx_finalized(&self) {
-        self.terminal_rx_finalized.store(true, Ordering::Release);
+    /// Records peer EOF (`Ok(0)`) from `poll_reads` or `poll_drain_shutdown_reads`
+    /// while holding `SmpIo` exclusively with reads stopped, publishing
+    /// `PEER_EOF_OBSERVED | TERMINAL_RX_FINALIZED | (if truncated { TRUNCATED_RX } else { 0 })`
+    /// in one atomic step.
+    pub(crate) fn note_peer_eof_with_rx(&self, truncated: bool) {
+        let bits = FLAG_PEER_EOF_OBSERVED
+            | FLAG_TERMINAL_RX_FINALIZED
+            | if truncated { FLAG_TRUNCATED_RX } else { 0 };
+        self.terminal_flags.fetch_or(bits, Ordering::Release);
     }
 
-    /// Records that `SmpDriver::poll_reads` observed peer EOF (`Ok(0)`).
-    pub(crate) fn note_peer_eof_observed(&self) {
-        self.peer_eof_observed.store(true, Ordering::Release);
-    }
-
-    /// True once `SmpDriver::poll_reads` has observed peer EOF.
     pub(crate) fn peer_eof_observed(&self) -> bool {
-        self.peer_eof_observed.load(Ordering::Acquire)
+        (self.terminal_flags.load(Ordering::Acquire) & FLAG_PEER_EOF_OBSERVED) != 0
     }
 
     /// True once the physical transport's terminal RX snapshot has already
-    /// finalized cleanly (`terminal_rx_finalized && !truncated_rx_on_failure`),
-    /// proving zero undispatched partial/complete bytes existed in `io.rx` at
-    /// death (remaining `false` while any in-flight read still holds the cell).
+    /// finalized cleanly (`TERMINAL_RX_FINALIZED && !TRUNCATED_RX`), proving
+    /// zero undispatched partial/complete bytes existed in `io.rx` at death
+    /// (remaining `false` while any in-flight read still holds the cell).
     pub(crate) fn terminal_rx_finalized_clean(&self) -> bool {
-        self.terminal_rx_finalized.load(Ordering::Acquire) && !self.truncated_rx_on_failure()
+        let flags = self.terminal_flags.load(Ordering::Acquire);
+        (flags & FLAG_TERMINAL_RX_FINALIZED) != 0 && (flags & FLAG_TRUNCATED_RX) == 0
     }
 
     /// Dead once the driver failed, and already once an abort is requested, so
     /// nothing is sent, and no session is opened or closed with a `FIN`, while the
     /// driver catches up.
     pub(crate) fn is_dead(&self) -> bool {
-        self.dead.load(Ordering::Acquire) || self.abort_requested.load(Ordering::Acquire)
+        (self.lifecycle_bits.load(Ordering::Acquire) & LIFECYCLE_DEAD) != 0
+            || self.abort_requested.load(Ordering::Acquire)
     }
 
     /// True once the multiplexer is dead, aborting, has an unpublished inline
     /// `io.fatal` waiting for driver publication, or observed peer EOF (`Ok(0)`).
     pub(crate) fn is_stopping_or_dead(&self) -> bool {
-        self.is_dead() || self.is_failure_pending() || self.peer_eof_observed()
+        self.is_dead()
+            || (self.terminal_flags.load(Ordering::Acquire)
+                & (FLAG_FAILURE_PENDING | FLAG_PEER_EOF_OBSERVED))
+                != 0
     }
 
     pub(crate) fn dead_error(&self) -> Error {
@@ -905,10 +949,11 @@ impl SmpShared {
             .fatal_error
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        // Before publication (`!dead`), an explicit lock-free `request_retire`
-        // takes precedence over any staged physical error. Once published
-        // (`dead == true`), `slot` holds the immutable published error.
-        if !self.dead.load(Ordering::SeqCst) && self.retire_requested.load(Ordering::SeqCst) {
+        // Before publication (`!LIFECYCLE_DEAD`), an explicit lock-free
+        // `request_retire` takes precedence over any staged physical error.
+        // Once published (`LIFECYCLE_DEAD`), `slot` holds the immutable error.
+        let bits = self.lifecycle_bits.load(Ordering::SeqCst);
+        if (bits & LIFECYCLE_DEAD) == 0 && (bits & LIFECYCLE_RETIRE_REQUESTED) != 0 {
             return FatalSmpError::Retired(RETIRED_MESSAGE.to_string()).to_tds_error();
         }
         slot.as_ref()
@@ -979,14 +1024,20 @@ impl SmpShared {
                 .fatal_error
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let was_dead = self.dead.load(Ordering::SeqCst);
+            // Single `SeqCst` RMW linearizes `mark_dead_with_cell` against
+            // lock-free `request_retire()` (`fetch_or(LIFECYCLE_RETIRE_REQUESTED)`):
+            // any retirement ordered before `LIFECYCLE_DEAD` is strictly
+            // observed in `prev` and wins over the staged physical error.
+            let prev = self
+                .lifecycle_bits
+                .fetch_or(LIFECYCLE_DEAD, Ordering::SeqCst);
+            let was_dead = (prev & LIFECYCLE_DEAD) != 0;
             if !was_dead {
-                if self.retire_requested.load(Ordering::SeqCst) {
+                if (prev & LIFECYCLE_RETIRE_REQUESTED) != 0 {
                     *slot = Some(FatalSmpError::Retired(RETIRED_MESSAGE.to_string()));
                 } else {
                     slot.get_or_insert(error);
                 }
-                self.dead.store(true, Ordering::SeqCst);
             }
             was_dead
         };

@@ -391,10 +391,7 @@ impl SmpReadCell {
     ) -> Option<DeferredFailureHook> {
         if self.terminal_hook_deferred.swap(false, Ordering::AcqRel) {
             io.stopped = true;
-            if !io.rx.is_empty() {
-                shared.note_truncated_rx_on_failure();
-            }
-            shared.note_terminal_rx_finalized();
+            shared.finalize_terminal_rx(!io.rx.is_empty());
             Some(DeferredFailureHook(Some(Arc::clone(shared))))
         } else {
             None
@@ -426,10 +423,7 @@ impl SmpReadCell {
             tests::run_inside_publish_terminal_hook();
             if self.terminal_hook_deferred.swap(false, Ordering::AcqRel) {
                 io.stopped = true;
-                if !io.rx.is_empty() {
-                    shared.note_truncated_rx_on_failure();
-                }
-                shared.note_terminal_rx_finalized();
+                shared.finalize_terminal_rx(!io.rx.is_empty());
                 claimed = true;
             }
             drop(io);
@@ -609,16 +603,12 @@ pub(crate) enum InlineRead {
 }
 
 fn record_inline_fatal(io: &mut SmpIo, shared: &SmpShared, failure: FatalSmpError) {
-    // We already own `SmpIo` exclusively: stop further inline reads/dispatch
-    // and finalize `!io.rx.is_empty()` immediately so a bare transport or child
-    // checked in after clean inline EOF (before the driver polls) observes
-    // `terminal_rx_finalized_clean() == true` and preserves `BrokenIdle`.
+    // We already own `SmpIo` exclusively: stop further inline reads/dispatch,
+    // stage `fatal_error` first, and publish `FAILURE_PENDING | TERMINAL_RX_FINALIZED`
+    // (+ `TRUNCATED_RX` iff `!io.rx.is_empty()`) in one atomic `fetch_or` so no
+    // reader observes `terminal_rx_finalized` before `failure_pending` or vice versa.
     io.stopped = true;
-    if !io.rx.is_empty() {
-        shared.note_truncated_rx_on_failure();
-    }
-    shared.note_terminal_rx_finalized();
-    shared.stage_fatal_failure(failure.clone());
+    shared.stage_fatal_failure_with_rx(failure.clone(), !io.rx.is_empty());
     io.fatal.get_or_insert(failure);
 }
 
@@ -864,12 +854,22 @@ fn read_held(
                         InlineRead::Budget
                     };
                 }
+                if shared.is_stopping_or_dead() {
+                    return InlineRead::Stopped;
+                }
                 if check_dead && io.stream.is_connection_dead() {
                     record_inline_fatal(io, shared, closed_while_reading(&io.rx));
                     return InlineRead::Stopped;
                 }
+                if shared.is_stopping_or_dead() {
+                    return InlineRead::Stopped;
+                }
                 return if read_would_block(shared, epoch) {
-                    InlineRead::WouldBlock
+                    if shared.is_stopping_or_dead() {
+                        InlineRead::Stopped
+                    } else {
+                        InlineRead::WouldBlock
+                    }
                 } else {
                     InlineRead::Budget
                 };
@@ -955,15 +955,23 @@ pub(crate) enum InlineWrite {
     HandedOver(oneshot::Receiver<TdsResult<()>>),
     /// Not written: queue it.
     NotNow,
+    /// Carrier dispatch gate was already released by `ResetCarrierGuard::drop`
+    /// (`CARRIER_RELEASED`); zero wire bytes were stamped or written.
+    Rejected,
 }
 
-/// Call-site deadline, cancellation, and receive-drain gating shared by
-/// [`write_inline`] and queued sends.
+/// Call-site deadline, cancellation, receive-drain, and lock-free carrier
+/// commit gating shared by [`write_inline`] and queued sends.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct WriteGate<'a> {
     pub(crate) deadline: Option<Instant>,
     pub(crate) cancel: Option<&'a CancelHandle>,
     pub(crate) require_drained: bool,
+    /// Optional lock-free `AtomicU8` (`CARRIER_OPEN -> CARRIER_DISPATCHED`)
+    /// claimed under `entry.core` strictly before wire stamping or queuing,
+    /// preventing any closure invocation under `entry.core` / `SmpReadCell` and
+    /// serializing atomically with `ResetCarrierGuard::drop`'s `Open -> Released`.
+    pub(crate) dispatch_gate: Option<&'a std::sync::atomic::AtomicU8>,
 }
 
 /// Writes one `DATA` frame of `entry` on the sender's thread, as a connection
@@ -986,7 +994,6 @@ pub(crate) struct WriteGate<'a> {
 /// With `gate.require_drained`, a session holding received payload bytes,
 /// queued or still in the read buffer, is not written before any credit is
 /// reserved (see [`holds_payload_for`] for what passes unseen).
-#[cfg(test)]
 pub(crate) fn write_inline(
     cell: &Weak<SmpReadCell>,
     shared: &SmpShared,
@@ -995,26 +1002,11 @@ pub(crate) fn write_inline(
     payload: &[u8],
     gate: WriteGate<'_>,
 ) -> InlineWrite {
-    write_inline_with_commit(cell, shared, driver, entry, payload, gate, || {})
-}
-
-/// As [`write_inline`], invoking `on_committed` once `core.stamp_data` commits
-/// the frame and strictly *before* [`write_frame_held`] submits any byte to
-/// the physical stream, so a concurrent `ResetCarrierGuard::drop` during a
-/// paused inline write/flush always observes `dispatched == true`.
-pub(crate) fn write_inline_with_commit(
-    cell: &Weak<SmpReadCell>,
-    shared: &SmpShared,
-    driver: &Waker,
-    entry: &SmpSessionEntry,
-    payload: &[u8],
-    gate: WriteGate<'_>,
-    mut on_committed: impl FnMut(),
-) -> InlineWrite {
     let WriteGate {
         deadline,
         cancel,
         require_drained,
+        dispatch_gate,
     } = gate;
     if cancel.is_some_and(|c| c.cancel_token.is_cancelled())
         || deadline.is_some_and(|dl| Instant::now() >= dl)
@@ -1054,15 +1046,34 @@ pub(crate) fn write_inline_with_commit(
         if !core.is_syn_stamped() || core.reserved_sends() != 0 || !core.try_reserve_send() {
             return InlineWrite::NotNow;
         }
+        if let Some(gate_state) = dispatch_gate
+            && gate_state
+                .compare_exchange(
+                    crate::connection::transport::smp::shared::CARRIER_OPEN,
+                    crate::connection::transport::smp::shared::CARRIER_DISPATCHED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err()
+        {
+            core.release_reserved_send();
+            return InlineWrite::Rejected;
+        }
         match core.stamp_data(payload.len()) {
             Ok(header) => header,
-            Err(_) => return InlineWrite::NotNow,
+            Err(_) => {
+                if let Some(gate_state) = dispatch_gate {
+                    let _ = gate_state.compare_exchange(
+                        crate::connection::transport::smp::shared::CARRIER_DISPATCHED,
+                        crate::connection::transport::smp::shared::CARRIER_OPEN,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
+                }
+                return InlineWrite::NotNow;
+            }
         }
     };
-    // Publish dispatch commitment strictly BEFORE any byte reaches `poll_write`
-    // or `poll_flush` so concurrent reverse `ResetCarrierGuard::drop` cannot
-    // observe `dispatched == false` and hand out a duplicate reset!
-    on_committed();
     trace!(
         sid = header.sid,
         seq = header.seqnum,
@@ -1311,6 +1322,38 @@ pub(crate) fn holds_payload_for(rx: &[u8], sid: u16) -> bool {
             && u32::from_le_bytes([*l0, *l1, *l2, *l3]) as usize > SMP_HEADER_SIZE)
 }
 
+/// Records every open session whose non-empty `DATA` frame or >= 8-byte header
+/// prefix appears in `rx` onto that session's `recv_payload_epoch` before
+/// graceful-shutdown read draining discards `rx`, preserving per-SID dirty
+/// refusal evidence across multi-turn `poll_teardown_cmds` budgets without
+/// altering shutdown's clean-RX classification.
+pub(crate) fn note_rx_payload_sids(shared: &SmpShared, rx: &[u8]) {
+    let mut rest = rx;
+    while let Some(raw) = rest.first_chunk::<SMP_HEADER_SIZE>() {
+        match SmpHeader::decode(raw) {
+            Ok(h) => {
+                if h.flags == SmpFlags::Data
+                    && h.payload_len() > 0
+                    && let Some(entry) = shared.get_session(h.sid)
+                {
+                    let mut core = entry.core.lock().unwrap_or_else(PoisonError::into_inner);
+                    core.note_post_death_rx_payload();
+                }
+                rest = rest.get(h.length as usize..).unwrap_or_default();
+            }
+            Err(_) => return,
+        }
+    }
+    if let [SMP_ID, flags, s0, s1, l0, l1, l2, l3, ..] = rest
+        && *flags == SmpFlags::Data as u8
+        && u32::from_le_bytes([*l0, *l1, *l2, *l3]) as usize > SMP_HEADER_SIZE
+        && let Some(entry) = shared.get_session(u16::from_le_bytes([*s0, *s1]))
+    {
+        let mut core = entry.core.lock().unwrap_or_else(PoisonError::into_inner);
+        core.note_post_death_rx_payload();
+    }
+}
+
 /// The bytes of an inbound frame's payload.
 pub(crate) enum FramePayload<'a> {
     /// Still in the read buffer.
@@ -1380,9 +1423,11 @@ pub(crate) fn dispatch_frame(
             if header.flags == SmpFlags::Data && !payload.is_empty() {
                 shared.note_truncated_rx_on_failure();
                 core.note_post_death_rx_payload();
+                entry.note_enqueued_payload();
             }
             return Ok(false);
         }
+        let non_empty_data = header.flags == SmpFlags::Data && !payload.is_empty();
         let outcome = match header.flags {
             SmpFlags::Data => match payload {
                 FramePayload::Buffered(bytes) => core.on_recv_data(&header, bytes)?,
@@ -1403,6 +1448,9 @@ pub(crate) fn dispatch_frame(
             }
             SmpFlags::Syn => unreachable!("handled above"),
         };
+        if non_empty_data {
+            entry.note_enqueued_payload();
+        }
         // Its reader's wait is over once something is queued for it, so the
         // driver task stops reading for it before it even runs.
         if outcome.wake_readers && core.end_reader_wait() {

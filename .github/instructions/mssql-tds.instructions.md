@@ -439,10 +439,25 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   operations immediately while already-queued frames stay consumable and empty-queue readers on
   inline `io.fatal` await `SmpDriver`'s publication turn — noting that `request_abort` in driver
   teardown makes `mux.is_dead()` true ahead of `publish` — keeping `request_retire()` lock-free
-  for `Drop` while linearizing `stage_fatal_failure`, `mark_dead_with_cell`, and `dead_error`
-  under `fatal_error`'s mutex + `SeqCst` `dead`/`retire_requested`, publishing reset dispatch
-  commitment `on_enqueued` strictly before `write_frame_held` and before unlocking `entry.core`,
-  and rechecking `shared.is_dead()` under `entry.core` in `dispatch_frame` so post-death frames
+  for `Drop` while linearizing `dead` and `retire_requested` in one `SeqCst` `AtomicU8` RMW
+  (`fetch_or(LIFECYCLE_DEAD)`) under `fatal_error`'s mutex, packing `FAILURE_PENDING |
+  TERMINAL_RX_FINALIZED | TRUNCATED_RX | PEER_EOF_OBSERVED` into one `AtomicU8` so `fatal_error`
+  staging, stop-gate visibility, and RX finalization publish atomically together across inline
+  `io.fatal`, polled EOF, shutdown-drain EOF, and driver teardown/drop, separating the normal
+  write-path EOF fence (`poll_next_cmd`/`try_next_cmd` enforcing `eof_grace_cmds` across both
+  `staged_cmds` and `cmd_rx` and counting only pre-EOF staged `Shutdown(true)`) from teardown
+  control polling (`poll_teardown_cmds` polling `staged_cmds`/`cmd_rx` directly so ungraceful
+  `shutdown(false)` escalation never hangs after peer half-close EOF), closing `cmd_rx` at the
+  top of `drain_remaining_cmds`, recording per-SID `io.rx` payload evidence before
+  `poll_drain_shutdown_reads` discards `io.rx` and failing closed (`terminal_rx_uninspected`) on
+  contended `SmpDriver::drop`, rechecking `is_stopping_or_dead()` before acknowledging catch-up
+  or returning `Clean`/`true` in `probe_arrived`/`see_arrived`, synchronizing outbound reset
+  dispatch commitment (`CARRIER_OPEN -> CARRIER_DISPATCHED`) and `ResetCarrierGuard::drop` re-arm
+  release (`CARRIER_OPEN -> CARRIER_RELEASED`) via one lock-free `AtomicU8` gate under
+  `entry.core` (running general `on_enqueued` callbacks strictly outside `entry.core` and
+  `SmpReadCell`!), revalidating lock-free `(enqueued_payload_epoch, dequeued_payload_epoch)`
+  inside `with_rearm_allowed` under `lifecycle -> phase`, and rechecking `shared.is_dead()` under
+  `entry.core` in `dispatch_frame` so post-death frames
   never enter `recv_queue` and always preserve `truncated_rx_on_failure` + `recv_payload_epoch`),
   claim `terminal_hook_deferred`, set `io.stopped = true`, snapshot `!io.rx().is_empty()`, and
   set `terminal_rx_finalized` strictly *under exclusive `SmpIo` ownership* (never swapping
@@ -475,12 +490,17 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   `TransportIo::Smp` (checking `TransportIo::Smp` first before touching `RowPauseState` or
   `NBCROW` bitmaps so non-MARS transports avoid row-end scanning, caching `active_row_wire_end_col`
   once per row — including `RowReadResult::PlpPaused` fresh-row starts — preserving
-  `prefix_dropped` across coalesced EOM read-ahead packets, calling `mark_connection_broken()`
-  immediately on every fatal `rearm` match as well as parsed fatal tokens, and re-arming strictly
-  after non-scanner-walked tokens and row completions — never after scanner-walked control tokens
-  like `DONE`/`INFO`/`ERROR` — so buffer compaction never stales offsets and mixed streams such as
-  leading-NULL `NBCROW`s and single- or multi-packet packed `DONE + COLMETADATA` runs stay O(N)
-  alongside homogeneous controls without `O(N^2)` rescanning, recognizing EOM `DONE_SRVERROR`, non-terminal `DONE_SRVERROR`, and
+  `prefix_dropped` across coalesced EOM read-ahead packets,   calling `mark_connection_broken()` immediately on every fatal `rearm` match — including
+  pre-latched `inbound_fatal_scanner.found` on entry — as well as parsed fatal tokens while
+  exposing a retired partial TDS packet's already-buffered prefix when it holds a complete fatal
+  `ERROR(>=20)` so `TdsClient` still surfaces the exact SQL diagnostic, and gating re-arm on the
+  compaction-invariant payload stream coordinate (`parser_pos = delivered_payload_bytes - unread`
+  past `stop_payload_pos`, stopping pending-tier probes immediately on `Inactive` via
+  `feed_framed_prefix_until_inactive`) rather than buffer offsets or token-kind whitelists so
+  compaction never stales state, raw-read `ROW` + `DONE(MORE)` and `0xFFFF` `MsgText` mismatches
+  always re-arm, and mixed streams such as leading-NULL `NBCROW`s, coalesced `!EOM` `ROW`
+  packets, and single- or multi-packet packed `DONE + COLMETADATA` runs stay O(N) alongside
+  homogeneous controls without `O(N^2)` rescanning, recognizing EOM `DONE_SRVERROR`, non-terminal `DONE_SRVERROR`, and
   structurally valid message-prefix class-20+ `ERROR` per `MS-TDS 2.2.7.10` across chunk splits,
   multi-RPC prefixes such as `RETURNSTATUS` `0x79`, `ENVCHANGE 0x0F` `PromoteTransaction` external
   `L_VARBYTE` framing per `MS-TDS 2.2.7.9`, buffer compactions, `ENVCHANGE 18` acknowledgements,

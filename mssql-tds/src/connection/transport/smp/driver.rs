@@ -38,7 +38,8 @@ use crate::connection::transport::smp::header::{SMP_HEADER_SIZE, SmpHeader};
 use crate::connection::transport::smp::io::{
     BufferedFrame, FramePayload, MAX_COALESCED_BYTES, MAX_FRAMES_PER_POLL, SMP_READ_CHUNK_SIZE,
     SmpIo, SmpReadCell, WriteState, closed_while_reading, dispatch_frame, holds_payload_for,
-    next_buffered_frame, poll_read_rx, read_would_block, reserve_rx, take_coalesce_buf,
+    next_buffered_frame, note_rx_payload_sids, poll_read_rx, read_would_block, reserve_rx,
+    take_coalesce_buf,
 };
 use crate::connection::transport::smp::session::MAX_LOCAL_INFLIGHT_SENDS_PER_SID;
 use crate::connection::transport::smp::shared::{
@@ -167,7 +168,9 @@ pub(crate) struct SmpDriver {
     cmd_rx: mpsc::UnboundedReceiver<SmpDriverCmd>,
     /// Commands staged out of `cmd_rx` while polling for channel closure during
     /// an active `Writing`/`Flushing` state; replayed first in strict FIFO order.
-    staged_cmds: VecDeque<SmpDriverCmd>,
+    /// The boolean marks whether a graceful `Shutdown` was staged pre-EOF (and
+    /// thus counted in `staged_graceful_shutdowns`).
+    staged_cmds: VecDeque<(SmpDriverCmd, bool)>,
     /// Number of `Shutdown { graceful: true }` commands currently in `staged_cmds`,
     /// keeping `has_staged_graceful_shutdown` strictly O(1) under the stream lock.
     staged_graceful_shutdowns: usize,
@@ -193,6 +196,13 @@ pub(crate) struct SmpDriver {
     /// finalization (empty in the common case) so `drain_remaining_cmds`
     /// preserves same-SID `io.rx` prefix dirty-refusal parity with `stamp_cmd`.
     terminal_rx: Vec<u8>,
+    /// True when `SmpDriver::drop` could not acquire `SmpReadCell` to inspect
+    /// `io.rx`, so `drain_remaining_cmds` fails closed and marks drained
+    /// tracked starts refused-dirty.
+    terminal_rx_uninspected: bool,
+    /// True once `poll_drain_shutdown_reads` discarded non-empty bytes from
+    /// `io.rx`, so a later half-close EOF still records `TRUNCATED_RX`.
+    shutdown_discarded_rx: bool,
     published: bool,
 }
 
@@ -217,6 +227,8 @@ impl SmpDriver {
             terminal: None,
             orphaned_done: Vec::new(),
             terminal_rx: Vec::new(),
+            terminal_rx_uninspected: false,
+            shutdown_discarded_rx: false,
             published: false,
         }
     }
@@ -248,20 +260,19 @@ impl SmpDriver {
         let need_self_wake = self.poll_io(cx, &mut io, abort);
         if let Some(terminal) = &mut self.terminal {
             io.stopped = true;
-            if !io.rx().is_empty() {
+            let truncated = !io.rx().is_empty();
+            if truncated {
                 self.terminal_rx = io.rx().to_vec();
-                self.shared.note_truncated_rx_on_failure();
             }
-            self.shared.note_terminal_rx_finalized();
             // Stage the original fatal error FIRST (preserving `Io(ErrorKind)`
             // / `Protocol` over any concurrent `mux.abort()` generic `Closed`)
-            // and flip the callback-free stop gate BEFORE `io.stream.abort()`
-            // or cell unlock across EVERY terminal arm (`Failed` AND `ShutDown`),
-            // so concurrent `try_prepare_reset(false)` / active-token drops
-            // cannot clear disqualifiers and concurrent reads see the exact error.
+            // and atomically publish `FAILURE_PENDING | TERMINAL_RX_FINALIZED`
+            // (+ `TRUNCATED_RX` iff `truncated`) BEFORE `io.stream.abort()` or
+            // cell unlock across EVERY terminal arm (`Failed` AND `ShutDown`).
             match terminal {
                 Terminal::Failed { error, .. } => {
-                    self.shared.stage_fatal_failure(error.clone());
+                    self.shared
+                        .stage_fatal_failure_with_rx(error.clone(), truncated);
                     self.shared.request_abort();
                     // Any graceful shutdown under way when the task failed hears why,
                     // even when an explicit ungraceful Shutdown owns `active_tx`.
@@ -271,9 +282,10 @@ impl SmpDriver {
                     io.stream.abort();
                 }
                 Terminal::ShutDown { .. } => {
-                    self.shared.stage_fatal_failure(FatalSmpError::Closed(
-                        "SMP connection closed".to_string(),
-                    ));
+                    self.shared.stage_fatal_failure_with_rx(
+                        FatalSmpError::Closed("SMP connection closed".to_string()),
+                        truncated,
+                    );
                     self.shared.request_abort();
                 }
             }
@@ -359,7 +371,7 @@ impl SmpDriver {
         if in_graceful_teardown || self.has_staged_graceful_shutdown() {
             io.stopped = true;
             if !self.peer_read_eof && !matches!(io.write, WriteState::Idle) {
-                match self.poll_drain_shutdown_reads(cx, io) {
+                match self.poll_drain_shutdown_reads(cx, io, in_graceful_teardown) {
                     LoopStep::Done => return false,
                     LoopStep::Pending => {}
                     LoopStep::BudgetReached => need_self_wake = true,
@@ -712,16 +724,18 @@ impl SmpDriver {
         false
     }
 
-    fn push_staged_cmd(&mut self, cmd: SmpDriverCmd) {
-        if matches!(cmd, SmpDriverCmd::Shutdown { graceful: true, .. }) {
+    fn push_staged_cmd(&mut self, cmd: SmpDriverCmd, pre_eof: bool) {
+        let counts_graceful =
+            pre_eof && matches!(cmd, SmpDriverCmd::Shutdown { graceful: true, .. });
+        if counts_graceful {
             self.staged_graceful_shutdowns += 1;
         }
-        self.staged_cmds.push_back(cmd);
+        self.staged_cmds.push_back((cmd, counts_graceful));
     }
 
     fn pop_staged_cmd(&mut self) -> Option<SmpDriverCmd> {
-        let cmd = self.staged_cmds.pop_front()?;
-        if matches!(cmd, SmpDriverCmd::Shutdown { graceful: true, .. }) {
+        let (cmd, counts_graceful) = self.staged_cmds.pop_front()?;
+        if counts_graceful {
             debug_assert!(self.staged_graceful_shutdowns > 0);
             self.staged_graceful_shutdowns -= 1;
         }
@@ -729,14 +743,16 @@ impl SmpDriver {
     }
 
     fn poll_next_cmd(&mut self, cx: &mut Context<'_>) -> Poll<Option<SmpDriverCmd>> {
-        if let Some(cmd) = self.pop_staged_cmd() {
-            return Poll::Ready(Some(cmd));
-        }
         // Once peer EOF has been observed and the pre-EOF grace snapshot has
-        // been drained, stop dequeuing any further commands so post-EOF work
+        // been drained, stop dequeuing ANY further normal commands (whether
+        // staged by `poll_cmd_closure` or still in `cmd_rx`) so post-EOF work
         // never hits the wire before `poll_reads` publishes EOF.
         if self.peer_read_eof && self.eof_grace_cmds == 0 {
             return Poll::Pending;
+        }
+        if let Some(cmd) = self.pop_staged_cmd() {
+            self.eof_grace_cmds = self.eof_grace_cmds.saturating_sub(1);
+            return Poll::Ready(Some(cmd));
         }
         let polled = self.cmd_rx.poll_recv(cx);
         if matches!(polled, Poll::Ready(Some(_))) {
@@ -746,11 +762,12 @@ impl SmpDriver {
     }
 
     fn try_next_cmd(&mut self) -> Option<SmpDriverCmd> {
-        if let Some(cmd) = self.pop_staged_cmd() {
-            return Some(cmd);
-        }
         if self.peer_read_eof && self.eof_grace_cmds == 0 {
             return None;
+        }
+        if let Some(cmd) = self.pop_staged_cmd() {
+            self.eof_grace_cmds = self.eof_grace_cmds.saturating_sub(1);
+            return Some(cmd);
         }
         let cmd = self.cmd_rx.try_recv().ok()?;
         self.eof_grace_cmds = self.eof_grace_cmds.saturating_sub(1);
@@ -763,7 +780,7 @@ impl SmpDriver {
 
     /// Registers `cx.waker()` on `cmd_rx` during active writes/flushes by staging
     /// up to `MAX_FRAMES_PER_POLL` queued commands per poll until `Pending` or
-    /// closure, aborting immediately if all senders drop (unless a graceful
+    /// closure, aborting immediately if all senders drop (unless a pre-EOF graceful
     /// `Shutdown` is already staged) or if an ungraceful `Shutdown` arrives.
     fn poll_cmd_closure(&mut self, cx: &mut Context<'_>) -> LoopStep {
         let mut staged = 0usize;
@@ -773,7 +790,6 @@ impl SmpDriver {
                     graceful: false,
                     done_tx,
                 })) => {
-                    self.eof_grace_cmds = self.eof_grace_cmds.saturating_sub(1);
                     self.shared.cmd_taken();
                     self.fail_and_abort_with_tx(
                         FatalSmpError::Closed("SMP connection shut down".to_string()),
@@ -782,8 +798,13 @@ impl SmpDriver {
                     return LoopStep::Done;
                 }
                 Poll::Ready(Some(cmd)) => {
-                    self.eof_grace_cmds = self.eof_grace_cmds.saturating_sub(1);
-                    self.push_staged_cmd(cmd);
+                    // Only commands within the pre-EOF grace budget count as
+                    // pre-EOF staged graceful shutdowns; late post-EOF commands
+                    // (including late `Shutdown(true)`) are held for cleanup
+                    // without suppressing EOF publication or bypassing `eof_grace_cmds`.
+                    let pre_eof =
+                        !self.peer_read_eof || self.staged_cmds.len() < self.eof_grace_cmds;
+                    self.push_staged_cmd(cmd, pre_eof);
                     staged += 1;
                 }
                 Poll::Ready(None) => {
@@ -804,18 +825,21 @@ impl SmpDriver {
         LoopStep::BudgetReached
     }
 
-    /// Watches `staged_cmds` and `cmd_rx` during graceful teardown (up to
-    /// `MAX_FRAMES_PER_POLL` commands per poll): an explicit ungraceful
-    /// `Shutdown` immediately aborts the wedged stream and fails both shutdown
-    /// waiters, any other trailing command is rejected as closed (releasing its
-    /// [`SendCreditGuard`]), and channel closure (`None`) is ignored so graceful
-    /// teardown completes even after all senders drop.
+    /// Watches `staged_cmds` and `cmd_rx` directly during graceful teardown (up
+    /// to `MAX_FRAMES_PER_POLL` commands per poll), independently of the normal
+    /// write-path EOF fence so an explicit ungraceful `Shutdown` ALWAYS preempts
+    /// a wedged `FIN` write/flush or `poll_shutdown` even after peer half-close
+    /// EOF, and trailing commands are rejected as closed (releasing credits)
+    /// while channel closure (`None`) is ignored.
     fn poll_teardown_cmds(&mut self, cx: &mut Context<'_>, rx: &[u8]) -> LoopStep {
         let mut drained = 0usize;
         while drained < MAX_FRAMES_PER_POLL {
-            let cmd = match self.poll_next_cmd(cx) {
-                Poll::Ready(Some(cmd)) => cmd,
-                Poll::Ready(None) | Poll::Pending => return LoopStep::Pending,
+            let cmd = match self.pop_staged_cmd() {
+                Some(cmd) => cmd,
+                None => match self.cmd_rx.poll_recv(cx) {
+                    Poll::Ready(Some(cmd)) => cmd,
+                    Poll::Ready(None) | Poll::Pending => return LoopStep::Pending,
+                },
             };
             self.shared.cmd_taken();
             match cmd {
@@ -1105,11 +1129,18 @@ impl SmpDriver {
     /// Drains and discards inbound physical bytes during graceful shutdown while
     /// outbound writes, flushes, or stream shutdown remain pending, so a peer
     /// blocked sending its response before reading ours cannot deadlock teardown.
-    fn poll_drain_shutdown_reads(&mut self, cx: &mut Context<'_>, io: &mut SmpIo) -> LoopStep {
+    fn poll_drain_shutdown_reads(
+        &mut self,
+        cx: &mut Context<'_>,
+        io: &mut SmpIo,
+        in_graceful_teardown: bool,
+    ) -> LoopStep {
         if self.shared.is_dead() {
             return LoopStep::Done;
         }
         if !io.rx().is_empty() {
+            note_rx_payload_sids(&self.shared, io.rx());
+            self.shutdown_discarded_rx = true;
             io.advance_rx(io.rx().len());
         }
         let mut reads = 0usize;
@@ -1121,11 +1152,19 @@ impl SmpDriver {
             match poll_read_rx(io, cx) {
                 Poll::Ready(Ok(0)) => {
                     self.peer_read_eof = true;
-                    self.shared.note_peer_eof_observed();
+                    self.shared
+                        .note_peer_eof_with_rx(self.shutdown_discarded_rx || !io.rx().is_empty());
+                    if !in_graceful_teardown {
+                        self.eof_grace_cmds = self.staged_cmds.len();
+                    }
                     return LoopStep::Pending;
                 }
                 Poll::Ready(Ok(_)) => {
-                    io.advance_rx(io.rx().len());
+                    if !io.rx().is_empty() {
+                        note_rx_payload_sids(&self.shared, io.rx());
+                        self.shutdown_discarded_rx = true;
+                        io.advance_rx(io.rx().len());
+                    }
                     reads += 1;
                 }
                 Poll::Ready(Err(err)) if err.kind() == ErrorKind::Interrupted => {
@@ -1185,10 +1224,12 @@ impl SmpDriver {
             };
             if self.peer_read_eof {
                 // Defer EOF across command-budget boundaries only for commands
-                // already queued in `cmd_rx` when EOF arrived, so a queued
-                // graceful `Shutdown` past `MAX_FRAMES_PER_POLL` still treats
-                // peer EOF as half-close without letting new traffic starve EOF.
-                if self.eof_grace_cmds > 0 && !self.cmd_rx.is_empty() {
+                // already queued when EOF arrived, so a queued graceful `Shutdown`
+                // past `MAX_FRAMES_PER_POLL` still treats peer EOF as half-close
+                // without letting new traffic starve EOF.
+                if self.eof_grace_cmds > 0
+                    && (!self.staged_cmds.is_empty() || !self.cmd_rx.is_empty())
+                {
                     return LoopStep::BudgetReached;
                 }
                 self.fail_and_abort(closed_while_reading(io.rx()));
@@ -1211,14 +1252,14 @@ impl SmpDriver {
             match poll_read_rx(io, cx) {
                 Poll::Ready(Ok(0)) => {
                     self.peer_read_eof = true;
-                    // Signal EOF immediately to `MarsConnection` so an active
-                    // txn/recovery disqualifier cannot be cleared during the
-                    // bounded `eof_grace_cmds` yield before `Terminal::Failed`.
-                    self.shared.note_peer_eof_observed();
+                    // Atomically publish `PEER_EOF_OBSERVED | TERMINAL_RX_FINALIZED`
+                    // (+ `TRUNCATED_RX` iff `!io.rx().is_empty()`) while holding
+                    // `SmpIo` with reads stopped.
+                    self.shared.note_peer_eof_with_rx(!io.rx().is_empty());
                     // Stop inline readers/writers from observing persistent EOF and
                     // setting `io.fatal` before a queued graceful `Shutdown` runs.
                     io.stopped = true;
-                    self.eof_grace_cmds = self.cmd_rx.len();
+                    self.eof_grace_cmds = self.staged_cmds.len() + self.cmd_rx.len();
                     if self.eof_grace_cmds > 0 {
                         return LoopStep::BudgetReached;
                     }
@@ -1352,6 +1393,10 @@ impl SmpDriver {
     /// unstamped `SYN` registrations, and waiters fail cleanly immediately
     /// rather than lingering until receiver drop.
     fn drain_remaining_cmds(&mut self) {
+        // Close `cmd_rx` BEFORE draining so no late sender past its liveness
+        // check can enqueue a command after this loop observes `Empty` and
+        // strand a `Pending` tracked handle or leak `queued_cmds`.
+        self.cmd_rx.close();
         while let Some(cmd) = self
             .pop_staged_cmd()
             .or_else(|| self.cmd_rx.try_recv().ok())
@@ -1367,6 +1412,7 @@ impl SmpDriver {
                     if let Some(generation) = stamp_track {
                         let core = entry.core.lock().unwrap_or_else(PoisonError::into_inner);
                         if core.tracked_send_saw_payload()
+                            || self.terminal_rx_uninspected
                             || holds_payload_for(&self.terminal_rx, entry.sid)
                         {
                             entry.finish_tracked_send_dirty(generation);
@@ -1409,17 +1455,19 @@ impl Drop for SmpDriver {
                 }
                 None => FatalSmpError::Closed("SMP driver task stopped".to_string()),
             };
-            // Stage the original fatal error FIRST and publish the callback-free
-            // stop gate BEFORE acquiring the cell or running `stream.abort()`.
-            self.shared.stage_fatal_failure(staged_error);
-            self.shared.request_abort();
+            // Stage the original fatal error FIRST and publish the stop gate
+            // atomically with `TERMINAL_RX_FINALIZED` when `SmpReadCell` is
+            // acquired (or fail closed with `terminal_rx_uninspected = true`
+            // if an inline holder currently owns the cell).
             if let Some(mut io) = self.cell.try_lock_io() {
                 io.stopped = true;
-                if !io.rx().is_empty() {
+                let truncated = !io.rx().is_empty();
+                if truncated {
                     self.terminal_rx = io.rx().to_vec();
-                    self.shared.note_truncated_rx_on_failure();
                 }
-                self.shared.note_terminal_rx_finalized();
+                self.shared
+                    .stage_fatal_failure_with_rx(staged_error, truncated);
+                self.shared.request_abort();
                 if !matches!(self.terminal, Some(Terminal::ShutDown { .. })) {
                     io.stream.abort();
                 }
@@ -1427,6 +1475,10 @@ impl Drop for SmpDriver {
                 if let WriteState::ShuttingDown { done_tx } = &mut io.write {
                     self.orphaned_done.extend(done_tx.take());
                 }
+            } else {
+                self.terminal_rx_uninspected = true;
+                self.shared.stage_fatal_failure(staged_error);
+                self.shared.request_abort();
             }
             let terminal = self.terminal.take().unwrap_or(Terminal::Failed {
                 error: FatalSmpError::Closed("SMP driver task stopped".to_string()),
@@ -5191,14 +5243,20 @@ mod tests {
         assert!(!drv5.has_staged_graceful_shutdown());
         let (a_tx, _a_rx) = oneshot::channel();
         let (b_tx, _b_rx) = oneshot::channel();
-        drv5.push_staged_cmd(SmpDriverCmd::Shutdown {
-            graceful: true,
-            done_tx: a_tx,
-        });
-        drv5.push_staged_cmd(SmpDriverCmd::Shutdown {
-            graceful: true,
-            done_tx: b_tx,
-        });
+        drv5.push_staged_cmd(
+            SmpDriverCmd::Shutdown {
+                graceful: true,
+                done_tx: a_tx,
+            },
+            true,
+        );
+        drv5.push_staged_cmd(
+            SmpDriverCmd::Shutdown {
+                graceful: true,
+                done_tx: b_tx,
+            },
+            true,
+        );
         assert_eq!(drv5.staged_graceful_shutdowns, 2);
         assert!(drv5.has_staged_graceful_shutdown());
         assert!(drv5.pop_staged_cmd().is_some());
@@ -5725,6 +5783,132 @@ mod tests {
         assert_eq!(
             entry.core.lock().unwrap().state(),
             SmpSessionState::FinReceived
+        );
+    }
+
+    /// Regression (Round-16 Finding #9): when the first pre-EOF grace write
+    /// returns `Pending` and `poll_cmd_closure` stages the remaining grace
+    /// command PLUS a late post-EOF `FIN` and a late post-EOF `Shutdown(true)`,
+    /// `poll_next_cmd`/`try_next_cmd` MUST enforce `eof_grace_cmds` across
+    /// `staged_cmds` (writing ONLY the pre-EOF grace frames, zero late `FIN`s)
+    /// and the late post-EOF `Shutdown(true)` MUST NOT suppress EOF publication!
+    #[tokio::test]
+    async fn staged_cmds_and_late_graceful_shutdown_respect_eof_grace_budget() {
+        let counter = WakeCounter::new();
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut cx = Context::from_waker(&waker);
+
+        let (mut s, log) = ScriptedStream::new(true);
+        // 8 initial SYNs succeed on Poll 1; SYN 8 returns Pending on Poll 2 then AcceptAll on Poll 3;
+        // SYN 9 succeeds on Poll 3.
+        for _ in 0..8 {
+            s.writes.push_back(WriteAction::AcceptAll);
+        }
+        s.writes.push_back(WriteAction::Pending);
+        s.writes.push_back(WriteAction::AcceptAll);
+        s.writes.push_back(WriteAction::AcceptAll);
+        s.reads.push_back(ReadAction::Eof);
+
+        let shared = Arc::new(SmpShared::new());
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut drv = SmpDriver::new(Box::new(s), Arc::clone(&shared), rx);
+        let initial: Vec<_> = (0..10)
+            .map(|_| open_session(&shared, &tx, INITIAL_SMP_WINDOW))
+            .collect();
+
+        // Poll 1: writes 8 SYNs, hits EOF with `eof_grace_cmds == 2` (SYNs 8 & 9).
+        assert!(drv.poll_loop(&mut cx).is_pending());
+        assert_eq!(log.lock().unwrap().written.len(), 8 * SMP_HEADER_SIZE);
+
+        // Queue a late post-EOF `FIN` AND a late post-EOF `Shutdown(true)`!
+        let (late_fin_tx, late_fin_rx) = oneshot::channel();
+        assert!(send_cmd(
+            &shared,
+            &tx,
+            SmpDriverCmd::Fin {
+                entry: Arc::clone(&initial[0]),
+                done_tx: late_fin_tx,
+            }
+        ));
+        let (late_sd_tx, late_sd_rx) = oneshot::channel();
+        assert!(send_cmd(
+            &shared,
+            &tx,
+            SmpDriverCmd::Shutdown {
+                graceful: true,
+                done_tx: late_sd_tx,
+            }
+        ));
+
+        // Poll 2: SYN 8 hits Pending (`eof_grace_cmds: 2 -> 1`), `poll_cmd_closure`
+        // stages SYN 9 (pre-EOF), late FIN (post-EOF), and late Shutdown(true) (post-EOF).
+        assert!(drv.poll_loop(&mut cx).is_pending());
+        assert!(
+            !drv.has_staged_graceful_shutdown(),
+            "late post-EOF Shutdown(true) must NOT count as a pre-EOF staged graceful shutdown"
+        );
+
+        // Poll 3: SYN 8 completes, SYN 9 writes (`eof_grace_cmds: 1 -> 0`),
+        // `poll_next_cmd` refuses to pop late FIN / late Shutdown(true) from `staged_cmds`,
+        // and `poll_reads` aborts immediately on EOF!
+        assert!(drv.poll_loop(&mut cx).is_ready());
+        assert_eq!(
+            log.lock().unwrap().written.len(),
+            10 * SMP_HEADER_SIZE,
+            "strictly the 10 pre-EOF SYNs must hit the wire — zero late FIN or shutdown frames!"
+        );
+        assert_eq!(log.lock().unwrap().abort_calls, 1);
+        assert_eq!(log.lock().unwrap().shutdown_calls, 0);
+        assert!(matches!(
+            late_fin_rx.await.unwrap(),
+            Err(Error::ConnectionClosed(_))
+        ));
+        assert!(matches!(
+            late_sd_rx.await.unwrap(),
+            Err(Error::ConnectionClosed(_))
+        ));
+    }
+
+    /// Regression (Round-16 Finding #13): `drain_remaining_cmds` MUST close
+    /// `cmd_rx` *before* draining so a sender paused past its liveness check
+    /// (while `SmpDriver` is still alive before drop) gets `send_cmd` refused
+    /// instead of depositing a command after `drain_remaining_cmds` saw `Empty`
+    /// and leaking `queued_cmds` / stranding a `Pending` handle.
+    #[tokio::test]
+    async fn drain_remaining_cmds_closes_cmd_rx_before_drain_rejecting_paused_sender() {
+        let counter = WakeCounter::new();
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut cx = Context::from_waker(&waker);
+
+        let (mut s, _) = ScriptedStream::new(true);
+        s.reads.push_back(ReadAction::Eof);
+        let shared = Arc::new(SmpShared::new());
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut drv = SmpDriver::new(Box::new(s), Arc::clone(&shared), rx);
+        let entry = open_session(&shared, &tx, INITIAL_SMP_WINDOW);
+        // Poll 1: writes SYN and observes EOF -> runs `publish` -> `drain_remaining_cmds`!
+        assert!(drv.poll_loop(&mut cx).is_ready());
+        assert!(!shared.has_queued_cmds());
+
+        // `drv` is NOT dropped yet (`cmd_rx` still owned by `drv`), simulating a
+        // sender resuming right after `drain_remaining_cmds` saw `Empty`:
+        // because `drain_remaining_cmds` closed `cmd_rx`, `send_cmd` MUST fail!
+        let (done_tx, _done_rx) = oneshot::channel();
+        let accepted = send_cmd(
+            &shared,
+            &tx,
+            SmpDriverCmd::Fin {
+                entry: Arc::clone(&entry),
+                done_tx,
+            },
+        );
+        assert!(
+            !accepted,
+            "send_cmd must fail once drain_remaining_cmds closed cmd_rx (before SmpDriver::drop)"
+        );
+        assert!(
+            !shared.has_queued_cmds(),
+            "rejected send_cmd must not leak queued_cmds"
         );
     }
 }

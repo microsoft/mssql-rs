@@ -949,20 +949,28 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   `MarsConnection` lifecycle reader through one `effective_lifecycle_locked` helper for late
   `request_retire`, and always upgrading `BrokenIdle -> BrokenUnrecoverable` in
   `invalidate_skipped_response`; that terminal failure publication synchronizes directly with
-  `SmpReadCell` ownership (keeping `request_retire()` lock-free for `Drop` while linearizing
-  `stage_fatal_failure`, `mark_dead_with_cell`, and `dead_error` under the single `fatal_error`
-  mutex + `SeqCst` `dead`/`retire_requested` — first writer wins for plain `abort`, pre-publication
-  `request_retire` always wins on `!dead`, late `request_retire` preserves published physical
-  errors — and flipping a callback-free `failure_pending` stop gate before `io.stream.abort()`,
-  before cell unlock on every terminal arm including `Terminal::ShutDown` and `SmpDriver::drop`,
-  and immediately on inline `io.fatal` while keeping `io.fatal` ahead of `abort` in `poll_io`,
-  setting `peer_eof_observed` at both polled EOF and shutdown-drain EOF and folding it into
-  `is_stopping_or_dead()` while stopping `poll_next_cmd`/`try_next_cmd` at `eof_grace_cmds == 0`,
-  gating external `open_session`, `send`/enqueue/inline write-and-flush loops, `probe_arrived`,
-  `see_arrived`, and `SmpSession::is_dead` on `is_stopping_or_dead()` while empty-queue readers on
-  inline `io.fatal` await driver publication (noting driver teardown sets `request_abort` ahead of
-  `publish`), publishing
-  reset `on_enqueued` strictly before `write_frame_held` and before unlocking `entry.core`,
+  `SmpReadCell` ownership   (keeping `request_retire()` lock-free for `Drop` while linearizing `dead` and `retire_requested`
+  in one `SeqCst` `AtomicU8` RMW under `fatal_error`'s mutex — first writer wins for plain
+  `abort`, pre-publication `request_retire` always wins before `LIFECYCLE_DEAD`, late
+  `request_retire` preserves published physical errors — and packing `FAILURE_PENDING |
+  TERMINAL_RX_FINALIZED | TRUNCATED_RX | PEER_EOF_OBSERVED` into one `AtomicU8` published in a
+  single `fetch_or(..., Release)` after storing `fatal_error` across inline `io.fatal`, polled
+  EOF, shutdown-drain EOF, and driver teardown/drop while keeping `io.fatal` ahead of `abort` in
+  `poll_io`, separating the normal write-path EOF fence in `poll_next_cmd`/`try_next_cmd` across
+  both `staged_cmds` and `cmd_rx` — counting only pre-EOF staged `Shutdown(true)` — from teardown
+  control polling in `poll_teardown_cmds` so ungraceful `shutdown(false)` escalation never hangs
+  after peer half-close EOF, closing `cmd_rx` at the top of `drain_remaining_cmds`, preserving
+  per-SID `io.rx` payload evidence across `poll_drain_shutdown_reads` discards and failing closed
+  on contended `SmpDriver::drop`, gating external `open_session`, `send`/enqueue/inline
+  write-and-flush loops, `probe_arrived`, `see_arrived` — rechecking `is_stopping_or_dead()`
+  before acknowledging catch-up or returning `Clean`/`true` — and `SmpSession::is_dead` on
+  `is_stopping_or_dead()` while empty-queue readers on inline `io.fatal` await driver publication
+  (noting driver teardown sets `request_abort` ahead of `publish`), synchronizing outbound reset
+  dispatch commitment (`CARRIER_OPEN -> CARRIER_DISPATCHED`) and `ResetCarrierGuard::drop`
+  release (`CARRIER_OPEN -> CARRIER_RELEASED`) via one lock-free `AtomicU8` gate under
+  `entry.core` while running general `on_enqueued` callbacks strictly outside `entry.core` and
+  `SmpReadCell`, revalidating lock-free `(enqueued_payload_epoch, dequeued_payload_epoch)` inside
+  `with_rearm_allowed` under `lifecycle -> phase`,
   claiming `terminal_hook_deferred`, setting `io.stopped = true`, snapshotting exact
   `!io.rx().is_empty()`, and setting `terminal_rx_finalized` strictly *under exclusive `SmpIo`
   ownership* — never swapping `deferred` unlocked on a stale pre-unlock snapshot and never
@@ -993,10 +1001,16 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   evidence before caching or waking siblings; that incremental token-prefix scanners check
   `TransportIo::Smp` first (avoiding `NBCROW` bitmap scans on non-MARS transports, caching
   `active_row_wire_end_col` once per row including `PlpPaused` fresh-row starts, preserving
-  `prefix_dropped` across coalesced EOM read-ahead packets, and re-arming strictly after
-  non-scanner-walked tokens and row completions rather than offset frontiers so compaction never
-  stales state and mixed streams like leading-NULL `NBCROW`s and single- or multi-packet packed
-  `DONE + COLMETADATA` stay O(N) alongside homogeneous controls), respect `MS-TDS 2.2.7.9`
+  `prefix_dropped` across coalesced EOM read-ahead packets, gating re-arm on the
+  compaction-invariant payload stream coordinate (`parser_pos = delivered_payload_bytes - unread`
+  past `stop_payload_pos`) and stopping pending-tier probes immediately on `Inactive` rather than
+  buffer offsets or token-kind whitelists so compaction never stales state, raw-read `ROW` +
+  `DONE(MORE)` and `0xFFFF` `MsgText` mismatches always re-arm, and mixed streams like
+  leading-NULL `NBCROW`s, coalesced `!EOM` `ROW` packets, and single- or multi-packet packed
+  `DONE + COLMETADATA` stay O(N) alongside homogeneous controls, calling `mark_connection_broken()`
+  on pre-latched `found` as well as newly detected fatal matches while exposing a retired partial
+  TDS packet's already-buffered prefix when it holds a complete fatal `ERROR(>=20)` so
+  `TdsClient` still surfaces the exact SQL diagnostic), respect `MS-TDS 2.2.7.9`
   `ENVCHANGE 0x0F` external `L_VARBYTE`
   framing, skip `RETURNSTATUS` (`0x79`) and catch non-terminal `DONE_SRVERROR`, latch parsed fatal
   tokens AND retire the shared `[MC-SMP]` connection immediately via `note_smp_parsed_token()` /

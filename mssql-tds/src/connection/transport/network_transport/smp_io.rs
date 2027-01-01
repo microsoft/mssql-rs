@@ -56,13 +56,17 @@ pub(super) struct SmpTransportIo {
     /// True if the most recently framed TDS packet whose tokens are being
     /// parsed belonged to a pre-stamp message.
     framed_pre_stamp: bool,
-    /// Optional hook fired synchronously whenever a TDS packet carrying
+    /// Optional hook fired outside all SMP locks once a TDS packet carrying
     /// `RESETCONNECTION` / `RESETCONNECTIONSKIPTRAN` is committed to `SmpDriver`,
     /// until `set_on_reset_enqueued` clears it. Receives `Some(handle)` for
     /// queued frames so callers can distinguish confirmed zero-byte stamp/FIN
     /// refusal (`handle.was_refused()`) from pending or stamped frames (`None`
     /// when written inline).
     on_reset_enqueued: Option<Arc<dyn Fn(Option<TrackedSendHandle>) + Send + Sync>>,
+    /// Lock-free atomic state (`CARRIER_OPEN -> CARRIER_DISPATCHED`) shared with
+    /// [`ResetCarrierGuard`] and claimed under `entry.core` before stamping or
+    /// queuing a reset-carrying packet, serializing atomically with guard re-arm.
+    reset_dispatch_gate: Option<Arc<std::sync::atomic::AtomicU8>>,
     /// Shared per-checkout MARS carrier disposition updated when a pre-enqueue
     /// request start is rejected due to unread/queued inbound `DATA`.
     carrier_disposition: Option<Arc<crate::connection::mars::MarsClientDisposition>>,
@@ -90,6 +94,11 @@ pub(super) struct SmpTransportIo {
     /// so reverse-order `ResetCarrierGuard::drop` can scan without owning
     /// `&NetworkTransport`. Reset only when caching a verified clean idle session.
     inbound_fatal_scanner: UnframedTdsServerErrorScanner,
+    /// Cumulative TDS payload bytes framed into `tds_read_buffer` on this
+    /// session since the last `reset_inbound_fatal_scanner()`, keeping
+    /// `parser_pos = delivered_payload_bytes - unread` invariant under
+    /// `working_buffer` compaction and across coalesced multi-packet frames.
+    pub(super) delivered_payload_bytes: u64,
     /// Smallest column index from which zero wire payload bytes remain for the
     /// currently positioned row (`None` when outside a row or already re-armed),
     /// computed once per row on SMP so every subsequent column exit is O(1).
@@ -166,10 +175,12 @@ impl SmpTransportIo {
             message_pre_stamp: _,
             framed_pre_stamp: _,
             on_reset_enqueued: _,
+            reset_dispatch_gate: _,
             carrier_disposition: _,
             refused_start_rollback: _,
             refused_start_clean: _,
             inbound_fatal_scanner: _,
+            delivered_payload_bytes: _,
             active_row_wire_end_col,
             #[cfg(test)]
                 rearm_scan_bytes_for_test: _,
@@ -197,10 +208,12 @@ impl SmpTransportIo {
             message_pre_stamp,
             framed_pre_stamp,
             on_reset_enqueued: _,
+            reset_dispatch_gate: _,
             carrier_disposition: _,
             refused_start_rollback: _,
             refused_start_clean: _,
             inbound_fatal_scanner: _,
+            delivered_payload_bytes: _,
             active_row_wire_end_col: _,
             #[cfg(test)]
                 rearm_scan_bytes_for_test: _,
@@ -648,6 +661,14 @@ pub(crate) struct UnframedTdsServerErrorScanner {
     /// packet may still hold unscanned post-`COLMETADATA` tokens while skipping
     /// rescanning in O(1) for pure control-token streams (`DONE`/`INFO`/etc.).
     prefix_dropped: bool,
+    /// Cumulative TDS payload bytes fed into this scanner (header-stripped).
+    total_payload_bytes: u64,
+    /// Exact payload-byte coordinate where `prefix` entered `Inactive` (so
+    /// `rearm_smp_fatal_scanner_at_token_boundary` skips in O(1) whenever
+    /// `parser_pos <= stop_payload_pos` and re-arms once `parser_pos > stop_payload_pos`,
+    /// immune to `working_buffer` compaction, coalesced packets, raw-read rows,
+    /// and parser-vs-walker mismatches such as `0xFFFF` `MsgText`).
+    stop_payload_pos: Option<u64>,
     pub(crate) found: bool,
     pub(crate) malformed: bool,
 }
@@ -674,6 +695,8 @@ impl UnframedTdsServerErrorScanner {
                 PrefixTokenState::ExpectToken
             },
             prefix_dropped: dropped,
+            total_payload_bytes: prior_non_eom_payload.len() as u64,
+            stop_payload_pos: dropped.then_some(0),
             found: false,
             malformed: false,
         };
@@ -1048,14 +1071,18 @@ impl UnframedTdsServerErrorScanner {
             let slice = &chunk[..take];
             push_trailing_bytes(&mut self.last, &mut self.last_len, slice);
             if self.prefix != PrefixTokenState::Inactive {
-                self.feed_prefix(slice);
+                let consumed = self.feed_prefix(slice);
                 if self.found {
+                    self.total_payload_bytes += take as u64;
                     return;
                 }
                 if self.prefix == PrefixTokenState::Inactive {
                     self.prefix_dropped = true;
+                    self.stop_payload_pos
+                        .get_or_insert(self.total_payload_bytes + consumed as u64);
                 }
             }
+            self.total_payload_bytes += take as u64;
             chunk = &chunk[take..];
             self.payload_remaining -= take;
             if self.payload_remaining == 0 && self.packet_eom {
@@ -1065,6 +1092,69 @@ impl UnframedTdsServerErrorScanner {
                 }
             }
         }
+    }
+
+    /// Walks TDS packet headers and self-delimiting payload prefixes inside
+    /// `chunk`, returning immediately once `self.found`, `self.malformed`, or
+    /// `self.prefix == Inactive` (so re-arm probes on `N` coalesced `!EOM`
+    /// `ROW` packets visit strictly O(1) bytes per row instead of O(N) suffix
+    /// packets). Returns exact wire bytes visited.
+    pub(super) fn feed_framed_prefix_until_inactive(&mut self, mut chunk: &[u8]) -> usize {
+        let orig_len = chunk.len();
+        if self.found || self.malformed || self.prefix == PrefixTokenState::Inactive {
+            return 0;
+        }
+        while !chunk.is_empty() {
+            if self.payload_remaining == 0 {
+                let need = PacketWriter::PACKET_HEADER_SIZE - self.header_len;
+                let take = chunk.len().min(need);
+                self.header[self.header_len..self.header_len + take]
+                    .copy_from_slice(&chunk[..take]);
+                self.header_len += take;
+                chunk = &chunk[take..];
+                if self.header_len < PacketWriter::PACKET_HEADER_SIZE {
+                    break;
+                }
+                let pkt_type = self.header[0];
+                let is_eom = self.header[1] & PacketStatusFlags::Eom as u8 != 0;
+                let pkt_len = usize::from(u16::from_be_bytes([self.header[2], self.header[3]]));
+                if pkt_type != PacketType::TabularResult as u8
+                    || pkt_len < PacketWriter::PACKET_HEADER_SIZE
+                    || (pkt_len == PacketWriter::PACKET_HEADER_SIZE && !is_eom)
+                {
+                    self.malformed = true;
+                    break;
+                }
+                self.header_len = 0;
+                self.packet_eom = is_eom;
+                self.payload_remaining = pkt_len - PacketWriter::PACKET_HEADER_SIZE;
+                if self.payload_remaining == 0 {
+                    self.prefix = PrefixTokenState::ExpectToken;
+                }
+                continue;
+            }
+            let take = chunk.len().min(self.payload_remaining);
+            let slice = &chunk[..take];
+            let consumed = self.feed_prefix(slice);
+            self.total_payload_bytes += consumed as u64;
+            if self.found {
+                chunk = &chunk[consumed..];
+                break;
+            }
+            if self.prefix == PrefixTokenState::Inactive {
+                self.prefix_dropped = true;
+                self.stop_payload_pos
+                    .get_or_insert(self.total_payload_bytes);
+                chunk = &chunk[consumed..];
+                break;
+            }
+            chunk = &chunk[take..];
+            self.payload_remaining -= take;
+            if self.payload_remaining == 0 && self.packet_eom {
+                self.prefix = PrefixTokenState::ExpectToken;
+            }
+        }
+        orig_len - chunk.len()
     }
 }
 
@@ -1210,6 +1300,7 @@ impl NetworkTransport {
         let SmpTransportIo {
             session,
             on_reset_enqueued,
+            reset_dispatch_gate,
             carrier_disposition,
             refused_start_rollback,
             refused_start_clean,
@@ -1222,6 +1313,11 @@ impl NetworkTransport {
             || self.smp_request.window_bound;
         let hook = if packet.carries_reset {
             on_reset_enqueued.clone()
+        } else {
+            None
+        };
+        let dispatch_gate = if packet.carries_reset {
+            reset_dispatch_gate.as_deref()
         } else {
             None
         };
@@ -1254,6 +1350,7 @@ impl NetworkTransport {
                     require_drained: message_start,
                     track_stamp_refusal: message_start,
                 },
+                dispatch_gate,
                 |stamp_track| {
                     if !is_attention {
                         *refused_start_clean = false;
@@ -1408,10 +1505,12 @@ impl NetworkTransport {
                 message_pre_stamp: false,
                 framed_pre_stamp: false,
                 on_reset_enqueued: None,
+                reset_dispatch_gate: None,
                 carrier_disposition: None,
                 refused_start_rollback: None,
                 refused_start_clean: false,
                 inbound_fatal_scanner: UnframedTdsServerErrorScanner::default(),
+                delivered_payload_bytes: 0,
                 active_row_wire_end_col: None,
                 #[cfg(test)]
                 rearm_scan_bytes_for_test: 0,
@@ -1437,9 +1536,9 @@ impl NetworkTransport {
         Self::from_parts(None, None, template, 0)
     }
 
-    /// Installs a hook called immediately when an SMP packet carrying
-    /// `RESETCONNECTION`/`RESETCONNECTIONSKIPTRAN` is committed to `SmpDriver`:
-    /// queued, not necessarily written (see `SmpTransportIo::on_reset_enqueued`).
+    /// Installs a hook called outside SMP locks once an SMP packet carrying
+    /// `RESETCONNECTION`/`RESETCONNECTIONSKIPTRAN` is committed to `SmpDriver`
+    /// (see `SmpTransportIo::on_reset_enqueued`).
     #[allow(dead_code)]
     pub(crate) fn set_on_reset_enqueued(
         &mut self,
@@ -1447,6 +1546,20 @@ impl NetworkTransport {
     ) {
         if let Some(TransportIo::Smp(smp)) = self.stream.as_mut() {
             smp.on_reset_enqueued = hook;
+            if smp.on_reset_enqueued.is_none() {
+                smp.reset_dispatch_gate = None;
+            }
+        }
+    }
+
+    /// Installs the lock-free carrier dispatch gate (`CARRIER_OPEN -> CARRIER_DISPATCHED`)
+    /// claimed under `entry.core` before stamping or queuing a reset-carrying packet.
+    pub(crate) fn set_reset_dispatch_gate(
+        &mut self,
+        gate: Option<Arc<std::sync::atomic::AtomicU8>>,
+    ) {
+        if let Some(TransportIo::Smp(smp)) = self.stream.as_mut() {
+            smp.reset_dispatch_gate = gate;
         }
     }
 
@@ -1797,37 +1910,12 @@ impl NetworkTransport {
     /// True when `UnframedTdsServerErrorScanner::feed_prefix` already walks this
     /// token natively without dropping to `Inactive`, so completing it never
     /// requires re-arming `inbound_fatal_scanner.prefix` (keeping multi-packet
-    /// `DONE(MORE) + COLMETADATA` runs strictly O(1) per token).
-    fn token_is_scanner_walked(token: &crate::token::tokens::Tokens) -> bool {
-        use crate::token::tokens::{EnvChangeTokenSubType, Tokens};
-        match token {
-            Tokens::Done(_)
-            | Tokens::DoneInProc(_)
-            | Tokens::DoneProc(_)
-            | Tokens::Error(_)
-            | Tokens::Info(_)
-            | Tokens::ReturnStatus(_)
-            | Tokens::Order(_)
-            | Tokens::LoginAck(_)
-            | Tokens::Sspi(_)
-            | Tokens::SessionState(_)
-            | Tokens::TabName
-            | Tokens::ColInfo => true,
-            Tokens::EnvChange(env) => env.sub_type != EnvChangeTokenSubType::PromoteTransaction,
-            Tokens::ColMetadata(_)
-            | Tokens::DataClassification(_)
-            | Tokens::Row(_)
-            | Tokens::ReturnValue(_)
-            | Tokens::FeatureExtAck(_)
-            | Tokens::FedAuthInfo(_) => false,
-        }
-    }
-
     /// Latches `inbound_fatal_scanner.found`, retires the shared `[MC-SMP]`
     /// connection immediately on parsed fatal tokens (`ERROR(>=20)` /
-    /// `DONE_SRVERROR`), and re-arms `inbound_fatal_scanner.prefix` ONLY when
-    /// `token` is a non-scanner-walked token (such as `COLMETADATA`, `ROW`,
-    /// `DATACLASSIFICATION`, `RETURNVALUE`, or `ENVCHANGE 0x0F`).
+    /// `DONE_SRVERROR`), and advances/re-arms `inbound_fatal_scanner.prefix`
+    /// once the parser passes `stop_payload_pos` (O(1) skip when already walked,
+    /// automatic re-arm after `COLMETADATA`, `ROW`, raw-read rows + `DONE(MORE)`,
+    /// or walker-vs-parser edge cases like `0xFFFF` `MsgText`).
     pub(super) fn note_smp_parsed_token(&mut self, token: &crate::token::tokens::Tokens) {
         let fatal = match token {
             crate::token::tokens::Tokens::Error(err) => {
@@ -1852,11 +1940,7 @@ impl NetworkTransport {
             self.mark_connection_broken();
             return;
         }
-        if !Self::token_is_scanner_walked(token) {
-            self.rearm_smp_fatal_scanner_at_token_boundary();
-        } else if let Some(TransportIo::Smp(smp)) = self.stream.as_mut() {
-            smp.active_row_wire_end_col = None;
-        }
+        self.rearm_smp_fatal_scanner_at_token_boundary();
     }
 
     /// Latches `inbound_fatal_scanner.found` and retires the shared `[MC-SMP]`
@@ -1951,49 +2035,66 @@ impl NetworkTransport {
     /// wire-row-end boundary at `working_buffer[buffer_position..buffer_length]`
     /// through already-dequeued `pending_bytes` and `smp.pending`:
     /// - Returns in O(1) when the scanner is already aligned on a control-token
-    ///   stream (`!prefix_dropped && !is_inactive()`) OR when `buffer_position`
-    ///   is still behind `rearm_frontier_pos`, keeping packed `DONE + COLMETADATA`
-    ///   and pure control-token runs O(N) instead of `O(N^2)`.
-    /// - Stops in O(1) on byte 0 without touching `pending_bytes`/`smp.pending`
-    ///   when the next token is `ROW`/`NBCROW` (`0xD1`/`0xD2`), and preserves
-    ///   `prefix_dropped` across coalesced EOM read-ahead packets so a `ROW`
-    ///   inside coalesced `P2 (EOM)` is never forgotten when `P2`'s EOM resets
-    ///   `probe.prefix = ExpectToken`.
+    ///   stream (`!prefix_dropped && !is_inactive()`) OR while `parser_pos` has
+    ///   not yet passed `stop_payload_pos` (compaction-invariant and
+    ///   coalesced-packet-invariant via `delivered_payload_bytes - unread`).
+    /// - Stops immediately (O(1) per row) the instant the prefix probe hits a
+    ///   non-walked token (`COLMETADATA`/`ROW`/`NBCROW`) inside `rem`,
+    ///   `pending_bytes`, or `smp.pending` (`feed_framed_prefix_until_inactive`).
+    /// - Retires the shared `[MC-SMP]` multiplexer immediately (`mark_connection_broken`)
+    ///   both when `found` was already latched on entry (e.g. `DONE_SRVERROR`)
+    ///   and when any buffered tier reveals `ERROR(>=20)`, while preserving
+    ///   buffered diagnostics.
     /// - Mirrors fatal latches and updated prefix state into `carrier_disposition`
     ///   when attached so reverse-order `ResetCarrierGuard::drop` catches
-    ///   post-`COLMETADATA`/post-row fatal errors (including split `recv_queue`
-    ///   continuations) before waking waiting siblings.
+    ///   post-`COLMETADATA`/post-row fatal errors before waking waiting siblings.
     pub(super) fn rearm_smp_fatal_scanner_at_token_boundary(&mut self) {
         let Some(TransportIo::Smp(smp)) = self.stream.as_mut() else {
             return;
         };
         smp.active_row_wire_end_col = None;
-        if smp.inbound_fatal_scanner.found || smp.inbound_fatal_scanner.malformed {
+        if smp.inbound_fatal_scanner.found {
+            if let Some(disp) = smp.carrier_disposition.as_ref() {
+                disp.mark_fatal_inbound();
+            }
+            self.mark_connection_broken();
             return;
         }
-        if !smp.inbound_fatal_scanner.prefix_dropped && !smp.inbound_fatal_scanner.is_inactive() {
+        if smp.inbound_fatal_scanner.malformed {
             return;
         }
         let rem_start = self.tds_read_buffer.buffer_position;
         let rem_end = self.tds_read_buffer.buffer_length;
+        let unread = (rem_end - rem_start) as u64;
+        let parser_pos = smp.delivered_payload_bytes.saturating_sub(unread);
+        if let Some(stop_pos) = smp.inbound_fatal_scanner.stop_payload_pos {
+            if parser_pos <= stop_pos {
+                return;
+            }
+        } else if !smp.inbound_fatal_scanner.prefix_dropped
+            && !smp.inbound_fatal_scanner.is_inactive()
+        {
+            return;
+        }
         let has_readahead =
             self.tds_read_buffer.pending_bytes > 0 || smp.pending_offset < smp.pending.len();
-        if rem_start == rem_end && self.tds_read_buffer.end_of_message {
-            // Current EOM message is fully consumed; only clear `prefix_dropped`
-            // when no coalesced read-ahead message sits in `pending_bytes`/`smp.pending`
-            // whose `COLMETADATA`/`ROW` may already have dropped prefix scanning.
-            if !has_readahead {
-                smp.inbound_fatal_scanner.prefix_dropped = false;
+        if rem_start == rem_end && self.tds_read_buffer.end_of_message && !has_readahead {
+            smp.inbound_fatal_scanner.prefix = PrefixTokenState::ExpectToken;
+            smp.inbound_fatal_scanner.prefix_dropped = false;
+            smp.inbound_fatal_scanner.stop_payload_pos = None;
+            if let Some(disp) = smp.carrier_disposition.as_ref() {
+                disp.sync_fatal_scanner(&smp.inbound_fatal_scanner);
             }
             return;
         }
         let mut probe = UnframedTdsServerErrorScanner::default();
         if rem_start < rem_end {
             let rem = &self.tds_read_buffer.working_buffer[rem_start..rem_end];
-            let _consumed = probe.feed_prefix(rem);
+            let consumed = probe.feed_prefix(rem);
+            probe.total_payload_bytes += consumed as u64;
             #[cfg(test)]
             {
-                smp.rearm_scan_bytes_for_test += _consumed;
+                smp.rearm_scan_bytes_for_test += consumed;
             }
             if probe.found {
                 smp.inbound_fatal_scanner.found = true;
@@ -2004,27 +2105,37 @@ impl NetworkTransport {
                 return;
             }
             if probe.is_inactive() {
+                smp.inbound_fatal_scanner.prefix = PrefixTokenState::Inactive;
+                smp.inbound_fatal_scanner.prefix_dropped = true;
+                smp.inbound_fatal_scanner.stop_payload_pos =
+                    Some(parser_pos + probe.total_payload_bytes);
+                if let Some(disp) = smp.carrier_disposition.as_ref() {
+                    disp.sync_fatal_scanner(&smp.inbound_fatal_scanner);
+                }
                 return;
             }
         }
         if self.tds_read_buffer.end_of_message {
-            // Remaining bytes of the current EOM message are all non-fatal
-            // control tokens; preserve `prefix_dropped` if coalesced read-ahead
-            // packets sit behind this EOM message.
             if !has_readahead {
+                smp.inbound_fatal_scanner.prefix = PrefixTokenState::ExpectToken;
                 smp.inbound_fatal_scanner.prefix_dropped = false;
+                smp.inbound_fatal_scanner.stop_payload_pos = None;
+                if let Some(disp) = smp.carrier_disposition.as_ref() {
+                    disp.sync_fatal_scanner(&smp.inbound_fatal_scanner);
+                }
+                return;
             }
-            return;
+            probe.prefix = PrefixTokenState::ExpectToken;
         }
         if self.tds_read_buffer.pending_bytes > 0 {
             let start = self.tds_read_buffer.pending_bytes_offset;
             let end = start + self.tds_read_buffer.pending_bytes;
             let pending_slice = &self.tds_read_buffer.working_buffer[start..end];
+            let _visited = probe.feed_framed_prefix_until_inactive(pending_slice);
             #[cfg(test)]
             {
-                smp.rearm_scan_bytes_for_test += pending_slice.len();
+                smp.rearm_scan_bytes_for_test += _visited;
             }
-            probe.feed(pending_slice);
             if probe.found {
                 smp.inbound_fatal_scanner.found = true;
                 if let Some(disp) = smp.carrier_disposition.as_ref() {
@@ -2034,16 +2145,23 @@ impl NetworkTransport {
                 return;
             }
             if probe.is_inactive() {
+                smp.inbound_fatal_scanner.prefix = PrefixTokenState::Inactive;
+                smp.inbound_fatal_scanner.prefix_dropped = true;
+                smp.inbound_fatal_scanner.stop_payload_pos =
+                    Some(parser_pos + probe.total_payload_bytes);
+                if let Some(disp) = smp.carrier_disposition.as_ref() {
+                    disp.sync_fatal_scanner(&smp.inbound_fatal_scanner);
+                }
                 return;
             }
         }
         if smp.pending_offset < smp.pending.len() {
             let tail = &smp.pending[smp.pending_offset..];
+            let _visited = probe.feed_framed_prefix_until_inactive(tail);
             #[cfg(test)]
             {
-                smp.rearm_scan_bytes_for_test += tail.len();
+                smp.rearm_scan_bytes_for_test += _visited;
             }
-            probe.feed(tail);
             if probe.found {
                 smp.inbound_fatal_scanner.found = true;
                 if let Some(disp) = smp.carrier_disposition.as_ref() {
@@ -2052,14 +2170,21 @@ impl NetworkTransport {
                 self.mark_connection_broken();
                 return;
             }
+            if probe.is_inactive() {
+                smp.inbound_fatal_scanner.prefix = PrefixTokenState::Inactive;
+                smp.inbound_fatal_scanner.prefix_dropped = true;
+                smp.inbound_fatal_scanner.stop_payload_pos =
+                    Some(parser_pos + probe.total_payload_bytes);
+                if let Some(disp) = smp.carrier_disposition.as_ref() {
+                    disp.sync_fatal_scanner(&smp.inbound_fatal_scanner);
+                }
+                return;
+            }
         }
         if !probe.malformed {
             smp.inbound_fatal_scanner.prefix = probe.prefix;
-            // Preserve `probe.prefix_dropped`: a coalesced EOM packet holding
-            // `ROW` sets `prefix_dropped = true` and then resets `prefix` to
-            // `ExpectToken` at EOM, so `probe.is_inactive()` alone would forget
-            // that `ROW` stopped prefix scanning before trailing `ERROR(20)`.
-            smp.inbound_fatal_scanner.prefix_dropped = probe.is_inactive() || probe.prefix_dropped;
+            smp.inbound_fatal_scanner.prefix_dropped = false;
+            smp.inbound_fatal_scanner.stop_payload_pos = None;
             if let Some(disp) = smp.carrier_disposition.as_ref() {
                 disp.sync_fatal_scanner(&smp.inbound_fatal_scanner);
             }
@@ -2071,8 +2196,49 @@ impl NetworkTransport {
     pub(crate) fn reset_inbound_fatal_scanner(&mut self) {
         if let Some(TransportIo::Smp(smp)) = self.stream.as_mut() {
             smp.inbound_fatal_scanner = UnframedTdsServerErrorScanner::default();
+            smp.delivered_payload_bytes = 0;
             smp.active_row_wire_end_col = None;
         }
+    }
+
+    /// When eager fatal retirement (`5114461635`) aborts the physical SMP stream
+    /// while a partial TDS packet in `working_buffer[base_offset..base_offset + bytes_available]`
+    /// already holds a complete fatal `ERROR(>=20)` token, exposes that buffered
+    /// prefix once so `TdsClient` surfaces the exact SQL error number/severity
+    /// instead of `ConnectionClosed`.
+    pub(super) fn try_expose_retired_fatal_partial_packet(
+        &mut self,
+        base_offset: usize,
+        bytes_available: usize,
+    ) -> bool {
+        let Some(TransportIo::Smp(smp)) = self.stream.as_ref() else {
+            return false;
+        };
+        if !smp.inbound_fatal_scanner.found || bytes_available <= PacketWriter::PACKET_HEADER_SIZE {
+            return false;
+        }
+        let declared_len = usize::from(u16::from_be_bytes([
+            self.tds_read_buffer.working_buffer[base_offset + 2],
+            self.tds_read_buffer.working_buffer[base_offset + 3],
+        ]));
+        let pkt_type = self.tds_read_buffer.working_buffer[base_offset];
+        if pkt_type != PacketType::TabularResult as u8
+            || declared_len <= bytes_available
+            || declared_len > self.tds_read_buffer.max_packet_size
+        {
+            return false;
+        }
+        let mut check = UnframedTdsServerErrorScanner::default();
+        let payload = &self.tds_read_buffer.working_buffer
+            [base_offset + PacketWriter::PACKET_HEADER_SIZE..base_offset + bytes_available];
+        let _ = check.feed_prefix(payload);
+        if !check.found {
+            return false;
+        }
+        self.tds_read_buffer.pending_bytes = 0;
+        self.tds_read_buffer.pending_bytes_offset = 0;
+        self.tds_read_buffer.end_of_message = false;
+        true
     }
 
     /// Scans all inbound `[MC-SMP]` bytes on this session (combining the
