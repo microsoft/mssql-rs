@@ -967,6 +967,11 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   by `or`, check that each obligation binds only to its matching trigger rather than forcing
   single-purpose skills or instructions to satisfy unrelated clauses; test the wording against
   an existing single-purpose skill or instruction.
+- **A guidance merge can narrow a rule even when every clause survives.** When a change merges,
+  nests or moves rules in a skill, instruction or doc, what did each old rule cover, required tests
+  included, that the new text no longer does? Check for a narrower verb or trigger, a condition on
+  a heading now above the rule, and examples that became a closed list. Take a case only the old
+  rule caught and walk it through the new text; matching clauses one by one can miss all three.
 - **Multiplexed transport settlement, stamp-time admission, cancellation re-entry, and liveness**
   (full rules and required test shapes in
   [`mssql-tds.instructions.md`](../../instructions/mssql-tds.instructions.md)):
