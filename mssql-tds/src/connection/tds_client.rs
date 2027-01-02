@@ -1340,10 +1340,13 @@ impl TdsClient {
             }
             _ => false,
         });
-        if self.transaction_response_pending
-            || matches!(self.reset_state, ResetAckState::AwaitingAck)
-            || parked_fatal
-        {
+        let unacked_dispatched_reset = matches!(self.reset_state, ResetAckState::AwaitingAck)
+            || (!self.mars_reset_was_acknowledged()
+                && self
+                    .transport
+                    .as_network()
+                    .is_some_and(|net| net.has_unsettled_dispatched_reset()));
+        if self.transaction_response_pending || unacked_dispatched_reset || parked_fatal {
             return MarsSessionDisposition::Retire;
         }
         let transport_disp = self.transport.as_network().map_or(

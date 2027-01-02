@@ -391,21 +391,26 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
 - Keep MARS session disposal single-owner and free of hot-path `SmpReadCell` contention: never
   wait on `SmpReadCell` during `SmpSettlement::Discard` / non-active `Close` disposal while
   siblings may read concurrently, retire on `Discard` only for an open or pending transaction
-  (both a nonzero wire transaction descriptor and any live internal-transaction lease held before
-  `BEGIN` is acknowledged), an unacknowledged reset, a fatal server error, or a `BrokenIdle`
+  (either a nonzero wire transaction descriptor or a live internal-transaction lease held before
+  `BEGIN` is acknowledged), an unacknowledged reset (including a dispatched carrier whose reset
+  state is still `Armed` before the first response token parses, checked non-destructively while
+  preserving undispatched and confirmed-refused re-arming), a fatal server error, or a `BrokenIdle`
   connection (otherwise invalidate shared state and drop the session), exit
   admitted operations in strict order (`settle_carrier_guard` → dispose client → drop
   `AdmittedMarsOp`), and record sticky dirty-RX evidence before returning `Err` on rejected
   nonempty `[MC-SMP]` `DATA` frames (driver and inline paths) so advancing `io.rx` never lets an
   idle connection enter `BrokenIdle` after discarding uninspected payload. *Audit question:* can
   disposing a partly read child kill a healthy MARS connection while a sibling streams data, can
-  an invalidation disposal emit `FIN` while an internal-transaction lease has a zero descriptor, or
+  an invalidation disposal emit `FIN` while an internal-transaction lease has a zero descriptor or
+  a dispatched reset carrier failed before its first token parsed, or
   can rejecting a nonempty `DATA` frame leave `io.rx` and `recv_queue` empty and enter
   `BrokenIdle`? *Required test shape:* a real multi-threaded concurrent-sibling-RX stress test
   (zero hooks/locks) across `drop(client)`, `checkin_client`, and `checkin_session`, invalidation
   disposal (`Discard`, payload-bearing `Tail`, and dirty cache pop) crossed against both a nonzero
   transaction descriptor and a live zero-descriptor internal-transaction lease (plus a released-lease
-  control), plus rejected nonempty `DATA` (`SEQNUM`, unknown `SID`, regressed `WNDW`, post-`FIN`)
+  control), dispatched reset carriers failing on first-token parse or empty EOM across `drop` and
+  `checkin_client` paired with undispatched, refused-unstamped, and acknowledged controls, plus
+  rejected nonempty `DATA` (`SEQNUM`, unknown `SID`, regressed `WNDW`, post-`FIN`)
   vs clean EOF / payloadless `ACK` controls on driver and inline paths.
 - Before dropping a framing-tail session cleanly, inspect every inbound buffer tier without
   blocking on the transport read cell and require either zero bytes or a complete 4-byte empty

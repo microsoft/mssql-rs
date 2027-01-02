@@ -666,6 +666,8 @@ async fn wait_until_idle_reset_prepare_revoke_and_internal_transaction() {
 /// 3. `mark_unrecoverable()` wakes a parked `wait_until_idle` with `ConnectionClosed`.
 /// 4. Dropping an unsent `ResetCarrierGuard` re-arms `Armed` and wakes a parked
 ///    `wait_until_idle` with `Ok(())` via `reset_notify`.
+/// 5. Dropping an unsent `ResetCarrierGuard` while `mux.is_dead()` retires the
+///    connection, clears the session cache, and wakes `wait_until_idle` with `ConnectionClosed`.
 #[tokio::test(start_paused = true)]
 // `SmpDriver` acquires `read_cell` via non-blocking `try_lock`, so holding it
 // across awaits on a `current_thread` test runtime cannot deadlock.
@@ -823,7 +825,13 @@ async fn wait_until_idle_inflight_reset_bounds_and_wakeups() {
     //    `MarsConnection`, clears the session cache, and wakes a parked `wait_until_idle`
     //    with `ConnectionClosed`.
     {
-        let (mux, mars, _server) = make_mars();
+        let (mux, mars, mut server) = make_mars();
+        let net = mars.checkout_session().unwrap();
+        let mut syn = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut syn).await.unwrap();
+        mars.checkin_session(net);
+        assert_eq!(mars.cached_session_count(), 1);
+
         mars.try_prepare_reset(false).unwrap();
         let op = mars.admit_request(None, true, None, None).await.unwrap();
         let AdmittedMarsOp {
@@ -836,6 +844,7 @@ async fn wait_until_idle_inflight_reset_bounds_and_wakeups() {
         let held_io = cell.try_lock_io().unwrap();
         mux.request_retire();
         assert!(mux.is_dead() && !mars.is_dead());
+        assert_eq!(mars.cached_session_count(), 1);
 
         let mars_w = Arc::clone(&mars);
         let retire_waiter = tokio::spawn(async move { mars_w.wait_until_idle(None, None).await });
@@ -852,6 +861,11 @@ async fn wait_until_idle_inflight_reset_bounds_and_wakeups() {
             Err(Error::ConnectionClosed(_))
         ));
         assert!(mars.is_dead());
+        assert_eq!(
+            mars.cached_session_count(),
+            0,
+            "rearm_or_retire on dead mux must clear session cache before driver publishes failure"
+        );
         drop(held_io);
     }
 }
@@ -3374,5 +3388,293 @@ async fn internal_txn_lease_with_zero_descriptor_retires_without_fin_on_invalida
         assert!(mars.is_dead());
         driver_ended(&mux).await;
         assert_no_fin_until_eof(&mut server, sid1, "internal_txn_stale_pop").await;
+    }
+}
+
+/// Regression for a dispatched `RESETCONNECTION` carrier whose EOM reply fails
+/// to parse before the first token promotes `ResetAckState::Armed` to
+/// `AwaitingAck`: both `drop(client)` and `checkin_client(client)` MUST
+/// classify as `Retire` and abort the multiplexer before dropping transport
+/// (emitting zero `SMUX_FIN` before `ResetCarrierGuard::drop` runs), while
+/// undispatched, refused-unstamped, and acknowledged carriers preserve caching
+/// and re-arming.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dispatched_reset_carrier_first_token_parse_failure_retires_without_fin_while_undispatched_and_refused_rearm()
+ {
+    // 1. First-token parse failure (`0x7F` unknown token + `DONE` EOM) after
+    //    real `TdsClient::execute` dispatches `RESETCONNECTION`: both `drop`
+    //    and `checkin_client` MUST retire immediately with zero `SMUX_FIN`.
+    for via_checkin in [false, true] {
+        let (mux, mars, mut server) = make_mars();
+        mars.try_prepare_reset(false).unwrap();
+        let op = mars.admit_request(None, true, None, None).await.unwrap();
+        let mut client = mars.build_admitted_client(&op).unwrap();
+        let sid = client
+            .transport
+            .as_network()
+            .unwrap()
+            .smp_session_for_test()
+            .sid();
+
+        let mut bad_body = vec![0x7Fu8];
+        bad_body.extend_from_slice(&tds_done_token(0x0000, 0));
+        let bad_pkt = tds_tabular_packet(&bad_body);
+        let server_task = tokio::spawn(async move {
+            let mut syn = [0u8; SMP_HEADER_SIZE];
+            server.read_exact(&mut syn).await.unwrap();
+            let (hdr, payload) = read_peer_frame(&mut server).await;
+            assert_eq!((hdr.flags, hdr.sid), (SmpFlags::Data, sid));
+            assert_ne!(
+                payload[1] & (PacketStatusFlags::ResetConnection as u8),
+                0,
+                "carrier batch must carry RESETCONNECTION bit"
+            );
+            let mut rh = [0u8; SMP_HEADER_SIZE];
+            SmpHeader::data(sid, bad_pkt.len(), 1, INITIAL_SMP_WINDOW)
+                .unwrap()
+                .encode(&mut rh);
+            let frame = [rh.as_slice(), &bad_pkt].concat();
+            server.write_all(&frame).await.unwrap();
+            server
+        });
+
+        let exec_res = client.execute("SELECT 1".to_string(), ()).await;
+        let mut server = server_task.await.unwrap();
+        assert!(
+            exec_res.is_err(),
+            "unknown first token 0x7F must fail execute"
+        );
+        assert!(
+            client.reset_pending(),
+            "reset remains Armed when first token fails to parse"
+        );
+        assert_eq!(
+            client.classify_for_mars_disposition(),
+            MarsSessionDisposition::Retire,
+            "via_checkin={via_checkin}: dispatched Armed carrier on first-token parse failure must Retire"
+        );
+
+        if via_checkin {
+            mars.checkin_client(client);
+        } else {
+            drop(client);
+        }
+        assert!(
+            mars.is_dead(),
+            "via_checkin={via_checkin}: disposal must retire BEFORE ResetCarrierGuard drops"
+        );
+        driver_ended(&mux).await;
+        assert_no_fin_until_eof(&mut server, sid, "first_token_parse_failure").await;
+        drop(op);
+    }
+
+    // 2. Undispatched armed carrier stays `Cacheable` and re-arms on `op` drop.
+    {
+        let (_mux, mars, mut server) = make_mars();
+        mars.try_prepare_reset(false).unwrap();
+        let op = mars.admit_request(None, true, None, None).await.unwrap();
+        let client = mars.build_admitted_client(&op).unwrap();
+        let mut syn = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut syn).await.unwrap();
+
+        assert_eq!(
+            client.classify_for_mars_disposition(),
+            MarsSessionDisposition::Cacheable
+        );
+        mars.checkin_client(client);
+        assert_eq!(mars.cached_session_count(), 1);
+        assert!(!mars.is_dead());
+        drop(op);
+        assert!(!mars.is_dead());
+        assert!(mars.reset_pending());
+    }
+
+    // 3. Refused-unstamped armed carrier (`was_refused_unstamped() == true`)
+    //    MUST NOT retire on `drop` or `checkin_client` and MUST re-arm on `op` drop.
+    for via_checkin in [false, true] {
+        let (client_stream, mut server) = duplex(256);
+        let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+        let mars = MarsConnection::new(
+            Arc::clone(&mux),
+            test_template(),
+            &create_test_negotiated_settings_internal(),
+            RecoveryContext::new(),
+        );
+        let blocker = mux.open_session().unwrap();
+        let mut syn = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut syn).await.unwrap();
+
+        mars.try_prepare_reset(false).unwrap();
+        let op = mars.admit_request(None, true, None, None).await.unwrap();
+        let mut client = mars.build_admitted_client(&op).unwrap();
+        let carrier_sid = client
+            .transport
+            .as_network()
+            .unwrap()
+            .smp_session_for_test()
+            .sid();
+        server.read_exact(&mut syn).await.unwrap();
+
+        let busy = vec![0xB7; 1024];
+        blocker
+            .send_data_with_hook(&busy, None, None, false, false, || {})
+            .await
+            .unwrap();
+        let mut bh = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut bh).await.unwrap();
+
+        let mut req = tds_tabular_packet(b"q");
+        req[0] = PacketType::SqlBatch as u8;
+        req[1] |= PacketStatusFlags::ResetConnection as u8;
+        {
+            let fut = client.transport.as_writer().send(&req);
+            tokio::pin!(fut);
+            assert!(futures::poll!(&mut fut).is_pending());
+        }
+
+        let mut fin = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::fin(carrier_sid, 0, INITIAL_SMP_WINDOW).encode(&mut fin);
+        server.write_all(&fin).await.unwrap();
+
+        let mut d = vec![0u8; busy.len()];
+        server.read_exact(&mut d).await.unwrap();
+        let (sync_res, ()) = tokio::join!(blocker.send_data(b"sync", None, None), async {
+            loop {
+                let (hdr, payload) = read_peer_frame(&mut server).await;
+                if hdr.flags == SmpFlags::Data && hdr.sid == blocker.sid() {
+                    assert_eq!(payload, b"sync");
+                    break;
+                }
+            }
+        });
+        sync_res.unwrap();
+
+        assert_ne!(
+            client.classify_for_mars_disposition(),
+            MarsSessionDisposition::Retire,
+            "via_checkin={via_checkin}: confirmed unstamped refusal must not Retire"
+        );
+        if via_checkin {
+            mars.checkin_client(client);
+        } else {
+            drop(client);
+        }
+        assert!(!mars.is_dead());
+        drop(op);
+        assert!(!mars.is_dead());
+        assert!(mars.reset_pending());
+        drop(blocker);
+    }
+
+    // 4. Acknowledged carrier (`ENVCHANGE 18` ResetConnection + `DONE` EOM)
+    //    caches cleanly without retiring.
+    {
+        let (_mux, mars, mut server) = make_mars();
+        mars.try_prepare_reset(false).unwrap();
+        let mut op = mars.admit_request(None, true, None, None).await.unwrap();
+        let mut client = mars.build_admitted_client(&op).unwrap();
+        let sid = client
+            .transport
+            .as_network()
+            .unwrap()
+            .smp_session_for_test()
+            .sid();
+
+        let mut ok_body = tds_envchange_reset().to_vec();
+        ok_body.extend_from_slice(&tds_done_token(0x0000, 0));
+        let ok_pkt = tds_tabular_packet(&ok_body);
+        let server_task = tokio::spawn(async move {
+            let mut syn = [0u8; SMP_HEADER_SIZE];
+            server.read_exact(&mut syn).await.unwrap();
+            let (hdr, _) = read_peer_frame(&mut server).await;
+            assert_eq!((hdr.flags, hdr.sid), (SmpFlags::Data, sid));
+            let mut rh = [0u8; SMP_HEADER_SIZE];
+            SmpHeader::data(sid, ok_pkt.len(), 1, INITIAL_SMP_WINDOW)
+                .unwrap()
+                .encode(&mut rh);
+            let frame = [rh.as_slice(), &ok_pkt].concat();
+            server.write_all(&frame).await.unwrap();
+            server
+        });
+
+        client.execute("SELECT 1".to_string(), ()).await.unwrap();
+        client.close_query().await.unwrap();
+        let _server = server_task.await.unwrap();
+        assert!(client.mars_reset_was_acknowledged());
+        settle_carrier_guard(&mut client, &mut op.reset_guard);
+        assert_eq!(
+            client.classify_for_mars_disposition(),
+            MarsSessionDisposition::Cacheable
+        );
+        mars.checkin_client(client);
+        drop(op);
+        assert_eq!(mars.cached_session_count(), 1);
+        assert!(!mars.is_dead());
+        assert!(!mars.reset_pending());
+    }
+
+    // 5. Empty EOM reply after dispatching `RESETCONNECTION` (no tokens,
+    //    `SmpSettlement::Clean`, still `Armed`): MUST retire without caching
+    //    or emitting `SMUX_FIN` across both `drop` and `checkin_client`.
+    for via_checkin in [false, true] {
+        let (mux, mars, mut server) = make_mars();
+        mars.try_prepare_reset(false).unwrap();
+        let op = mars.admit_request(None, true, None, None).await.unwrap();
+        let mut client = mars.build_admitted_client(&op).unwrap();
+        let sid = client
+            .transport
+            .as_network()
+            .unwrap()
+            .smp_session_for_test()
+            .sid();
+
+        let empty_pkt = tds_tabular_packet(&[]);
+        let server_task = tokio::spawn(async move {
+            let mut syn = [0u8; SMP_HEADER_SIZE];
+            server.read_exact(&mut syn).await.unwrap();
+            let (hdr, payload) = read_peer_frame(&mut server).await;
+            assert_eq!((hdr.flags, hdr.sid), (SmpFlags::Data, sid));
+            assert_ne!(payload[1] & (PacketStatusFlags::ResetConnection as u8), 0);
+            let mut rh = [0u8; SMP_HEADER_SIZE];
+            SmpHeader::data(sid, empty_pkt.len(), 1, INITIAL_SMP_WINDOW)
+                .unwrap()
+                .encode(&mut rh);
+            let frame = [rh.as_slice(), &empty_pkt].concat();
+            server.write_all(&frame).await.unwrap();
+            server
+        });
+
+        let mut req = tds_tabular_packet(b"q");
+        req[0] = PacketType::SqlBatch as u8;
+        req[1] |= PacketStatusFlags::ResetConnection as u8;
+        client.transport.as_writer().send(&req).await.unwrap();
+        let mut server = server_task.await.unwrap();
+        assert!(mux.see_arrived().await);
+        // Frame the empty EOM packet so transport settles as `SmpSettlement::Clean`
+        // while client `reset_state` remains `Armed` (0 tokens parsed).
+        {
+            let read_fut = TdsPacketReader::read_byte(client.transport.as_network_mut().unwrap());
+            tokio::pin!(read_fut);
+            assert!(futures::poll!(&mut read_fut).is_pending());
+        }
+        assert_eq!(
+            client.transport.as_network().unwrap().smp_settlement(),
+            SmpSettlement::Clean
+        );
+        assert!(client.reset_pending());
+        assert_eq!(
+            client.classify_for_mars_disposition(),
+            MarsSessionDisposition::Retire
+        );
+        if via_checkin {
+            mars.checkin_client(client);
+        } else {
+            drop(client);
+        }
+        assert!(mars.is_dead());
+        assert_eq!(mars.cached_session_count(), 0);
+        driver_ended(&mux).await;
+        assert_no_fin_until_eof(&mut server, sid, "empty_eom_reset_carrier").await;
+        drop(op);
     }
 }

@@ -1030,6 +1030,30 @@ impl NetworkTransport {
             || header[3] != PacketWriter::PACKET_HEADER_SIZE as u8
     }
 
+    /// Non-consuming check for whether an armed `RESETCONNECTION` packet was
+    /// committed to this transport or its `CarrierDispatchGate` without a
+    /// confirmed zero-byte unstamped refusal (`TrackedSendHandle::was_refused`).
+    ///
+    /// Preserves `reset_dispatched`, `reset_stamp_track`, and gate state so
+    /// subsequent settlement or `ResetCarrierGuard::drop` still observes them.
+    pub(crate) fn has_unsettled_dispatched_reset(&self) -> bool {
+        let transport_dispatched = self.reset_dispatched
+            && !self
+                .reset_stamp_track
+                .as_ref()
+                .is_some_and(TrackedSendHandle::was_refused);
+        if transport_dispatched {
+            return true;
+        }
+        match self.stream.as_ref() {
+            Some(TransportIo::Smp(smp)) => smp
+                .reset_dispatch_gate
+                .as_ref()
+                .is_some_and(|g| g.is_dispatched() && !g.was_refused_unstamped()),
+            _ => false,
+        }
+    }
+
     /// Clears `reset_dispatched` when the queued `RESETCONNECTION` frame that
     /// set it was refused without reaching the wire (at `SmpDriver::stamp_cmd`
     /// or linearized on peer `FIN`), including after stream detach.

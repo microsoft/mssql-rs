@@ -54,8 +54,9 @@ pub(crate) struct MarsConnection {
     pub(crate) txn_state: Mutex<TransactionState>,
     /// Owner of an open internal bulk-copy transaction. Enforced as a
     /// caller-side pre-dispatch gate via [`Self::check_internal_transaction`],
-    /// and blocks [`Self::try_revoke_if_idle`] and [`Self::try_prepare_reset`]
-    /// while live (not enforced inside [`Self::admit_request_until`]).
+    /// blocks [`Self::try_revoke_if_idle`] and [`Self::try_prepare_reset`]
+    /// while live, and causes invalidation disposal to retire the connection
+    /// (not enforced inside [`Self::admit_request_until`]).
     pub(super) internal_txn: Mutex<Weak<()>>,
     pub(crate) shared_env: Mutex<SharedEnvState>,
     pub(crate) shared_prepared: Mutex<SharedPreparedState>,
@@ -585,7 +586,8 @@ impl MarsConnection {
 
     /// Invalidates shared env/recovery/prepared state after a session skipped
     /// unread response bytes; upgrades immediately to `BrokenUnrecoverable` +
-    /// `mux.abort()` if a transaction is active or lifecycle is `BrokenIdle`.
+    /// `mux.abort()` if a transaction (wire descriptor or live `internal_txn`
+    /// lease) is active or lifecycle is `BrokenIdle`.
     pub(crate) fn invalidate_skipped_response(&self) {
         let retire = {
             let mut lc = self.lifecycle.lock();
@@ -784,6 +786,7 @@ impl MarsConnection {
         loop {
             let stale = {
                 let lc = self.lifecycle.lock();
+                // Defensive recheck under `lifecycle` if state or mux changed after `probe_arrived` (no pause hook isolates it).
                 if !matches!(*lc, ConnectionLifecycleState::Live { .. })
                     || !Arc::ptr_eq(&lock_unpoisoned(&self.multiplexer), &mux)
                     || mux.is_dead()
@@ -1020,8 +1023,8 @@ impl MarsConnection {
                         } else if *active_requests == 0 {
                             match mux.probe_arrived() {
                                 ReuseProbe::Clean => {
+                                    // Defensive rechecks if bounds expired or mux died right after `ReuseProbe::Clean` (no pause hook isolates them).
                                     Self::check_bounds(deadline, cancel_handle, WHAT)?;
-                                    // Defensive recheck if the multiplexer dies right after ReuseProbe::Clean (no pause hook isolates it).
                                     if mux.is_dead() {
                                         Step::WaitFailure(mux)
                                     } else {
