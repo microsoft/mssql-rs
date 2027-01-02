@@ -144,6 +144,11 @@ impl MarsConnection {
                 .is_some_and(|ctx| ctx.connect_retry_count > 0)
     }
 
+    fn has_active_transaction_locked(&self) -> bool {
+        lock_unpoisoned(&self.txn_state).descriptor() != 0
+            || lock_unpoisoned(&self.internal_txn).upgrade().is_some()
+    }
+
     pub(super) fn multiplexer_is_dead_locked(&self) -> bool {
         lock_unpoisoned(&self.multiplexer).is_dead()
     }
@@ -176,8 +181,7 @@ impl MarsConnection {
                     active_requests,
                     reset,
                 } => {
-                    let has_txn = lock_unpoisoned(&self.txn_state).descriptor() != 0;
-                    let has_internal_txn = lock_unpoisoned(&self.internal_txn).upgrade().is_some();
+                    let has_txn = self.has_active_transaction_locked();
                     let active_mutators = lock_unpoisoned(&self.shared_env).active_env_mutators();
                     let cache_dirty = lock_unpoisoned(&self.session_cache).has_unread_smp_data();
                     let can_recover_idle = !retired()
@@ -186,7 +190,6 @@ impl MarsConnection {
                         && active_requests == 0
                         && !matches!(reset, ResetPhase::InFlight(_))
                         && !has_txn
-                        && !has_internal_txn
                         && active_mutators == 0
                         && !cache_dirty
                         && self.is_recovery_eligible_locked();
@@ -601,7 +604,7 @@ impl MarsConnection {
         &self,
         lc: &mut LifecycleGuard<'_>,
     ) -> Option<(Arc<SmpMultiplexer>, Vec<CachedMarsSession>)> {
-        let has_txn = lock_unpoisoned(&self.txn_state).descriptor() != 0;
+        let has_txn = self.has_active_transaction_locked();
         lock_unpoisoned(&self.shared_recovery)
             .session_state_table
             .master_recovery_disabled = true;

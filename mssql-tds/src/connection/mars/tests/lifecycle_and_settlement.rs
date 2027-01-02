@@ -3223,3 +3223,156 @@ async fn peer_fin_after_eom_response_preserves_state_when_fully_read_and_invalid
         }
     }
 }
+
+/// Regression for `invalidate_skipped_response_locked` when a live
+/// `internal_txn` lease is held before `BEGIN` updates `txn_state`
+/// (`descriptor == 0`): `Discard`, payload-bearing `Tail`, and dirty cached
+/// session stale-pop disposal MUST retire the connection with zero `SMUX_FIN`,
+/// while releasing the lease restores non-retiring invalidation.
+#[tokio::test]
+async fn internal_txn_lease_with_zero_descriptor_retires_without_fin_on_invalidation_disposal() {
+    use crate::io::token_stream::ParserContext;
+
+    // 1. `SmpSettlement::Discard` via both `drop(client)` and `checkin_client(client)`
+    //    with a live `internal_txn` lease and zero transaction descriptor, plus a
+    //    dropped-lease control.
+    for (via_checkin, hold_lease) in [(false, true), (true, true), (false, false)] {
+        let (mux, mars, mut server) = make_mars();
+        let op = mars.admit_request(None, true, None, None).await.unwrap();
+        let lease = mars.claim_internal_transaction(1).unwrap();
+        assert_eq!(mars.current_transaction_descriptor(), 0);
+        let _keep_alive = hold_lease.then_some(lease);
+
+        let mut client = mars.build_admitted_client(&op).unwrap();
+        let sid = client
+            .transport
+            .as_network()
+            .unwrap()
+            .smp_session_for_test()
+            .sid();
+        let mut syn = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut syn).await.unwrap();
+
+        let mut tokens = tds_done_token(0x0011, 1).to_vec();
+        tokens.extend_from_slice(&tds_done_token(0x0000, 0));
+        let pkt = tds_tabular_packet(&tokens);
+        let mut h = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::data(sid, pkt.len(), 1, INITIAL_SMP_WINDOW)
+            .unwrap()
+            .encode(&mut h);
+        server.write_all(&h).await.unwrap();
+        server.write_all(&pkt).await.unwrap();
+        assert!(mux.see_arrived().await);
+        let _ = TdsPacketReader::read_byte(client.transport.as_network_mut().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            client.transport.as_network().unwrap().smp_settlement(),
+            SmpSettlement::Discard
+        );
+
+        if via_checkin {
+            mars.checkin_client(client);
+        } else {
+            drop(client);
+        }
+        drop(op);
+
+        assert!(mars.with_env(SharedEnvState::is_uncertain));
+        assert!(mars.session_recovery_disabled());
+        if hold_lease {
+            assert!(
+                mars.is_dead(),
+                "Discard via_checkin={via_checkin} with live internal_txn lease must retire"
+            );
+            driver_ended(&mux).await;
+            assert_no_fin_until_eof(&mut server, sid, "internal_txn_discard").await;
+        } else {
+            assert!(
+                !mars.is_dead(),
+                "Discard after dropping internal_txn lease must not retire"
+            );
+            let hdr = next_fin_or_data(&mut server).await;
+            assert_eq!((hdr.flags, hdr.sid), (SmpFlags::Fin, sid));
+        }
+    }
+
+    // 2. Payload-bearing `SmpSettlement::Tail` via `checkin_session` while a
+    //    zero-descriptor `internal_txn` lease is held retires with zero `SMUX_FIN`.
+    {
+        let (mux, mars, mut server) = make_mars();
+        let _lease = mars.claim_internal_transaction(0).unwrap();
+        assert_eq!(mars.current_transaction_descriptor(), 0);
+
+        let mut net = mars.checkout_session().unwrap();
+        let sid = net.smp_session_for_test().sid();
+        let mut syn = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut syn).await.unwrap();
+
+        let mut req = tds_tabular_packet(b"q");
+        req[0] = PacketType::SqlBatch as u8;
+        net.send(&req).await.unwrap();
+        let (req_hdr, _) = read_peer_frame(&mut server).await;
+        assert_eq!(req_hdr.flags, SmpFlags::Data);
+
+        let mut body = tds_done_token(0x0000, 0).to_vec();
+        body.extend_from_slice(&tds_envchange_reset());
+        let mut first_pkt = tds_tabular_packet(&body);
+        first_pkt[1] = 0x00; // non-EOM
+        let mut h1 = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::data(sid, first_pkt.len(), 1, INITIAL_SMP_WINDOW)
+            .unwrap()
+            .encode(&mut h1);
+        server.write_all(&h1).await.unwrap();
+        server.write_all(&first_pkt).await.unwrap();
+
+        let token = net
+            .receive_token(&ParserContext::None(()), None, None)
+            .await
+            .unwrap();
+        assert!(matches!(token, crate::token::tokens::Tokens::Done(_)));
+        assert_eq!(net.smp_settlement(), SmpSettlement::Tail);
+
+        mars.checkin_session(net);
+        assert!(
+            mars.is_dead(),
+            "payload-bearing Tail with live internal_txn lease must retire"
+        );
+        driver_ended(&mux).await;
+        assert_no_fin_until_eof(&mut server, sid, "internal_txn_tail").await;
+    }
+
+    // 3. Dirty cached session stale pop (`checkout_session`) while a
+    //    zero-descriptor `internal_txn` lease is held fails `ConnectionClosed`
+    //    and retires with zero `SMUX_FIN`.
+    {
+        let (mux, mars, mut server) = make_mars();
+        let net1 = mars.checkout_session().unwrap();
+        let sid1 = net1.smp_session_for_test().sid();
+        let mut syn = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut syn).await.unwrap();
+        mars.checkin_session(net1);
+        assert_eq!(mars.cached_session_count(), 1);
+
+        let _lease = mars.claim_internal_transaction(0).unwrap();
+        assert_eq!(mars.current_transaction_descriptor(), 0);
+
+        let env_pkt = tds_tabular_packet(&tds_envchange_reset());
+        let mut h = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::data(sid1, env_pkt.len(), 1, INITIAL_SMP_WINDOW)
+            .unwrap()
+            .encode(&mut h);
+        let frame = [h.as_slice(), &env_pkt].concat();
+        server.write_all(&frame).await.unwrap();
+        assert!(mux.see_arrived().await);
+
+        let res = mars.checkout_session();
+        assert!(
+            matches!(res, Err(Error::ConnectionClosed(_))),
+            "stale pop with live internal_txn lease must fail ConnectionClosed, got {res:?}"
+        );
+        assert!(mars.is_dead());
+        driver_ended(&mux).await;
+        assert_no_fin_until_eof(&mut server, sid1, "internal_txn_stale_pop").await;
+    }
+}
