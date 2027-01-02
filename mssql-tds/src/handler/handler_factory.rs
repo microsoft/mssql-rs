@@ -240,6 +240,65 @@ impl NegotiatedSettings {
             f.feature_identifier() == FeatureExtension::AlwaysEncrypted && f.is_acknowledged()
         })
     }
+
+    #[allow(dead_code)]
+    pub(crate) fn clone_for_mars_session(&self) -> Self {
+        let Self {
+            client_connection_id,
+            session_settings,
+            database_collation,
+            language,
+            database,
+            login_database,
+            login_language,
+            login_database_collation,
+            char_set,
+            login_ack_tds_version,
+            login_ack_server_version,
+            server_reported_name,
+            database_change_count,
+            case_sensitive_collation_seen,
+        } = self;
+        Self {
+            client_connection_id: *client_connection_id,
+            session_settings: session_settings.clone_for_mars_session(),
+            database_collation: *database_collation,
+            language: language.clone(),
+            database: database.clone(),
+            login_database: login_database.clone(),
+            login_language: login_language.clone(),
+            login_database_collation: *login_database_collation,
+            char_set: char_set.clone(),
+            login_ack_tds_version: *login_ack_tds_version,
+            login_ack_server_version: *login_ack_server_version,
+            server_reported_name: server_reported_name.clone(),
+            database_change_count: *database_change_count,
+            case_sensitive_collation_seen: *case_sensitive_collation_seen,
+        }
+    }
+
+    /// Moves the settings out, leaving a stand-in that owns no allocations.
+    #[allow(dead_code)]
+    pub(crate) fn take(&mut self) -> Self {
+        let empty = SessionSettings {
+            packet_size: 0,
+            user_name: String::new(),
+            supported_features: Vec::new(),
+            mars_enabled: false,
+            pre_login_has_fedauth_supported: false,
+            negotiated_encryption_settings: NegotiatedEncryptionSetting::NoEncryption,
+        };
+        let stand_in = Self::new(
+            empty,
+            SqlCollation::default(),
+            String::new(),
+            String::new(),
+            None,
+            None,
+            None,
+        );
+        std::mem::replace(self, stand_in)
+    }
 }
 
 // The settings of the session that are negotiated during the login process. They dont change after login.
@@ -273,6 +332,26 @@ impl SessionSettings {
         self.supported_features
             .iter()
             .find_map(|f| f.negotiated_data_classification_version())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn clone_for_mars_session(&self) -> Self {
+        let Self {
+            packet_size,
+            user_name,
+            supported_features,
+            mars_enabled,
+            pre_login_has_fedauth_supported,
+            negotiated_encryption_settings,
+        } = self;
+        Self {
+            packet_size: *packet_size,
+            user_name: user_name.clone(),
+            supported_features: supported_features.iter().map(|f| f.clone_box()).collect(),
+            mars_enabled: *mars_enabled,
+            pre_login_has_fedauth_supported: *pre_login_has_fedauth_supported,
+            negotiated_encryption_settings: *negotiated_encryption_settings,
+        }
     }
 
     // Note that this destructively consumes the features list.

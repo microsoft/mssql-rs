@@ -11,10 +11,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::task::JoinSet;
-use tracing::debug;
+use tracing::{debug, warn};
 
+use super::connection::MarsConnection;
 use crate::connection::tds_client::{StatementId, TdsClient};
-use crate::connection::transport::network_transport::NetworkTransport;
+use crate::connection::transport::network_transport::{NetworkTransport, SmpSettlement};
+use crate::connection::transport::smp::shared::CarrierDispatchGate;
 use crate::core::{CancelHandle, TdsResult};
 use crate::error::{Error, TimeoutErrorType};
 use crate::handler::handler_factory::NegotiatedSettings;
@@ -102,6 +104,11 @@ impl Lifecycle {
             state: self.state.lock().unwrap_or_else(PoisonError::into_inner),
             generation: &self.generation,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_locked_for_test(&self) -> bool {
+        self.state.try_lock().is_err()
     }
 
     /// The generation as of the last released lock; 0 once unrecoverable.
@@ -192,12 +199,236 @@ impl std::ops::DerefMut for LifecycleGuard<'_> {
     }
 }
 
+impl LifecycleGuard<'_> {
+    /// Transitions to [`ConnectionLifecycleState::BrokenUnrecoverable`] and
+    /// immediately publishes generation `0` so lock-free `is_dead()` readers
+    /// observe terminal state even before the guard drops.
+    pub(super) fn publish_unrecoverable(&mut self) {
+        *self.state = ConnectionLifecycleState::BrokenUnrecoverable;
+        self.generation.store(0, Ordering::Release);
+    }
+}
+
 impl Drop for LifecycleGuard<'_> {
     fn drop(&mut self) {
         // Runs before the `state` field releases the mutex.
         self.generation
             .store(self.state.generation(), Ordering::Release);
     }
+}
+
+/// Token held by one admitted MARS request while active on [`MarsConnection`].
+///
+/// Dropping decrements `active_requests` under `lifecycle` and wakes
+/// [`MarsConnection::wait_until_idle`] once no requests or in-flight resets remain.
+pub(crate) struct ActiveRequestToken {
+    mars: Arc<MarsConnection>,
+    interval: RequestInterval,
+}
+
+impl std::fmt::Debug for ActiveRequestToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActiveRequestToken")
+            .field("interval", &self.interval)
+            .finish()
+    }
+}
+
+impl ActiveRequestToken {
+    pub(super) fn admitted(mars: &Arc<MarsConnection>, interval: RequestInterval) -> Self {
+        Self {
+            mars: Arc::clone(mars),
+            interval,
+        }
+    }
+
+    pub(crate) fn interval(&self) -> RequestInterval {
+        self.interval
+    }
+}
+
+impl Drop for ActiveRequestToken {
+    fn drop(&mut self) {
+        let notify_idle = {
+            let mut lc = self.mars.lifecycle.lock();
+            if let ConnectionLifecycleState::Live {
+                active_requests,
+                reset,
+                ..
+            } = &mut *lc
+            {
+                *active_requests = active_requests.saturating_sub(1);
+                *active_requests == 0 && !matches!(reset, ResetPhase::InFlight(_))
+            } else {
+                false
+            }
+        };
+        if notify_idle {
+            self.mars.idle_notify.notify_waiters();
+        }
+    }
+}
+
+/// Guard held by the single MARS request carrying a `RESETCONNECTION` /
+/// `RESETCONNECTIONSKIPTRAN` bit (`ResetPhase::InFlight`).
+///
+/// Synchronizes outbound packet commitment with teardown via a single lock-free
+/// [`CarrierDispatchGate`]:
+/// - Acknowledged (`ENVCHANGE 18`) → no-op on drop.
+/// - Dropped before any reset packet commits (`gate.try_seal_released()`) or
+///   after a confirmed zero-byte stamp/peer-FIN refusal
+///   (`gate.was_refused_unstamped()`) → re-arms `ResetPhase::Armed(mode)` if
+///   live (or retires if the multiplexer is already dead).
+/// - Dropped after dispatch without acknowledgement (including `Pending` queued
+///   sends) → fails closed via [`MarsConnection::mark_unrecoverable`].
+pub(crate) struct ResetCarrierGuard {
+    pub(super) mars: Arc<MarsConnection>,
+    pub(super) mode: ResetConnectionMode,
+    pub(super) gate: Arc<CarrierDispatchGate>,
+    pub(super) acknowledged: bool,
+}
+
+impl std::fmt::Debug for ResetCarrierGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResetCarrierGuard")
+            .field("mode", &self.mode)
+            .field("dispatched", &self.gate.is_dispatched())
+            .field("acknowledged", &self.acknowledged)
+            .finish()
+    }
+}
+
+impl ResetCarrierGuard {
+    pub(super) fn new(mars: &Arc<MarsConnection>, mode: ResetConnectionMode) -> Self {
+        Self {
+            mars: Arc::clone(mars),
+            mode,
+            gate: Arc::new(CarrierDispatchGate::new()),
+            acknowledged: false,
+        }
+    }
+
+    pub(crate) fn mode(&self) -> ResetConnectionMode {
+        self.mode
+    }
+
+    pub(crate) fn dispatch_gate(&self) -> Arc<CarrierDispatchGate> {
+        Arc::clone(&self.gate)
+    }
+
+    pub(crate) fn mark_acknowledged(&mut self) {
+        if self.acknowledged {
+            return;
+        }
+        self.acknowledged = true;
+        {
+            let mut lc = self.mars.lifecycle.lock();
+            if let ConnectionLifecycleState::Live { reset, .. } = &mut *lc {
+                *reset = ResetPhase::Idle;
+            }
+        }
+        self.mars.reset_notify.notify_waiters();
+    }
+
+    fn rearm_or_retire(&self) {
+        let (rearmed, retired, detached) = {
+            let mut lc = self.mars.lifecycle.lock();
+            let mux_dead = self.mars.multiplexer_is_dead_locked();
+            if let ConnectionLifecycleState::Live {
+                reset: reset @ ResetPhase::InFlight(_),
+                ..
+            } = &mut *lc
+            {
+                if mux_dead {
+                    lc.publish_unrecoverable();
+                    (false, true, self.mars.clear_session_cache_locked())
+                } else {
+                    *reset = ResetPhase::Armed(self.mode);
+                    (true, false, Vec::new())
+                }
+            } else {
+                (false, false, Vec::new())
+            }
+        };
+        drop(detached);
+        if rearmed || retired {
+            self.mars.reset_notify.notify_waiters();
+        }
+        if retired {
+            self.mars.idle_notify.notify_waiters();
+        }
+    }
+}
+
+impl Drop for ResetCarrierGuard {
+    fn drop(&mut self) {
+        if self.acknowledged {
+            return;
+        }
+        if self.gate.try_seal_released() {
+            self.rearm_or_retire();
+        } else if self.gate.was_refused_unstamped() {
+            // Confirmed zero-byte refusal at `SmpDriver::stamp_cmd` or peer FIN:
+            // safe to re-arm while keeping `Pending` and stamped-without-ACK
+            // strictly fail-closed.
+            self.gate.force_released();
+            self.rearm_or_retire();
+        } else {
+            warn!(
+                "MARS RESETCONNECTION carrier dropped after wire dispatch before acknowledgement; retiring physical connection"
+            );
+            self.mars.mark_unrecoverable();
+        }
+    }
+}
+
+/// Applies the reset outcome a session client recorded to its carrier guard.
+#[allow(dead_code)]
+pub(super) fn settle_carrier_guard(client: &mut TdsClient, guard: &mut Option<ResetCarrierGuard>) {
+    if client.mars_reset_was_acknowledged()
+        && let Some(guard) = guard.as_mut()
+    {
+        guard.mark_acknowledged();
+    }
+}
+
+/// Admitted operation on [`MarsConnection`].
+///
+/// Field order is load-bearing: `reset_guard` drops before `token` so an
+/// unacknowledged carrier settles while `active_requests` is still nonzero.
+/// Callers finishing an operation must exit in order: settle `reset_guard`
+/// (`settle_carrier_guard`), dispose the session client (`checkin_client` or
+/// `drop(client)`), and finally drop `AdmittedMarsOp`.
+#[allow(dead_code)]
+#[derive(Debug)]
+pub(crate) struct AdmittedMarsOp {
+    pub(crate) reset_guard: Option<ResetCarrierGuard>,
+    pub(crate) token: ActiveRequestToken,
+    pub(crate) generation: u64,
+}
+
+/// Single unified disposal classification for every MARS session exit
+/// (`TdsClient::drop`, `checkin_client`, `checkin_session`, stale cache pop,
+/// and capacity eviction).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MarsSessionDisposition {
+    /// Clean, reusable session: cache if live and capacity allows, else drop (`FIN`).
+    Cacheable,
+    /// Clean but non-cacheable (clean peer `FIN`, clean dead transport, empty
+    /// framing `Tail`, non-child, or test filter): drop cleanly without
+    /// invalidating shared state.
+    DropClean,
+    /// Skipped unread response (`Discard`, non-active `Close` with response EOM
+    /// already received, or `Tail` holding payload/incomplete length prefix):
+    /// disable recovery, clear prepared metadata, mark `shared_env` uncertain,
+    /// and drop (`FIN`). Upgrades to `Retire` if a transaction is active or
+    /// lifecycle is `BrokenIdle`.
+    InvalidateAndDrop,
+    /// Unsettled or terminal (`Withdrawal | Attention | Unsettleable`,
+    /// `AwaitingAck`, `transaction_response_pending`, parked fatal token):
+    /// publish `BrokenUnrecoverable`, clear cache, and abort mux *before*
+    /// dropping transport (zero `FIN`).
+    Retire,
 }
 
 /// The instant a command's `timeout_sec` budget runs out; `None` or `0` is unbounded.
@@ -492,6 +723,13 @@ impl SharedEnvState {
         self.case_sensitive_collation_seen
     }
 
+    pub(crate) fn record_case_sensitive_collation(&mut self) {
+        if !self.case_sensitive_collation_seen {
+            self.case_sensitive_collation_seen = true;
+            self.database_change_count = self.database_change_count.wrapping_add(1);
+        }
+    }
+
     pub(crate) fn database_change_count(&self) -> u64 {
         self.database_change_count
     }
@@ -760,6 +998,61 @@ impl CachedMarsSession {
             Self::Transport(net) => net.smp_granted_growth(),
         }
     }
+
+    pub(super) fn has_unread_smp_data(&self) -> bool {
+        match self {
+            Self::Client(client) => client
+                .transport
+                .as_network()
+                .is_some_and(NetworkTransport::has_unread_smp_data),
+            Self::Transport(net) => net.has_unread_smp_data(),
+        }
+    }
+
+    pub(super) fn classify_for_disposal(&self) -> MarsSessionDisposition {
+        let net = match self {
+            Self::Client(client) => match client.transport.as_network() {
+                Some(net) => net,
+                None => return MarsSessionDisposition::DropClean,
+            },
+            Self::Transport(net) => net,
+        };
+        classify_transport_for_disposal(net)
+    }
+
+    pub(super) fn retire_if_request_may_be_active(&self, reason: &str) {
+        match self {
+            Self::Client(client) => {
+                if let Some(net) = client.transport.as_network() {
+                    net.retire_if_request_may_be_active(reason);
+                }
+            }
+            Self::Transport(net) => net.retire_if_request_may_be_active(reason),
+        }
+    }
+}
+
+/// Maps a [`NetworkTransport`]'s `[MC-SMP]` settlement state to its unified
+/// [`MarsSessionDisposition`] without touching `SmpReadCell` or blocking
+/// concurrent sibling RX traffic.
+pub(crate) fn classify_transport_for_disposal(net: &NetworkTransport) -> MarsSessionDisposition {
+    match net.smp_settlement() {
+        SmpSettlement::Clean => MarsSessionDisposition::Cacheable,
+        SmpSettlement::Tail if net.tail_holds_payload() => {
+            MarsSessionDisposition::InvalidateAndDrop
+        }
+        SmpSettlement::Ended | SmpSettlement::Tail => MarsSessionDisposition::DropClean,
+        SmpSettlement::Close
+            if net.is_clean_peer_fin_without_payload()
+                || net.is_clean_physically_dead_without_payload() =>
+        {
+            MarsSessionDisposition::DropClean
+        }
+        SmpSettlement::Discard | SmpSettlement::Close => MarsSessionDisposition::InvalidateAndDrop,
+        SmpSettlement::Withdrawal | SmpSettlement::Attention | SmpSettlement::Unsettleable => {
+            MarsSessionDisposition::Retire
+        }
+    }
 }
 
 /// How [`MarsSessionCache`] takes in a clean session.
@@ -904,6 +1197,19 @@ impl MarsSessionCache {
 
     pub(super) fn len(&self) -> usize {
         self.sessions.len()
+    }
+
+    pub(super) fn has_unread_smp_data(&self) -> bool {
+        self.sessions
+            .iter()
+            .any(CachedMarsSession::has_unread_smp_data)
+    }
+
+    #[cfg(test)]
+    pub(super) fn mark_oldest_unsettled_for_test(&mut self) {
+        if let Some(CachedMarsSession::Transport(net)) = self.sessions.first_mut() {
+            net.note_awaiting_bulk_load();
+        }
     }
 }
 

@@ -1097,7 +1097,7 @@ async fn cancel_query_does_not_wait_for_an_uncached_encryption_key() {
             "suspended",
             Arc::new(SuspendedProvider(Arc::clone(&calls))),
         );
-        client.recovery_context.client_context = Some(Box::new(context));
+        client.recovery_context.client_context = Some(Arc::new(context));
         let mut metadata = (*int_column_metadata(1)).clone();
         metadata.columns[0].crypto_metadata = Some(ae_crypto_metadata());
         metadata.columns[0].flags |= 0x0800;
@@ -1898,10 +1898,115 @@ fn effective_ce_setting_resolves_against_connection() {
 
     // With the connection enabled, UseConnectionSetting -> Enabled.
     if let Some(ctx) = client.recovery_context.client_context.as_mut() {
-        ctx.column_encryption_setting = ColumnEncryptionSetting::Enabled;
+        Arc::make_mut(ctx).column_encryption_setting = ColumnEncryptionSetting::Enabled;
     }
     client.current_command_ce_setting = S::UseConnectionSetting;
     assert_eq!(client.effective_command_ce_setting(), S::Enabled);
+}
+
+#[tokio::test]
+async fn mars_child_clients_inherit_parent_always_encrypted_context_fresh_and_cached() {
+    use crate::connection::client_context::{
+        ColumnEncryptionSetting, ExecutionColumnEncryptionSetting as S,
+    };
+    use crate::connection::mars::MarsConnection;
+    use crate::connection::transport::network_transport::SmpTransportTemplate;
+    use crate::connection::transport::smp::{INITIAL_SMP_WINDOW, SMP_HEADER_SIZE, SmpMultiplexer};
+    use crate::security::keystore::ColumnEncryptionKeyStoreProvider;
+    use tokio::io::{AsyncReadExt, duplex};
+
+    struct DummyProvider;
+    #[async_trait]
+    impl ColumnEncryptionKeyStoreProvider for DummyProvider {
+        async fn decrypt_column_encryption_key(
+            &self,
+            _: &str,
+            _: &str,
+            _: &[u8],
+        ) -> TdsResult<Vec<u8>> {
+            Ok(vec![0x42; 32])
+        }
+    }
+
+    let mut parent_ctx = ClientContext {
+        column_encryption_setting: ColumnEncryptionSetting::Enabled,
+        connect_retry_count: 1,
+        ..Default::default()
+    };
+    parent_ctx
+        .register_column_encryption_key_store_provider("mars_ae_provider", Arc::new(DummyProvider));
+    let parent_providers = Arc::clone(&parent_ctx.column_encryption_key_store_providers);
+    let parent_cek_cache = Arc::clone(&parent_ctx.cek_cache);
+
+    let (client_stream, mut server) = duplex(64 * 1024);
+    let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+    let mut rec = RecoveryContext::new();
+    rec.session_recovery_negotiated = true;
+    rec.client_context = Some(Arc::new(parent_ctx));
+    let parent_arc = Arc::clone(rec.client_context.as_ref().unwrap());
+    let template = SmpTransportTemplate {
+        encryption: None,
+        packet_size: 4096,
+        server_spid: 0,
+        encryption_setting: crate::core::EncryptionSetting::PreferOff,
+        use_tds74_tls_wrapping: false,
+        column_encryption_supported: true,
+        data_classification_version: None,
+    };
+    let mars = MarsConnection::new(
+        mux,
+        template,
+        &crate::handler::handler_factory::create_test_negotiated_settings_internal(),
+        rec,
+    );
+
+    let assert_inherits = |label: &str, cli: &mut TdsClient| {
+        assert!(!cli.recovery_context.session_recovery_negotiated, "{label}");
+        assert!(
+            Arc::ptr_eq(
+                cli.recovery_context.client_context.as_ref().unwrap(),
+                &parent_arc
+            ),
+            "{label}: must share parent ClientContext Arc without cloning"
+        );
+        cli.current_command_ce_setting = S::UseConnectionSetting;
+        assert_eq!(cli.effective_command_ce_setting(), S::Enabled, "{label}");
+        let (providers, cek_cache, _) = cli.cloned_ce_key_material().unwrap();
+        assert!(providers.get("mars_ae_provider").is_some(), "{label}");
+        assert!(Arc::ptr_eq(&providers, &parent_providers), "{label}");
+        assert!(Arc::ptr_eq(&cek_cache, &parent_cek_cache), "{label}");
+        assert!(cli.secondary_client_context().is_some(), "{label}");
+    };
+
+    // Fresh MARS child inherits shared Arc<ClientContext> without enabling
+    // child-level reconnection.
+    let mut fresh = mars.build_session_client(None).unwrap();
+    let sid = fresh
+        .transport
+        .as_network()
+        .unwrap()
+        .smp_session_for_test()
+        .sid();
+    let mut syn = [0u8; SMP_HEADER_SIZE];
+    server.read_exact(&mut syn).await.unwrap();
+    assert_inherits("fresh", &mut fresh);
+
+    mars.checkin_client(fresh);
+    assert_eq!(mars.cached_session_count(), 1);
+
+    // Cached MARS child retains the same shared Arc<ClientContext> across reuse.
+    let mut cached = mars.build_session_client(None).unwrap();
+    assert_eq!(
+        cached
+            .transport
+            .as_network()
+            .unwrap()
+            .smp_session_for_test()
+            .sid(),
+        sid
+    );
+    assert_inherits("cached", &mut cached);
+    mars.checkin_client(cached);
 }
 
 #[test]
@@ -1912,7 +2017,7 @@ fn should_not_encrypt_when_feature_not_acknowledged() {
 
     let mut client = create_test_client();
     if let Some(ctx) = client.recovery_context.client_context.as_mut() {
-        ctx.column_encryption_setting = ColumnEncryptionSetting::Enabled;
+        Arc::make_mut(ctx).column_encryption_setting = ColumnEncryptionSetting::Enabled;
     }
     // The test negotiated settings carry no acknowledged TCE feature, so
     // parameter encryption must not be attempted even when enabled.

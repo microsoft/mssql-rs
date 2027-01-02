@@ -274,6 +274,8 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   destructuring rather than manual `self.field = ...` lists that silently miss newly added fields.
   When carrying or adding any `clear*`/`reset*` helper, sweep every touched `clear*`/`reset*`
   method in the diff for exhaustiveness before pushing.
+  Apply the same compile-time field-exhaustiveness rule and pre-push sweep to `restore*` and
+  `adopt*` helpers as well.
 - Release transient per-session receive arenas inside the reusable-session cache's own admission
   preparation helper rather than relying on higher-level check-in wrappers to remember before
   caching (especially when carving a cache layer ahead of its callers). *Audit question:* after a
@@ -386,6 +388,39 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   future and a future returning `Pending` then re-polled after crossing a sub-millisecond deadline,
   asserting timeout with zero post-expiry polls of the inner future, falsified by removing the
   per-poll clock check.
+- Keep MARS session disposal single-owner and free of hot-path `SmpReadCell` contention: never
+  wait on `SmpReadCell` during `SmpSettlement::Discard` / non-active `Close` disposal while
+  siblings may read concurrently, retire on `Discard` only for an open or pending transaction
+  (either a nonzero wire transaction descriptor or a live internal-transaction lease held before
+  `BEGIN` is acknowledged), an unacknowledged reset (including a dispatched carrier whose reset
+  state is still `Armed` before the first response token parses, checked non-destructively while
+  preserving undispatched and confirmed-refused re-arming), a fatal server error, or a `BrokenIdle`
+  connection (otherwise invalidate shared state and drop the session), exit
+  admitted operations in strict order (`settle_carrier_guard` → dispose client → drop
+  `AdmittedMarsOp`), and record sticky dirty-RX evidence before returning `Err` on rejected
+  nonempty `[MC-SMP]` `DATA` frames (driver and inline paths) so advancing `io.rx` never lets an
+  idle connection enter `BrokenIdle` after discarding uninspected payload. *Audit question:* can
+  disposing a partly read child kill a healthy MARS connection while a sibling streams data, can
+  an invalidation disposal emit `FIN` while an internal-transaction lease has a zero descriptor or
+  a dispatched reset carrier failed before its first token parsed, or
+  can rejecting a nonempty `DATA` frame leave `io.rx` and `recv_queue` empty and enter
+  `BrokenIdle`? *Required test shape:* a real multi-threaded concurrent-sibling-RX stress test
+  (zero hooks/locks) across `drop(client)`, `checkin_client`, and `checkin_session`, invalidation
+  disposal (`Discard`, payload-bearing `Tail`, and dirty cache pop) crossed against both a nonzero
+  transaction descriptor and a live zero-descriptor internal-transaction lease (plus a released-lease
+  control), dispatched reset carriers failing on first-token parse or empty EOM across `drop` and
+  `checkin_client` paired with undispatched, refused-unstamped, and acknowledged controls, plus
+  rejected nonempty `DATA` (`SEQNUM`, unknown `SID`, regressed `WNDW`, post-`FIN`)
+  vs clean EOF / payloadless `ACK` controls on driver and inline paths.
+- Before dropping a framing-tail session cleanly, inspect every inbound buffer tier without
+  blocking on the transport read cell and require either zero bytes or a complete 4-byte empty
+  `EOM` header prefix (`0x04`, `EOM` bit set, big-endian length `0x0008`, ≤ 8 bytes total); treat
+  incomplete 1–3 byte prefixes or any mismatch or 9th byte as payload (invalidate shared state, or
+  retire if a transaction is open). *Audit question:* can a 1–3 byte prefix of an oversized
+  trailing packet pass partial-header checks as a clean framing tail? *Required test shape:* cross
+  0-, 1-, 2-, 3-, and 4-byte prefixes, split and coalesced empty 8-byte `EOM` headers, and trailing
+  payload packets across every disposal exit with and without an open transaction, falsifying the
+  length check for 1–3 byte prefixes.
 
 ## Testing & Validation
 
@@ -611,3 +646,12 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   *Required test shape:* drive a baseline eligible/spent session through real local-first and
   peer-first close transitions, assert both predicates return `false` in every non-open state,
   and falsify by dropping each lifecycle guard independently.
+- Never delete, merge, or consolidate a test without preserving every distinct guard and
+  state-transition assertion it covered: shrinking a test suite can silently re-open previously
+  falsified branches and render earlier coverage claims stale. *Audit question:* for every
+  deleted or consolidated test, does a surviving test still fail when each guard the removed test
+  pinned is mutated independently? *Required test shape:* inventory every guard assertion in a
+  removed or merged test, carry each non-redundant assertion into a surviving test (or, if
+  removing a test hook leaves an internal duplicate guard not isolatable by a remaining test, note
+  that in a comment next to the guard or in a linked issue), and re-run targeted mutant
+  falsification on the consolidated suite.

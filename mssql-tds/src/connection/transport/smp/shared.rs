@@ -285,6 +285,95 @@ impl SessionTable {
     }
 }
 
+/// Lock-free single-use gate synchronizing outbound `RESETCONNECTION` packet
+/// commitment (`Open -> Dispatched`) against `ResetCarrierGuard::drop`
+/// (`Open -> Released`), plus the optional [`TrackedSendHandle`] for a queued
+/// reset frame so confirmed zero-byte stamp/peer-FIN refusal can re-arm while
+/// `Pending` and stamped outcomes remain fail-closed. Touched ONLY on
+/// reset-carrying sends; zero overhead on normal requests.
+pub(crate) struct CarrierDispatchGate {
+    state: std::sync::atomic::AtomicU8,
+    stamp_track: Mutex<Option<TrackedSendHandle>>,
+}
+
+const CARRIER_OPEN: u8 = 0;
+const CARRIER_DISPATCHED: u8 = 1;
+const CARRIER_RELEASED: u8 = 2;
+
+impl CarrierDispatchGate {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: std::sync::atomic::AtomicU8::new(CARRIER_OPEN),
+            stamp_track: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn is_dispatched(&self) -> bool {
+        self.state.load(Ordering::Acquire) == CARRIER_DISPATCHED
+    }
+
+    /// Claims outbound dispatch (`Open -> Dispatched`); returns `false` if the
+    /// guard already released (`Released`) or another send already claimed it.
+    pub(crate) fn try_claim_dispatch(&self) -> bool {
+        self.state
+            .compare_exchange(
+                CARRIER_OPEN,
+                CARRIER_DISPATCHED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// Reopens a claimed dispatch after a pre-commit failure or cancelled credit wait.
+    pub(crate) fn rollback_dispatch(&self) {
+        let _ = self.state.compare_exchange(
+            CARRIER_DISPATCHED,
+            CARRIER_OPEN,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    /// Records the [`TrackedSendHandle`] for a queued reset packet once
+    /// enqueued; `None` for an inline write that already went to the stream.
+    pub(crate) fn set_stamp_track(&self, handle: Option<TrackedSendHandle>) {
+        *self
+            .stamp_track
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = handle;
+    }
+
+    /// True ONLY when a queued reset frame was explicitly refused with zero
+    /// wire bytes written (`SmpDriver::stamp_cmd` or peer `FIN`); `Pending` and
+    /// `Stamped` both return `false`.
+    pub(crate) fn was_refused_unstamped(&self) -> bool {
+        self.stamp_track
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(TrackedSendHandle::was_refused)
+    }
+
+    /// Atomically seals an undispatched carrier (`Open -> Released`) so no late
+    /// outbound reset packet can commit after `ResetCarrierGuard::drop` re-arms.
+    pub(crate) fn try_seal_released(&self) -> bool {
+        self.state
+            .compare_exchange(
+                CARRIER_OPEN,
+                CARRIER_RELEASED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// Marks the carrier released after a confirmed zero-byte stamp refusal.
+    pub(crate) fn force_released(&self) {
+        self.state.store(CARRIER_RELEASED, Ordering::Release);
+    }
+}
+
 /// Shared state owned jointly by the SMP multiplexer and its I/O driver.
 pub(crate) struct SmpShared {
     dead: AtomicBool,
@@ -298,6 +387,10 @@ pub(crate) struct SmpShared {
     /// A session retired the connection ([`Self::request_retire`]), possibly
     /// after a failure was published.
     retire_requested: AtomicBool,
+    /// Sticky flag latched whenever physical failure/EOF leaves unparsed bytes
+    /// in `io.rx` or frame dispatch rejects a nonempty `DATA` frame before
+    /// advancing `io.rx`, preventing an idle connection from entering `BrokenIdle`.
+    truncated_rx_on_failure: AtomicBool,
     /// Waker of the driver task, woken by an abort request and by inline I/O.
     driver_waker: AtomicWaker,
     /// Sessions a response is being streamed to ([`Self::set_session_streaming`])
@@ -366,6 +459,7 @@ impl SmpShared {
             on_physical_failure: Mutex::new(None),
             abort_requested: AtomicBool::new(false),
             retire_requested: AtomicBool::new(false),
+            truncated_rx_on_failure: AtomicBool::new(false),
             driver_waker: AtomicWaker::new(),
             stream_state: AtomicU64::new(0),
             read_waiters: AtomicUsize::new(0),
@@ -696,6 +790,16 @@ impl SmpShared {
     /// A session retired the connection (see [`Self::request_retire`]).
     pub(crate) fn retire_requested(&self) -> bool {
         self.retire_requested.load(Ordering::Acquire)
+    }
+
+    /// Latches sticky dirty-RX evidence so physical failure after rejecting a
+    /// nonempty `DATA` frame or truncating `io.rx` cannot enter `BrokenIdle`.
+    pub(crate) fn note_truncated_rx_on_failure(&self) {
+        self.truncated_rx_on_failure.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn had_truncated_rx_on_failure(&self) -> bool {
+        self.truncated_rx_on_failure.load(Ordering::Acquire)
     }
 
     /// Dead once the driver failed, and already once an abort is requested, so

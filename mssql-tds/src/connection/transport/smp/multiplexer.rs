@@ -60,6 +60,19 @@ impl Drop for SmpMultiplexer {
     }
 }
 
+/// Result of synchronously probing the physical SMP stream before reusing
+/// cached sessions or admitting an idle request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReuseProbe {
+    /// Stream is alive and drained to a clean frame boundary (`WouldBlock`).
+    Clean,
+    /// I/O cell was contended, a partial frame sat in `rx`, or read budget ran
+    /// out; caller should catch up asynchronously via [`SmpMultiplexer::see_arrived`].
+    Busy,
+    /// Transport is dead or stopped; caller should wait for failure publication.
+    Stopped,
+}
+
 impl SmpMultiplexer {
     /// Starts the background full-duplex [`SmpDriver`] owning `stream`. Sessions
     /// advertise `recv_window.base` packets of receive credit and grow towards
@@ -165,13 +178,23 @@ impl SmpMultiplexer {
     /// `is_connection_dead()`; callers that also need a fresh reactor turn to
     /// surface peer `FIN` frames that arrived while outside `block_on` should
     /// await [`Self::see_arrived`].
-    pub(crate) fn saw_arrived(&self) -> bool {
+    pub(crate) fn probe_arrived(&self) -> ReuseProbe {
         if self.is_dead() {
-            return false;
+            return ReuseProbe::Stopped;
         }
         let mut budget = MAX_INLINE_FRAMES;
-        read_inline_for_reuse(&self.io, &self.shared, &self.driver_waker, &mut budget)
-            == InlineRead::WouldBlock
+        match read_inline_for_reuse(&self.io, &self.shared, &self.driver_waker, &mut budget) {
+            InlineRead::WouldBlock => ReuseProbe::Clean,
+            InlineRead::Stopped => ReuseProbe::Stopped,
+            InlineRead::Busy
+            | InlineRead::Budget
+            | InlineRead::Incomplete
+            | InlineRead::OwnData => ReuseProbe::Busy,
+        }
+    }
+
+    pub(crate) fn saw_arrived(&self) -> bool {
+        self.probe_arrived() == ReuseProbe::Clean
     }
 
     /// Waits until a read pass that started after this call found the stream
@@ -261,6 +284,18 @@ impl SmpMultiplexer {
         self.shared.is_dead()
     }
 
+    pub(crate) fn is_retired(&self) -> bool {
+        self.shared.retire_requested()
+    }
+
+    pub(crate) fn had_truncated_rx_on_failure(&self) -> bool {
+        self.shared.had_truncated_rx_on_failure()
+    }
+
+    pub(crate) fn request_retire(&self) {
+        self.shared.request_retire();
+    }
+
     pub(crate) fn dead_error(&self) -> Error {
         self.shared.dead_error()
     }
@@ -305,7 +340,24 @@ impl SmpMultiplexer {
 
     /// Synchronously aborts the physical transport without awaiting graceful
     /// shutdown, including while the driver is blocked writing a frame.
+    ///
+    /// Inspects `SmpReadCell` *before* invoking `mark_dead` (which runs the
+    /// one-shot physical failure hook) so any partial frame buffered in `io.rx`
+    /// or held in-flight read latches `truncated_rx_on_failure` ahead of
+    /// `BrokenIdle` eligibility evaluation.
     pub(crate) fn abort(&self) {
+        if let Some(cell) = self.io.upgrade() {
+            match cell.try_lock_io() {
+                Some(io) => {
+                    if !io.rx().is_empty() {
+                        self.shared.note_truncated_rx_on_failure();
+                    }
+                }
+                None => {
+                    self.shared.note_truncated_rx_on_failure();
+                }
+            }
+        }
         self.shared.mark_dead(FatalSmpError::Closed(
             "SMP transport connection aborted".to_string(),
         ));
@@ -468,6 +520,20 @@ impl SmpSession {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         (core.state() == SmpSessionState::FinReceived).then(|| f(core.recv_queue()))
+    }
+
+    /// Inspects queued inbound `DATA` payloads regardless of session state
+    /// without touching `SmpReadCell` (cold `SmpSettlement::Tail` disposal).
+    pub(crate) fn inspect_recv_queue<R>(
+        &self,
+        f: impl FnOnce(&std::collections::VecDeque<Bytes>) -> R,
+    ) -> R {
+        let core = self
+            .entry
+            .core
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        f(core.recv_queue())
     }
 
     /// Receive-window growth this session holds, borrowed from its connection's

@@ -4,10 +4,11 @@
 //! Multiple Active Result Sets (MARS) shared state machines, session cache,
 //! and `[MC-SMP]` receive-window sizing.
 //!
-//! Dark-launched ahead of MARS connection wiring: multiplexes up to
-//! [`DEFAULT_MARS_SESSION_CACHE_CAPACITY`] (10) cached logical `[MC-SMP]`
-//! sessions over one physical transport once activated.
+//! Dark-launched ahead of MARS connection wiring: keeps up to
+//! [`DEFAULT_MARS_SESSION_CACHE_CAPACITY`] (10) idle logical `[MC-SMP]`
+//! sessions cached for reuse on one physical transport once activated.
 
+mod connection;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -19,15 +20,19 @@ use crate::connection::transport::smp::{
 };
 use crate::core::Version;
 
+#[allow(unused_imports)]
+pub(crate) use connection::MarsConnection;
+
 #[cfg(any(test, feature = "test-util"))]
 #[allow(unused_imports)]
 pub(crate) use state::MarsSettlementCounts;
 
 #[allow(unused_imports)]
 pub(crate) use state::{
-    CachedDescribe, ConnectionLifecycleState, EnvFields, Lifecycle, LifecycleGuard,
-    RequestInterval, ResetPhase, SharedEnvState, SharedPreparedState, TransactionState,
-    command_deadline, earliest_deadline,
+    ActiveRequestToken, AdmittedMarsOp, CachedDescribe, ConnectionLifecycleState, EnvFields,
+    Lifecycle, LifecycleGuard, MarsSessionDisposition, RequestInterval, ResetCarrierGuard,
+    ResetPhase, SharedEnvState, SharedPreparedState, TransactionState,
+    classify_transport_for_disposal, command_deadline, earliest_deadline,
 };
 
 /// Maximum idle logical SMP sessions cached per physical MARS connection.

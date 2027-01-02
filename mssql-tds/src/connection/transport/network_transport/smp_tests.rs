@@ -9449,6 +9449,10 @@ async fn pre_stamp_reset_phases_multi_packet_coalesced_and_early_continuation_re
         } else {
             TdsPacketReader::reset_reader(&mut transport);
         }
+        assert!(
+            !transport.is_pre_stamp_response(),
+            "{case}: clearing framed pre-stamp must reset is_pre_stamp_response"
+        );
 
         // Drain sibling so p2 stamps & writes (`reserved_sends == 0`).
         let written = drain_sibling(&mut server, &sibling_session, sid, &busy, &case).await;

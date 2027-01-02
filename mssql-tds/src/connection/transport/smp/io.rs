@@ -912,20 +912,35 @@ pub(crate) fn dispatch_frame(
     }
 
     // MC-SMP 3.1.5.1: unknown SID for non-SYN is a fatal protocol error.
-    let entry = shared.get_session(header.sid).ok_or_else(|| {
-        Error::ProtocolError(format!(
+    let Some(entry) = shared.get_session(header.sid) else {
+        if header.flags == SmpFlags::Data && payload.len() > 0 {
+            shared.note_truncated_rx_on_failure();
+        }
+        return Err(Error::ProtocolError(format!(
             "Received SMP {:?} for unknown session {} (MC-SMP 3.1.5.1)",
             header.flags, header.sid
-        ))
-    })?;
+        )));
+    };
 
     let outcome = {
         let mut core = entry.core.lock().unwrap_or_else(PoisonError::into_inner);
         let outcome = match header.flags {
-            SmpFlags::Data => match payload {
-                FramePayload::Buffered(bytes) => core.on_recv_data(&header, bytes)?,
-                FramePayload::Taken(bytes) => core.on_recv_taken_data(&header, bytes)?,
-            },
+            SmpFlags::Data => {
+                let nonempty = payload.len() > 0;
+                let res = match payload {
+                    FramePayload::Buffered(bytes) => core.on_recv_data(&header, bytes),
+                    FramePayload::Taken(bytes) => core.on_recv_taken_data(&header, bytes),
+                };
+                match res {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        if nonempty {
+                            shared.note_truncated_rx_on_failure();
+                        }
+                        return Err(err);
+                    }
+                }
+            }
             SmpFlags::Ack => core.on_recv_ack(&header)?,
             SmpFlags::Fin => {
                 let outcome = core.on_recv_fin(&header)?;

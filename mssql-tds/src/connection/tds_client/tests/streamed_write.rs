@@ -915,12 +915,7 @@ async fn ignore_drain_timeout_preserves_session_recovery() {
             PacketStatusFlags::Eom as u8 | PacketStatusFlags::Ignore as u8
         );
     }
-    client
-        .recovery_context
-        .client_context
-        .as_mut()
-        .unwrap()
-        .connect_timeout = 0;
+    Arc::make_mut(client.recovery_context.client_context.as_mut().unwrap()).connect_timeout = 0;
     let retry = client
         .execute("SELECT 1".to_string(), ())
         .await

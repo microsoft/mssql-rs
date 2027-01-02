@@ -62,6 +62,10 @@ pub(super) struct SmpTransportIo {
     /// request's first packet when it stamps it; the send then fails and the
     /// transport is dead, so a call means queued, not written.
     on_reset_enqueued: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Lock-free single-use gate synchronizing outbound `RESETCONNECTION`
+    /// packet commitment against `ResetCarrierGuard::drop`.
+    reset_dispatch_gate:
+        Option<Arc<crate::connection::transport::smp::shared::CarrierDispatchGate>>,
     /// Packets of the current response framed so far without `EOM`.
     unended_packets: u32,
 }
@@ -129,6 +133,7 @@ impl SmpTransportIo {
             message_pre_stamp: _,
             framed_pre_stamp,
             on_reset_enqueued: _,
+            reset_dispatch_gate: _,
             unended_packets: _,
         } = self;
         *framed_pre_stamp = false;
@@ -151,6 +156,7 @@ impl SmpTransportIo {
             message_pre_stamp,
             framed_pre_stamp,
             on_reset_enqueued: _,
+            reset_dispatch_gate: _,
             unended_packets: _,
         } = self;
         *message_pre_stamp = false;
@@ -170,6 +176,7 @@ impl SmpTransportIo {
             message_pre_stamp: _,
             framed_pre_stamp,
             on_reset_enqueued: _,
+            reset_dispatch_gate: _,
             unended_packets: _,
         } = self;
         *framed_pre_stamp = false;
@@ -666,12 +673,41 @@ impl NetworkTransport {
         let SmpTransportIo {
             session,
             on_reset_enqueued,
+            reset_dispatch_gate,
             ..
         } = smp.as_mut();
         let packet = CommittedPacket::from_bytes(data);
         let inline = packet.is_eom
             || self.smp_request.sent_packets < SMP_INLINE_PACKETS
             || self.smp_request.window_bound;
+        let claimed_gate = if packet.carries_reset {
+            if let Some(gate) = reset_dispatch_gate.as_ref() {
+                if !gate.try_claim_dispatch() {
+                    return Err(crate::error::Error::ConnectionClosed(
+                        "Cannot send RESETCONNECTION: carrier guard already released".to_string(),
+                    ));
+                }
+                Some(Arc::clone(gate))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        // RAII rollback guard: if `send_data_gated` returns an error OR is
+        // dropped by an outer timeout/cancellation while awaiting send credit
+        // before `on_enqueued` commits the packet, `Drop` reopens the gate.
+        struct GateRollbackGuard {
+            gate: Option<Arc<crate::connection::transport::smp::shared::CarrierDispatchGate>>,
+        }
+        impl Drop for GateRollbackGuard {
+            fn drop(&mut self) {
+                if let Some(gate) = self.gate.take() {
+                    gate.rollback_dispatch();
+                }
+            }
+        }
+        let mut gate_guard = GateRollbackGuard { gate: claimed_gate };
         let hook = if packet.carries_reset {
             on_reset_enqueued.clone()
         } else {
@@ -707,6 +743,11 @@ impl NetworkTransport {
                     track_stamp_refusal: packet.carries_reset,
                 },
                 |stamp_track| {
+                    if packet.carries_reset
+                        && let Some(gate) = gate_guard.gate.take()
+                    {
+                        gate.set_stamp_track(stamp_track.clone());
+                    }
                     request.record_packet_committed(
                         packet,
                         reset_dispatched,
@@ -823,6 +864,7 @@ impl NetworkTransport {
                 message_pre_stamp: false,
                 framed_pre_stamp: false,
                 on_reset_enqueued: None,
+                reset_dispatch_gate: None,
                 unended_packets: 0,
             }))),
             None,
@@ -853,6 +895,18 @@ impl NetworkTransport {
         }
     }
 
+    /// Installs a lock-free gate synchronizing outbound `RESETCONNECTION`
+    /// packet commitment against `ResetCarrierGuard::drop`.
+    #[allow(dead_code)]
+    pub(crate) fn set_reset_dispatch_gate(
+        &mut self,
+        gate: Option<Arc<crate::connection::transport::smp::shared::CarrierDispatchGate>>,
+    ) {
+        if let Some(TransportIo::Smp(smp)) = self.stream.as_mut() {
+            smp.reset_dispatch_gate = gate;
+        }
+    }
+
     /// Drops a reset armed on this transport and the record of one dispatched.
     /// A MARS reset is armed per request by its carrier guard, so a cached
     /// session must not keep one for whichever request checks it out next.
@@ -861,6 +915,143 @@ impl NetworkTransport {
         self.pending_reset = ResetConnectionMode::None;
         self.reset_dispatched = false;
         self.reset_stamp_track = None;
+        if let Some(TransportIo::Smp(smp)) = self.stream.as_mut() {
+            smp.on_reset_enqueued = None;
+            smp.reset_dispatch_gate = None;
+        }
+    }
+
+    /// True when the peer ended this session (`FinReceived`) cleanly with zero
+    /// unread or unframed payload and no active request.
+    pub(crate) fn is_clean_peer_fin_without_payload(&self) -> bool {
+        let Some(TransportIo::Smp(smp)) = self.stream.as_ref() else {
+            return false;
+        };
+        if smp.session.is_dead()
+            || smp.session.state() != SmpSessionState::FinReceived
+            || !smp.session.ended_by_peer()
+            || self.smp_request_may_be_active()
+            || self.smp_request.withdrawal_owed
+        {
+            return false;
+        }
+        (!self.known_dead || self.smp_request.ended_cleanly)
+            && self.tds_read_buffer.get_remaining_byte_count() == 0
+            && self.attention_settlement.is_none()
+            && !self.has_unframed_smp_bytes()
+    }
+
+    /// True when this session's physical transport died cleanly with zero
+    /// unread/unframed payload, no active request, and no truncated RX bytes.
+    pub(crate) fn is_clean_physically_dead_without_payload(&self) -> bool {
+        let Some(TransportIo::Smp(smp)) = self.stream.as_ref() else {
+            return false;
+        };
+        smp.session.is_dead()
+            && !self.smp_request_may_be_active()
+            && !self.smp_request.withdrawal_owed
+            && self.tds_read_buffer.get_remaining_byte_count() == 0
+            && self.attention_settlement.is_none()
+            && !self.has_unframed_smp_bytes()
+    }
+
+    /// True when this transport holds unread or unframed SMP bytes or an
+    /// unapplied attention settlement.
+    pub(crate) fn has_unread_smp_data(&self) -> bool {
+        self.tds_read_buffer.get_remaining_byte_count() > 0
+            || self.attention_settlement.is_some()
+            || self.has_unframed_smp_bytes()
+    }
+
+    /// True when a session in `SmpSettlement::Tail` holds any unread TDS
+    /// payload rather than at most a single empty `TabularResult` `EOM`
+    /// framing header (`MS-TDS 2.2.3.1`: type `0x04`, `EOM` status bit `0x01`,
+    /// big-endian length `0x0008`, zero payload bytes). Inspects only the
+    /// transport's own buffers and `SmpSessionCore`'s receive queue (never
+    /// touches `SmpReadCell`).
+    pub(crate) fn tail_holds_payload(&self) -> bool {
+        if self.tds_read_buffer.get_remaining_byte_count() > 0
+            || self.attention_settlement.is_some()
+        {
+            return true;
+        }
+        let Some(TransportIo::Smp(smp)) = self.stream.as_ref() else {
+            return false;
+        };
+        let mut header = [0u8; PacketWriter::PACKET_HEADER_SIZE];
+        let mut seen = 0usize;
+        let mut feed = |slice: &[u8]| -> bool {
+            if slice.is_empty() {
+                return false;
+            }
+            if seen + slice.len() > PacketWriter::PACKET_HEADER_SIZE {
+                return true;
+            }
+            header[seen..seen + slice.len()].copy_from_slice(slice);
+            seen += slice.len();
+            false
+        };
+
+        if self.tds_read_buffer.pending_bytes > 0 {
+            let start = self.tds_read_buffer.pending_bytes_offset;
+            let Some(end) = start.checked_add(self.tds_read_buffer.pending_bytes) else {
+                return true;
+            };
+            let Some(pending) = self.tds_read_buffer.working_buffer.get(start..end) else {
+                return true;
+            };
+            if feed(pending) {
+                return true;
+            }
+        }
+        if smp.pending_offset < smp.pending.len() && feed(&smp.pending[smp.pending_offset..]) {
+            return true;
+        }
+        let overflowed = smp.session.inspect_recv_queue(|recv_queue| {
+            for frame in recv_queue {
+                if feed(frame) {
+                    return true;
+                }
+            }
+            false
+        });
+        if overflowed {
+            return true;
+        }
+        if seen == 0 {
+            return false;
+        }
+        if seen < 4 {
+            return true;
+        }
+        header[0] != PacketType::TabularResult as u8
+            || (header[1] & (PacketStatusFlags::Eom as u8)) == 0
+            || header[2] != 0
+            || header[3] != PacketWriter::PACKET_HEADER_SIZE as u8
+    }
+
+    /// Non-consuming check for whether an armed `RESETCONNECTION` packet was
+    /// committed to this transport or its `CarrierDispatchGate` without a
+    /// confirmed zero-byte unstamped refusal (`TrackedSendHandle::was_refused`).
+    ///
+    /// Preserves `reset_dispatched`, `reset_stamp_track`, and gate state so
+    /// subsequent settlement or `ResetCarrierGuard::drop` still observes them.
+    pub(crate) fn has_unsettled_dispatched_reset(&self) -> bool {
+        let transport_dispatched = self.reset_dispatched
+            && !self
+                .reset_stamp_track
+                .as_ref()
+                .is_some_and(TrackedSendHandle::was_refused);
+        if transport_dispatched {
+            return true;
+        }
+        match self.stream.as_ref() {
+            Some(TransportIo::Smp(smp)) => smp
+                .reset_dispatch_gate
+                .as_ref()
+                .is_some_and(|g| g.is_dispatched() && !g.was_refused_unstamped()),
+            _ => false,
+        }
     }
 
     /// Clears `reset_dispatched` when the queued `RESETCONNECTION` frame that
@@ -1058,7 +1249,7 @@ impl NetworkTransport {
     /// admission once the session is gone.
     #[cold]
     #[inline(never)]
-    pub(super) fn retire_if_request_may_be_active(&self, cause: &str) {
+    pub(crate) fn retire_if_request_may_be_active(&self, cause: &str) {
         let Some(session) = self.smp_session() else {
             return;
         };

@@ -236,6 +236,9 @@ impl SmpDriver {
         };
         let need_self_wake = self.poll_io(cx, &mut io, abort);
         if let Some(terminal) = &mut self.terminal {
+            if !io.rx().is_empty() {
+                self.shared.note_truncated_rx_on_failure();
+            }
             io.stopped = true;
             if let Terminal::Failed { .. } = terminal {
                 // Any graceful shutdown under way when the task failed hears why,
@@ -1194,6 +1197,9 @@ impl Drop for SmpDriver {
     fn drop(&mut self) {
         if !self.published {
             if let Some(mut io) = self.cell.try_lock_io() {
+                if !io.rx().is_empty() {
+                    self.shared.note_truncated_rx_on_failure();
+                }
                 io.stopped = true;
                 if !matches!(self.terminal, Some(Terminal::ShutDown { .. })) {
                     io.stream.abort();
@@ -1202,6 +1208,10 @@ impl Drop for SmpDriver {
                 if let WriteState::ShuttingDown { done_tx } = &mut io.write {
                     self.orphaned_done.extend(done_tx.take());
                 }
+            } else {
+                // Cell was held by an in-flight read when runtime tore down the
+                // driver: fail closed so unfinalized bytes cannot enter BrokenIdle.
+                self.shared.note_truncated_rx_on_failure();
             }
             let terminal = self.terminal.take().unwrap_or(Terminal::Failed {
                 error: FatalSmpError::Closed("SMP driver task stopped".to_string()),

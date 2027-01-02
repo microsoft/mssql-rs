@@ -845,6 +845,12 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   combines a deadline timer with a biased `select!`, ask whether sub-millisecond timer-wheel
   rounding (`+500µs` under paused time) lets a ready or re-polled future execute after expiry;
   require per-poll exact clock checks and zero-poll sub-millisecond tests on entry and re-poll.
+- **MARS disposal contention and rejected nonempty `[MC-SMP]` `DATA` frames.**
+  Check that disposing a partly read (`SmpSettlement::Discard`) or non-active `Close` MARS session
+  never locks `SmpReadCell` or aborts concurrent sibling RX (require a real multi-threaded
+  concurrent-sibling-RX stress test with zero hooks/locks), and that `dispatch_frame` records sticky
+  dirty-RX evidence before returning `Err` on rejected nonempty `DATA` frames across both driver
+  and inline read paths so advancing `io.rx` never permits `BrokenIdle`.
 - **A configuration knob tested alone hides its interactions.** For each new or changed
   knob, list the other knobs acting on the same response or frame path and look for a
   cross-product test asserting both effects, or a documented exclusion that fails
