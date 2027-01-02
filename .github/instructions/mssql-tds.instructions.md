@@ -390,8 +390,9 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   per-poll clock check.
 - Keep MARS session disposal single-owner and free of hot-path `SmpReadCell` contention: never
   wait on `SmpReadCell` during `SmpSettlement::Discard` / non-active `Close` disposal while
-  siblings may read concurrently, retire on `Discard` only when an active transaction is open or
-  the connection is `BrokenIdle` (otherwise invalidate shared state and drop the session), exit
+  siblings may read concurrently, retire on `Discard` only for an open or pending transaction, an
+  unacknowledged reset, a fatal server error, or a `BrokenIdle` connection (otherwise invalidate
+  shared state and drop the session), exit
   admitted operations in strict order (`settle_carrier_guard` → dispose client → drop
   `AdmittedMarsOp`), and record sticky dirty-RX evidence before returning `Err` on rejected
   nonempty `[MC-SMP]` `DATA` frames (driver and inline paths) so advancing `io.rx` never lets an

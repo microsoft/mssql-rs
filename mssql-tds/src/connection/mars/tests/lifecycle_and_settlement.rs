@@ -471,19 +471,46 @@ async fn session_cache_checkout_checkin_client_reuse_settings_and_arena_release(
     assert_eq!(reused.smp_recv_arena_capacity(), Some(0));
     mars.checkin_session(reused);
 
-    // 2. Client reuse + `prepare_for_mars_cache` (`thread:5119397952`: local
-    //    `negotiated_settings` mutation without bumping `shared_env` MUST be
-    //    overwritten on re-checkout because `synced_env_version` was cleared!)
-    //    + `shared_env` resync.
+    // 2. Client reuse + `prepare_for_mars_cache`: local `negotiated_settings`
+    //    mutation without bumping `shared_env` MUST be overwritten on
+    //    re-checkout, and monotonic `next_statement_id` MUST NOT reset across
+    //    cache round-trips so statement A cannot collide with statement B.
     let op = mars.admit_request(None, true, None, None).await.unwrap();
     let mut cli = mars.build_admitted_client(&op).unwrap();
+    let stmt_a = cli.register_prepared_handle_for_test(77);
+    assert_eq!(cli.prepared_handle_for_test(stmt_a), Some(77));
     cli.negotiated_settings.database = "local_unshared_db".to_string();
     cli.set_mars_dirty_clause_for_test("last_rows_affected");
     mars.checkin_client(cli);
     assert_eq!(mars.cached_session_count(), 1);
 
-    // Without mutating `shared_env`, re-checkout MUST restore login `"master"`!
+    // Without mutating `shared_env`, re-checkout MUST restore login `"master"`
+    // on the same cached client and issue a strictly distinct StatementId.
     let mut cli_resynced = mars.build_admitted_client(&op).unwrap();
+    assert_eq!(
+        cli_resynced
+            .transport
+            .as_network()
+            .unwrap()
+            .smp_session_for_test()
+            .sid(),
+        sid1
+    );
+    let stmt_b = cli_resynced.register_prepared_handle_for_test(88);
+    assert_ne!(
+        stmt_b, stmt_a,
+        "prepare_for_mars_cache must preserve monotonic next_statement_id across cache round-trips"
+    );
+    assert_eq!(
+        cli_resynced.prepared_handle_for_test(stmt_a),
+        None,
+        "stale statement A handle must not resolve after cache round-trip"
+    );
+    assert_eq!(
+        cli_resynced.prepared_handle_for_test(stmt_b),
+        Some(88),
+        "new statement B must resolve to its own server handle"
+    );
     assert_eq!(
         cli_resynced.negotiated_settings.database, "master",
         "prepare_for_mars_cache must clear synced_env_version so stale local settings are overwritten"
@@ -1887,10 +1914,11 @@ async fn reset_gate_refusal_credit_drop_and_dirty_rx_failure_latch() {
     }
 }
 
-/// Deterministic contention test (paused clock): while `active_requests > 0`
-/// and another caller holds `mars.multiplexer`, `admit_request_until` MUST
-/// recheck both cancellation and the absolute deadline after acquiring
-/// `mars.multiplexer` without incrementing `active_requests`.
+/// Deterministic contention test (paused clock): while another caller holds
+/// `mars.multiplexer` in `Live` (`active_requests > 0`) or `BrokenIdle`
+/// (`allow_recovery = false | true`), `admit_request_until` MUST recheck both
+/// cancellation and the absolute deadline after acquiring `mars.multiplexer`
+/// without incrementing `active_requests` or mutating `BrokenIdle`.
 #[test]
 fn admit_request_rechecks_cancel_and_deadline_after_multiplexer_lock_contention() {
     for bound_kind in ["cancel", "deadline"] {

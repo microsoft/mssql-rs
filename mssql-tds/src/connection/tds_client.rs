@@ -1428,7 +1428,9 @@ impl TdsClient {
             current_command_ce_setting,
             pending_capture,
             pending_prepared_param_encryption,
-            next_statement_id,
+            // Monotonic identity generator: never reset across cache reuse so
+            // StatementIds cannot collide with handles issued before check-in.
+            next_statement_id: _,
             prepared_handles,
             remaining_request_timeout,
             cancel_handle,
@@ -1486,7 +1488,6 @@ impl TdsClient {
             crate::connection::client_context::ExecutionColumnEncryptionSetting::default();
         *pending_capture = None;
         *pending_prepared_param_encryption = None;
-        *next_statement_id = 0;
         prepared_handles.clear();
         *remaining_request_timeout = None;
         *cancel_handle = None;

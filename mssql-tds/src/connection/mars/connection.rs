@@ -54,7 +54,8 @@ pub(crate) struct MarsConnection {
     pub(crate) txn_state: Mutex<TransactionState>,
     /// Owner of an open internal bulk-copy transaction. Enforced as a
     /// caller-side pre-dispatch gate via [`Self::check_internal_transaction`],
-    /// not inside [`Self::admit_request_until`].
+    /// and blocks [`Self::try_revoke_if_idle`] and [`Self::try_prepare_reset`]
+    /// while live (not enforced inside [`Self::admit_request_until`]).
     pub(super) internal_txn: Mutex<Weak<()>>,
     pub(crate) shared_env: Mutex<SharedEnvState>,
     pub(crate) shared_prepared: Mutex<SharedPreparedState>,
