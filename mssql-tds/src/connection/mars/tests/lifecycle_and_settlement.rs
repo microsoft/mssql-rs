@@ -368,9 +368,14 @@ async fn wait_until_idle_reset_prepare_revoke_and_internal_transaction() {
     }
     assert!(!idle_fut.is_finished());
 
-    // Internal transaction exclusivity: own request allowed, sibling rejected.
+    // Internal transaction exclusivity (`thread:5119588673`): `own_requests`
+    // MUST equal `active_requests` (rejecting BOTH understated AND overstated counts).
     assert!(matches!(
         mars.claim_internal_transaction(0),
+        Err(Error::UsageError(_))
+    ));
+    assert!(matches!(
+        mars.claim_internal_transaction(2),
         Err(Error::UsageError(_))
     ));
     let owner = mars.claim_internal_transaction(1).unwrap();
@@ -396,6 +401,14 @@ async fn wait_until_idle_reset_prepare_revoke_and_internal_transaction() {
         .unwrap()
         .unwrap()
         .unwrap();
+
+    // Idle connection (`active_requests == 0`) MUST reject `claim_internal_transaction(1)`.
+    assert!(matches!(
+        mars.claim_internal_transaction(1),
+        Err(Error::UsageError(_))
+    ));
+    let idle_owner = mars.claim_internal_transaction(0).unwrap();
+    drop(idle_owner);
 
     // `wait_until_idle` returns `Err(ConnectionClosed)` on `BrokenUnrecoverable`.
     mars.mark_unrecoverable();
@@ -696,34 +709,24 @@ async fn reset_carrier_guard_dispatch_gate_and_settle_carrier_guard() {
         drop(client);
     }
 
-    // 3. `settle_carrier_guard`: acknowledged clears reset, withdrawn re-arms.
+    // 3. `settle_carrier_guard`: acknowledged clears reset and wakes waiters.
     {
         let (_mux, mars, mut server) = make_mars();
         mars.try_prepare_reset(true).unwrap();
         let mut op = mars.admit_request(None, true, None, None).await.unwrap();
+        assert_eq!(
+            op.reset_guard.as_ref().map(|g| g.mode()),
+            Some(ResetConnectionMode::ResetSkipTran)
+        );
         let mut client = mars.build_admitted_client(&op).unwrap();
         let mut syn = [0u8; SMP_HEADER_SIZE];
         server.read_exact(&mut syn).await.unwrap();
 
-        // Simulate validated withdrawal -> `settle_carrier_guard` re-arms `ResetSkipTran`.
-        client.set_mars_reset_withdrawn_for_test();
+        client.set_mars_reset_acked_for_test();
         settle_carrier_guard(&mut client, &mut op.reset_guard);
-        assert!(op.reset_guard.is_none());
-        assert!(!mars.is_dead());
-        mars.checkin_client(client);
-        drop(op.token);
-
-        let mut op2 = mars.admit_request(None, true, None, None).await.unwrap();
-        assert_eq!(
-            op2.reset_guard.as_ref().map(|g| g.mode()),
-            Some(ResetConnectionMode::ResetSkipTran)
-        );
-        let mut client2 = mars.build_admitted_client(&op2).unwrap();
-        client2.set_mars_reset_acked_for_test();
-        settle_carrier_guard(&mut client2, &mut op2.reset_guard);
         assert!(!mars.reset_pending());
-        mars.checkin_client(client2);
-        drop(op2);
+        mars.checkin_client(client);
+        drop(op);
     }
 }
 
@@ -1798,21 +1801,116 @@ async fn reset_gate_refusal_credit_drop_withdrawal_and_write_failure_rx_latch() 
         let _ = mux;
     }
 
-    // 4. `thread:5119397885`: unvalidated reset carrier without explicit
-    //    withdrawal flag keeps `take_mars_reset_withdrawn() == false` and fails closed.
-    {
-        let (_mux, mars, mut server) = make_mars();
-        mars.try_prepare_reset(false).unwrap();
-        let op = mars.admit_request(None, true, None, None).await.unwrap();
-        let mut client = mars.build_admitted_client(&op).unwrap();
+    // 4. `thread:5119588654`: `mux.abort()` with an 8-byte partial frame in
+    //    `io.rx` (or held `SmpReadCell`) MUST latch `had_truncated_rx_on_failure`
+    //    BEFORE invoking the physical failure hook (`BrokenUnrecoverable`),
+    //    while clean empty-`io.rx` `mux.abort()` stays recoverable `BrokenIdle`.
+    for mode in ["partial_rx", "held_cell", "clean_empty_control"] {
+        let (mars, mut server) = recoverable_mars();
+        let mux = Arc::clone(&mars.multiplexer.lock().unwrap());
+        let net = mars.checkout_session().unwrap();
+        let sid = net.smp_session_for_test().sid();
         let mut syn = [0u8; SMP_HEADER_SIZE];
         server.read_exact(&mut syn).await.unwrap();
+        mars.checkin_session(net);
 
-        assert!(
-            !client.take_mars_reset_withdrawn(),
-            "MARS child must not report reset_withdrawn without validated withdrawal"
+        if mode == "partial_rx" {
+            let mut h = [0u8; SMP_HEADER_SIZE];
+            SmpHeader::data(sid, 16, 1, INITIAL_SMP_WINDOW)
+                .unwrap()
+                .encode(&mut h);
+            server.write_all(&h[..8]).await.unwrap();
+            let dl = std::time::Instant::now() + Duration::from_secs(5);
+            while mux.read_cell().unwrap().lock_io().rx().len() < 8 {
+                assert!(std::time::Instant::now() < dl);
+                tokio::task::yield_now().await;
+            }
+        }
+
+        if mode == "held_cell" {
+            let cell = mux.read_cell().unwrap();
+            let held = cell.try_lock_io().unwrap();
+            mars.abort_transport();
+            drop(held);
+            drop(cell);
+        } else {
+            mars.abort_transport();
+        }
+        driver_ended(&mux).await;
+
+        if mode == "clean_empty_control" {
+            assert!(
+                !mux.had_truncated_rx_on_failure() && mars.awaits_recovery() && !mars.is_dead(),
+                "clean empty-io.rx abort must remain recoverable BrokenIdle"
+            );
+        } else {
+            assert!(
+                mux.had_truncated_rx_on_failure() && mars.is_dead() && !mars.awaits_recovery(),
+                "{mode}: abort with partial/contended RX must produce BrokenUnrecoverable"
+            );
+        }
+        drop(server);
+    }
+
+    // 5. `thread:5119588692`: contention on `mars.multiplexer` while
+    //    `active_requests > 0` MUST recheck cancellation and absolute deadline
+    //    after acquiring `multiplexer` without incrementing `active_requests`!
+    for bound_kind in ["cancel", "deadline"] {
+        let (_mux, mars, _server) = make_mars();
+        let active_op = mars.admit_request(None, true, None, None).await.unwrap();
+        assert_eq!(mars.active_request_count(), 1);
+
+        let mux_guard = mars.multiplexer.lock().unwrap();
+        let cancel = CancelHandle::new();
+        let child_cancel = cancel.child_handle();
+        let mars_w = Arc::clone(&mars);
+        let handle = tokio::runtime::Handle::current();
+        let deadline = (bound_kind == "deadline")
+            .then(|| tokio::time::Instant::now() + Duration::from_millis(20));
+        let worker = std::thread::spawn(move || {
+            handle.block_on(async {
+                mars_w
+                    .admit_request_until(
+                        None,
+                        true,
+                        deadline,
+                        (bound_kind == "cancel").then_some(&child_cancel),
+                    )
+                    .await
+            })
+        });
+
+        // Wait deterministically until `worker` has acquired `lifecycle` and is
+        // parked on `mars.multiplexer.lock()`!
+        let dl = std::time::Instant::now() + Duration::from_secs(5);
+        while !mars.lifecycle.is_locked_for_test() {
+            assert!(std::time::Instant::now() < dl, "{bound_kind}");
+            std::thread::yield_now();
+        }
+        if bound_kind == "cancel" {
+            cancel.cancel();
+        } else {
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        drop(mux_guard);
+
+        let res = worker.join().unwrap();
+        if bound_kind == "cancel" {
+            assert!(
+                matches!(res, Err(Error::OperationCancelledError(_))),
+                "cancel during multiplexer lock contention must fail cancelled, got {res:?}"
+            );
+        } else {
+            assert!(
+                matches!(res, Err(Error::TimeoutError(_))),
+                "deadline expiry during multiplexer lock contention must time out, got {res:?}"
+            );
+        }
+        assert_eq!(
+            mars.active_request_count(),
+            1,
+            "{bound_kind}: rejected admission must not increment active_requests"
         );
-        mars.checkin_client(client);
-        drop(op);
+        drop(active_op);
     }
 }

@@ -106,6 +106,11 @@ impl Lifecycle {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_locked_for_test(&self) -> bool {
+        self.state.try_lock().is_err()
+    }
+
     /// The generation as of the last released lock; 0 once unrecoverable.
     pub(super) fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
@@ -270,19 +275,17 @@ impl Drop for ActiveRequestToken {
 /// Synchronizes outbound packet commitment with teardown via a single lock-free
 /// [`CarrierDispatchGate`]:
 /// - Acknowledged (`ENVCHANGE 18`) → no-op on drop.
-/// - Validated `EOM | IGNORE` withdrawal (`release_withdrawn`) → re-arms
-///   `ResetPhase::Armed(mode)` under `lifecycle`.
-/// - Dropped before any reset packet commits (`gate.try_seal_released()`) →
-///   re-arms `ResetPhase::Armed(mode)` if live (or retires if the multiplexer is
-///   already dead).
-/// - Dropped after dispatch without acknowledgement → fails closed via
-///   [`MarsConnection::mark_unrecoverable`].
+/// - Dropped before any reset packet commits (`gate.try_seal_released()`) or
+///   after a confirmed zero-byte stamp/peer-FIN refusal
+///   (`gate.was_refused_unstamped()`) → re-arms `ResetPhase::Armed(mode)` if
+///   live (or retires if the multiplexer is already dead).
+/// - Dropped after dispatch without acknowledgement (including `Pending` queued
+///   sends) → fails closed via [`MarsConnection::mark_unrecoverable`].
 pub(crate) struct ResetCarrierGuard {
     pub(super) mars: Arc<MarsConnection>,
     pub(super) mode: ResetConnectionMode,
     pub(super) gate: Arc<CarrierDispatchGate>,
     pub(super) acknowledged: bool,
-    pub(super) withdrawn: bool,
 }
 
 impl std::fmt::Debug for ResetCarrierGuard {
@@ -291,7 +294,6 @@ impl std::fmt::Debug for ResetCarrierGuard {
             .field("mode", &self.mode)
             .field("dispatched", &self.gate.is_dispatched())
             .field("acknowledged", &self.acknowledged)
-            .field("withdrawn", &self.withdrawn)
             .finish()
     }
 }
@@ -303,7 +305,6 @@ impl ResetCarrierGuard {
             mode,
             gate: Arc::new(CarrierDispatchGate::new()),
             acknowledged: false,
-            withdrawn: false,
         }
     }
 
@@ -334,12 +335,6 @@ impl ResetCarrierGuard {
             }
         }
         self.mars.reset_notify.notify_waiters();
-    }
-
-    /// Re-arms the reset on the connection after the server discarded the
-    /// carrying message whole (`EOM | IGNORE`, `MS-TDS 2.2.3.1.2`), reset bit included.
-    pub(crate) fn release_withdrawn(mut self) {
-        self.withdrawn = true;
     }
 
     fn rearm_or_retire(&self) {
@@ -377,10 +372,7 @@ impl Drop for ResetCarrierGuard {
         if self.acknowledged {
             return;
         }
-        if self.withdrawn {
-            self.gate.force_released();
-            self.rearm_or_retire();
-        } else if self.gate.try_seal_released() {
+        if self.gate.try_seal_released() {
             self.rearm_or_retire();
         } else if self.gate.was_refused_unstamped() {
             // Confirmed zero-byte refusal at `SmpDriver::stamp_cmd` or peer FIN
@@ -400,11 +392,7 @@ impl Drop for ResetCarrierGuard {
 /// Applies the reset outcome a session client recorded to its carrier guard.
 #[allow(dead_code)]
 pub(super) fn settle_carrier_guard(client: &mut TdsClient, guard: &mut Option<ResetCarrierGuard>) {
-    if client.take_mars_reset_withdrawn() {
-        if let Some(guard) = guard.take() {
-            guard.release_withdrawn();
-        }
-    } else if client.mars_reset_was_acknowledged()
+    if client.mars_reset_was_acknowledged()
         && let Some(guard) = guard.as_mut()
     {
         guard.mark_acknowledged();

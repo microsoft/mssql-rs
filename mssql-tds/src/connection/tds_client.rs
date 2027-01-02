@@ -703,7 +703,6 @@ pub(super) struct MarsClientState {
     pub(super) request_interval: Option<crate::connection::mars::RequestInterval>,
     pub(super) synced_env_version: Option<u64>,
     pub(super) reset_acked: bool,
-    pub(super) reset_withdrawn: bool,
     pub(super) disposed: bool,
 }
 
@@ -714,7 +713,6 @@ impl MarsClientState {
             request_interval: None,
             synced_env_version: None,
             reset_acked: false,
-            reset_withdrawn: false,
             disposed: false,
         }
     }
@@ -725,7 +723,6 @@ impl MarsClientState {
             request_interval,
             synced_env_version,
             reset_acked,
-            reset_withdrawn,
             disposed,
         } = self;
         *is_child_session = true;
@@ -735,7 +732,6 @@ impl MarsClientState {
         // `negotiated_settings` without bumping `shared_env`.
         *synced_env_version = None;
         *reset_acked = false;
-        *reset_withdrawn = false;
         *disposed = false;
     }
 }
@@ -1294,12 +1290,6 @@ impl TdsClient {
         self.mars_state.as_ref().is_some_and(|s| s.reset_acked)
     }
 
-    pub(crate) fn take_mars_reset_withdrawn(&mut self) -> bool {
-        self.mars_state
-            .as_mut()
-            .is_some_and(|s| std::mem::take(&mut s.reset_withdrawn))
-    }
-
     pub(crate) fn bind_mars_request(
         &mut self,
         request: Option<crate::connection::mars::RequestInterval>,
@@ -1543,13 +1533,6 @@ impl TdsClient {
     pub(crate) fn set_mars_reset_acked_for_test(&mut self) {
         if let Some(state) = self.mars_state.as_mut() {
             state.reset_acked = true;
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_mars_reset_withdrawn_for_test(&mut self) {
-        if let Some(state) = self.mars_state.as_mut() {
-            state.reset_withdrawn = true;
         }
     }
 

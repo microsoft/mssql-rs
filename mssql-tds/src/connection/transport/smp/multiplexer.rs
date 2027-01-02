@@ -340,7 +340,24 @@ impl SmpMultiplexer {
 
     /// Synchronously aborts the physical transport without awaiting graceful
     /// shutdown, including while the driver is blocked writing a frame.
+    ///
+    /// Inspects `SmpReadCell` *before* invoking `mark_dead` (which runs the
+    /// one-shot physical failure hook) so any partial frame buffered in `io.rx`
+    /// or held in-flight read latches `truncated_rx_on_failure` ahead of
+    /// `BrokenIdle` eligibility evaluation (`thread:5119588654`).
     pub(crate) fn abort(&self) {
+        if let Some(cell) = self.io.upgrade() {
+            match cell.try_lock_io() {
+                Some(io) => {
+                    if !io.rx().is_empty() {
+                        self.shared.note_truncated_rx_on_failure();
+                    }
+                }
+                None => {
+                    self.shared.note_truncated_rx_on_failure();
+                }
+            }
+        }
         self.shared.mark_dead(FatalSmpError::Closed(
             "SMP transport connection aborted".to_string(),
         ));

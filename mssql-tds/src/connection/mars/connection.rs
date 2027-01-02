@@ -302,9 +302,9 @@ impl MarsConnection {
             ConnectionLifecycleState::Live {
                 active_requests, ..
             } => {
-                if active_requests as usize > own_requests {
+                if active_requests as usize != own_requests {
                     return Err(Error::UsageError(
-                        "Cannot start an internal transaction while another MARS request is active"
+                        "Cannot start an internal transaction unless the caller's own active requests account for all active MARS requests"
                             .to_string(),
                     ));
                 }
@@ -990,6 +990,10 @@ impl MarsConnection {
                         Self::check_generation(caller_generation, *generation)?;
                         Self::check_bounds(deadline, cancel_handle, WHAT)?;
                         let mux = Arc::clone(&lock_unpoisoned(&self.multiplexer));
+                        // Recheck bounds after the blocking `multiplexer` lock
+                        // (`thread:5119588692`) so cancellation or expiry during
+                        // contention never admits on the `active_requests != 0` path.
+                        Self::check_bounds(deadline, cancel_handle, WHAT)?;
                         if mux.is_dead() {
                             Step::WaitFailure(mux)
                         } else if matches!(reset, ResetPhase::InFlight(_)) {
@@ -1020,7 +1024,10 @@ impl MarsConnection {
                     ConnectionLifecycleState::BrokenIdle { generation } => {
                         Self::check_generation(caller_generation, *generation)?;
                         Self::check_bounds(deadline, cancel_handle, WHAT)?;
-                        if !allow_recovery || lock_unpoisoned(&self.multiplexer).is_retired() {
+                        let mux = lock_unpoisoned(&self.multiplexer);
+                        if !allow_recovery || mux.is_retired() || mux.had_truncated_rx_on_failure()
+                        {
+                            drop(mux);
                             lc.publish_unrecoverable();
                             drop(lc);
                             self.reset_notify.notify_waiters();
