@@ -454,9 +454,128 @@ async fn wait_until_idle_reset_prepare_revoke_and_internal_transaction() {
     // `wait_until_idle` returns `Err(ConnectionClosed)` on `BrokenUnrecoverable`.
     mars.mark_unrecoverable();
     assert!(matches!(
-        mars.wait_until_idle(None, None).await,
+        tokio::time::timeout(Duration::from_secs(5), mars.wait_until_idle(None, None))
+            .await
+            .expect("wait_until_idle must return on BrokenUnrecoverable"),
         Err(Error::ConnectionClosed(_))
     ));
+}
+
+/// Paused-clock regression covering every remaining `wait_until_idle` branch:
+/// 1. Idle connection rejects an already-expired deadline and already-cancelled handle.
+/// 2. `ResetPhase::InFlight` with `active_requests == 0` keeps `wait_until_idle`
+///    parked, enforces deadline (`TimeoutError`) and cancellation
+///    (`OperationCancelledError`), and wakes via `reset_notify` on `mark_acknowledged()`.
+/// 3. `mark_unrecoverable()` wakes a parked `wait_until_idle` with `ConnectionClosed`.
+#[tokio::test(start_paused = true)]
+async fn wait_until_idle_inflight_reset_bounds_and_wakeups() {
+    // 1. Idle connection rejects expired deadline & cancelled handle at entry.
+    {
+        let (_mux, mars, _server) = make_mars();
+        let expired = tokio::time::Instant::now();
+        assert!(matches!(
+            mars.wait_until_idle(Some(expired), None).await,
+            Err(Error::TimeoutError(_))
+        ));
+        let cancel = CancelHandle::new();
+        cancel.cancel();
+        assert!(matches!(
+            mars.wait_until_idle(None, Some(&cancel)).await,
+            Err(Error::OperationCancelledError(_))
+        ));
+    }
+
+    // 2. `ResetPhase::InFlight` with `active_requests == 0`: stays parked,
+    //    enforces deadline & cancel, and wakes on `mark_acknowledged()` via `reset_notify`.
+    {
+        let (_mux, mars, _server) = make_mars();
+        mars.try_prepare_reset(false).unwrap();
+        let op = mars.admit_request(None, true, None, None).await.unwrap();
+        let AdmittedMarsOp {
+            reset_guard, token, ..
+        } = op;
+        drop(token);
+        assert_eq!(mars.active_request_count(), 0);
+        let mut guard = reset_guard.unwrap();
+
+        // Sub-millisecond deadline while parked on InFlight reset.
+        let dl = tokio::time::Instant::now() + Duration::from_micros(500);
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), mars.wait_until_idle(Some(dl), None))
+                .await
+                .expect("wait_until_idle deadline must fire"),
+            Err(Error::TimeoutError(_))
+        ));
+
+        // Cancellation while parked on InFlight reset.
+        let cancel = CancelHandle::new();
+        let child_cancel = cancel.child_handle();
+        let mars_c = Arc::clone(&mars);
+        let cancel_waiter =
+            tokio::spawn(async move { mars_c.wait_until_idle(None, Some(&child_cancel)).await });
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!cancel_waiter.is_finished());
+        cancel.cancel();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), cancel_waiter)
+                .await
+                .expect("cancelled wait_until_idle must wake")
+                .unwrap(),
+            Err(Error::OperationCancelledError(_))
+        ));
+
+        // Parked waiter stays Pending until `mark_acknowledged()` fires `reset_notify`.
+        let mut parked = Box::pin(mars.wait_until_idle(None, None));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            std::future::Future::poll(parked.as_mut(), &mut cx).is_pending(),
+            "wait_until_idle must remain parked while ResetPhase::InFlight with active_requests == 0"
+        );
+        let mars_w = Arc::clone(&mars);
+        let ack_waiter = tokio::spawn(async move { mars_w.wait_until_idle(None, None).await });
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!ack_waiter.is_finished());
+        guard.mark_acknowledged();
+        tokio::time::timeout(Duration::from_secs(5), ack_waiter)
+            .await
+            .expect("mark_acknowledged must wake wait_until_idle via reset_notify")
+            .unwrap()
+            .unwrap();
+        drop(parked);
+        drop(guard);
+    }
+
+    // 3. `mark_unrecoverable()` wakes a parked `wait_until_idle` with `ConnectionClosed`.
+    {
+        let (_mux, mars, _server) = make_mars();
+        mars.try_prepare_reset(false).unwrap();
+        let op = mars.admit_request(None, true, None, None).await.unwrap();
+        let AdmittedMarsOp {
+            reset_guard, token, ..
+        } = op;
+        drop(token);
+        let guard = reset_guard.unwrap();
+
+        let mars_w = Arc::clone(&mars);
+        let close_waiter = tokio::spawn(async move { mars_w.wait_until_idle(None, None).await });
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!close_waiter.is_finished());
+        mars.mark_unrecoverable();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), close_waiter)
+                .await
+                .expect("mark_unrecoverable must wake wait_until_idle")
+                .unwrap(),
+            Err(Error::ConnectionClosed(_))
+        ));
+        drop(guard);
+    }
 }
 
 #[tokio::test]
