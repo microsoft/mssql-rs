@@ -1021,19 +1021,13 @@ impl NetworkTransport {
         if seen == 0 {
             return false;
         }
-        if header[0] != PacketType::TabularResult as u8 {
+        if seen < 4 {
             return true;
         }
-        if seen >= 2 && (header[1] & (PacketStatusFlags::Eom as u8)) == 0 {
-            return true;
-        }
-        if seen >= 3 && header[2] != 0 {
-            return true;
-        }
-        if seen >= 4 && header[3] != PacketWriter::PACKET_HEADER_SIZE as u8 {
-            return true;
-        }
-        false
+        header[0] != PacketType::TabularResult as u8
+            || (header[1] & (PacketStatusFlags::Eom as u8)) == 0
+            || header[2] != 0
+            || header[3] != PacketWriter::PACKET_HEADER_SIZE as u8
     }
 
     /// Clears `reset_dispatched` when the queued `RESETCONNECTION` frame that

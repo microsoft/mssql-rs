@@ -403,6 +403,15 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   (zero hooks/locks) across `drop(client)`, `checkin_client`, and `checkin_session`, plus
   rejected nonempty `DATA` (`SEQNUM`, unknown `SID`, regressed `WNDW`, post-`FIN`) vs clean EOF /
   payloadless `ACK` controls on driver and inline paths.
+- Before dropping a framing-tail session cleanly, inspect every inbound buffer tier without
+  blocking on the transport read cell and require either zero bytes or a complete 4-byte empty
+  `EOM` header prefix (`0x04`, `EOM` bit set, big-endian length `0x0008`, ≤ 8 bytes total); treat
+  incomplete 1–3 byte prefixes or any mismatch or 9th byte as payload (invalidate shared state, or
+  retire if a transaction is open). *Audit question:* can a 1–3 byte prefix of an oversized
+  trailing packet pass partial-header checks as a clean framing tail? *Required test shape:* cross
+  0-, 1-, 2-, 3-, and 4-byte prefixes, split and coalesced empty 8-byte `EOM` headers, and trailing
+  payload packets across every disposal exit with and without an open transaction, falsifying the
+  minimum-prefix guard.
 
 ## Testing & Validation
 

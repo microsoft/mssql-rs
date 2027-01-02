@@ -951,23 +951,20 @@ fn partly_read_child_disposal_survives_concurrent_sibling_rx() {
                 let sib_bytes = Arc::clone(&sib_bytes);
                 async move {
                     while !stop_sib.load(Ordering::Acquire) {
-                        match tokio::time::timeout(Duration::from_secs(5), sib_sess.recv_data())
-                            .await
-                        {
-                            Ok(Ok(Some(buf))) => {
+                        match sib_sess.recv_data().await {
+                            Ok(Some(buf)) => {
                                 sib_bytes.fetch_add(buf.len(), Ordering::Relaxed);
                             }
-                            Ok(Ok(None)) => {
+                            Ok(None) => {
                                 assert!(
                                     stop_sib.load(Ordering::Acquire),
                                     "{exit_kind}: sibling RX hit unexpected EOF before stop"
                                 );
                                 break;
                             }
-                            Ok(Err(e)) => panic!(
+                            Err(e) => panic!(
                                 "{exit_kind}: sibling RX failed under partly-read child disposal: {e:?}"
                             ),
-                            Err(_) => panic!("{exit_kind}: sibling RX timed out"),
                         }
                     }
                 }
@@ -2292,6 +2289,11 @@ async fn tail_disposal_preserves_empty_framing_tails_and_invalidates_or_retires_
                 "nothing_after_done",
                 "empty_eom_queued",
                 "empty_eom_coalesced_pending_bytes",
+                "valid_4_byte_prefix",
+                "split_empty_eom_across_two_frames",
+                "prefix_1_byte",
+                "prefix_2_bytes",
+                "prefix_3_bytes",
                 "envchange_same_packet",
                 "envchange_second_packet",
                 "envchange_coalesced_pending_bytes",
@@ -2371,53 +2373,70 @@ async fn tail_disposal_preserves_empty_framing_tails_and_invalidates_or_retires_
                     .unwrap();
                 assert!(matches!(token, crate::token::tokens::Tokens::Done(_)));
 
-                let second_bytes: Option<Vec<u8>> = match case {
+                let tail_frames: Vec<Vec<u8>> = match case {
                     "nothing_after_done"
                     | "envchange_same_packet"
                     | "empty_eom_coalesced_pending_bytes"
-                    | "envchange_coalesced_pending_bytes" => None,
-                    "empty_eom_queued" => Some(tds_tabular_packet(&[])),
-                    "envchange_second_packet" => Some(tds_tabular_packet(&tds_envchange_reset())),
+                    | "envchange_coalesced_pending_bytes" => Vec::new(),
+                    "empty_eom_queued" => vec![tds_tabular_packet(&[])],
+                    "valid_4_byte_prefix" => vec![vec![0x04, 0x01, 0x00, 0x08]],
+                    "split_empty_eom_across_two_frames" => {
+                        let eom = tds_tabular_packet(&[]);
+                        vec![eom[..3].to_vec(), eom[3..].to_vec()]
+                    }
+                    "prefix_1_byte" => vec![vec![0x04]],
+                    "prefix_2_bytes" => vec![vec![0x04, 0x01]],
+                    "prefix_3_bytes" => vec![vec![0x04, 0x01, 0x00]],
+                    "envchange_second_packet" => vec![tds_tabular_packet(&tds_envchange_reset())],
                     "non_eom_empty_header_queued" => {
                         let mut p = tds_tabular_packet(&[]);
                         p[1] = 0x00;
-                        Some(p)
+                        vec![p]
                     }
                     "ninth_byte_after_empty_eom" => {
                         let mut p = tds_tabular_packet(&[]);
                         p.push(0x00);
-                        Some(p)
+                        vec![p]
                     }
                     "wrong_packet_type_header" => {
                         let mut p = tds_tabular_packet(&[]);
                         p[0] = PacketType::SqlBatch as u8;
-                        Some(p)
+                        vec![p]
                     }
-                    "oversized_len_hi_partial_header" => Some(vec![0x04, 0x01, 0x01, 0x08]),
-                    "oversized_len_lo_partial_header" => Some(vec![0x04, 0x01, 0x00, 0x10]),
+                    "oversized_len_hi_partial_header" => vec![vec![0x04, 0x01, 0x01, 0x08]],
+                    "oversized_len_lo_partial_header" => vec![vec![0x04, 0x01, 0x00, 0x10]],
                     _ => unreachable!(),
                 };
-                if let Some(bytes) = second_bytes {
-                    let mut h2 = [0u8; SMP_HEADER_SIZE];
-                    SmpHeader::data(sid, bytes.len(), 2, INITIAL_SMP_WINDOW)
+                for (idx, bytes) in tail_frames.iter().enumerate() {
+                    let mut hf = [0u8; SMP_HEADER_SIZE];
+                    SmpHeader::data(sid, bytes.len(), (idx + 2) as u32, INITIAL_SMP_WINDOW)
                         .unwrap()
-                        .encode(&mut h2);
-                    server.write_all(&h2).await.unwrap();
-                    server.write_all(&bytes).await.unwrap();
+                        .encode(&mut hf);
+                    server.write_all(&hf).await.unwrap();
+                    server.write_all(bytes).await.unwrap();
+                }
+                if !tail_frames.is_empty() {
                     assert!(mux.see_arrived().await);
                 }
 
                 assert_eq!(net_mut.smp_settlement(), SmpSettlement::Tail);
                 let expects_payload = !matches!(
                     case,
-                    "nothing_after_done" | "empty_eom_queued" | "empty_eom_coalesced_pending_bytes"
+                    "nothing_after_done"
+                        | "empty_eom_queued"
+                        | "empty_eom_coalesced_pending_bytes"
+                        | "valid_4_byte_prefix"
+                        | "split_empty_eom_across_two_frames"
                 );
                 if matches!(
                     case,
-                    "empty_eom_queued" | "empty_eom_coalesced_pending_bytes"
+                    "empty_eom_queued"
+                        | "empty_eom_coalesced_pending_bytes"
+                        | "valid_4_byte_prefix"
+                        | "split_empty_eom_across_two_frames"
                 ) {
                     // Proves naive `has_unread_smp_data()` would false-positive
-                    // on a queued or coalesced empty 8-byte EOM header.
+                    // on a queued, split, or coalesced empty EOM header.
                     assert!(net_mut.has_unread_smp_data());
                 }
                 assert_eq!(

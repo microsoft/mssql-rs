@@ -414,13 +414,15 @@ pub(crate) struct AdmittedMarsOp {
 pub(crate) enum MarsSessionDisposition {
     /// Clean, reusable session: cache if live and capacity allows, else drop (`FIN`).
     Cacheable,
-    /// Clean but non-cacheable (clean peer `FIN`, clean dead transport, non-child,
-    /// or test filter): drop cleanly without invalidating shared state.
+    /// Clean but non-cacheable (clean peer `FIN`, clean dead transport, empty
+    /// framing `Tail`, non-child, or test filter): drop cleanly without
+    /// invalidating shared state.
     DropClean,
-    /// Skipped unread response (`Discard` / non-active `Close` with response EOM
-    /// already received and no active transaction): disable recovery, clear
-    /// prepared metadata, mark `shared_env` uncertain, and drop (`FIN`). Upgrades
-    /// to `Retire` if a transaction is active or lifecycle is `BrokenIdle`.
+    /// Skipped unread response (`Discard`, non-active `Close` with response EOM
+    /// already received, or `Tail` holding payload/incomplete length prefix):
+    /// disable recovery, clear prepared metadata, mark `shared_env` uncertain,
+    /// and drop (`FIN`). Upgrades to `Retire` if a transaction is active or
+    /// lifecycle is `BrokenIdle`.
     InvalidateAndDrop,
     /// Unsettled or terminal (`Withdrawal | Attention | Unsettleable`,
     /// `AwaitingAck`, `transaction_response_pending`, parked fatal token):
