@@ -637,3 +637,11 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   *Required test shape:* drive a baseline eligible/spent session through real local-first and
   peer-first close transitions, assert both predicates return `false` in every non-open state,
   and falsify by dropping each lifecycle guard independently.
+- Never delete, merge, or consolidate a test without preserving every distinct guard and
+  state-transition assertion it covered: shrinking a test suite can silently re-open previously
+  falsified branches and render earlier coverage claims stale. *Audit question:* for every
+  deleted or consolidated test, does a surviving test still fail when each guard the removed test
+  pinned is mutated independently? *Required test shape:* inventory every guard assertion in a
+  removed or merged test, carry each non-redundant assertion into a surviving test (or record an
+  explicit tracking disposition if a removed test hook made an internal duplicate unreachable),
+  and re-run targeted mutant falsification on the consolidated suite.

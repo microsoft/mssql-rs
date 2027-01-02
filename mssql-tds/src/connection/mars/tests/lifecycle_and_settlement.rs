@@ -461,12 +461,15 @@ async fn wait_until_idle_reset_prepare_revoke_and_internal_transaction() {
     ));
 }
 
-/// Paused-clock regression covering every remaining `wait_until_idle` branch:
+/// Paused-clock regression covering every remaining W1-4 `wait_until_idle`
+/// branch (`Recovering` is entered from W1-5 on):
 /// 1. Idle connection rejects an already-expired deadline and already-cancelled handle.
 /// 2. `ResetPhase::InFlight` with `active_requests == 0` keeps `wait_until_idle`
 ///    parked, enforces deadline (`TimeoutError`) and cancellation
 ///    (`OperationCancelledError`), and wakes via `reset_notify` on `mark_acknowledged()`.
 /// 3. `mark_unrecoverable()` wakes a parked `wait_until_idle` with `ConnectionClosed`.
+/// 4. Dropping an unsent `ResetCarrierGuard` re-arms `Armed` and wakes a parked
+///    `wait_until_idle` with `Ok(())` via `reset_notify`.
 #[tokio::test(start_paused = true)]
 async fn wait_until_idle_inflight_reset_bounds_and_wakeups() {
     // 1. Idle connection rejects expired deadline & cancelled handle at entry.
@@ -499,13 +502,18 @@ async fn wait_until_idle_inflight_reset_bounds_and_wakeups() {
         let mut guard = reset_guard.unwrap();
 
         // Sub-millisecond deadline while parked on InFlight reset.
-        let dl = tokio::time::Instant::now() + Duration::from_micros(500);
+        let start = tokio::time::Instant::now();
+        let dl = start + Duration::from_micros(500);
         assert!(matches!(
             tokio::time::timeout(Duration::from_secs(5), mars.wait_until_idle(Some(dl), None))
                 .await
                 .expect("wait_until_idle deadline must fire"),
             Err(Error::TimeoutError(_))
         ));
+        assert!(
+            tokio::time::Instant::now() < start + Duration::from_secs(5),
+            "inner deadline must fire before outer timeout"
+        );
 
         // Cancellation while parked on InFlight reset.
         let cancel = CancelHandle::new();
@@ -527,12 +535,6 @@ async fn wait_until_idle_inflight_reset_bounds_and_wakeups() {
         ));
 
         // Parked waiter stays Pending until `mark_acknowledged()` fires `reset_notify`.
-        let mut parked = Box::pin(mars.wait_until_idle(None, None));
-        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        assert!(
-            std::future::Future::poll(parked.as_mut(), &mut cx).is_pending(),
-            "wait_until_idle must remain parked while ResetPhase::InFlight with active_requests == 0"
-        );
         let mars_w = Arc::clone(&mars);
         let ack_waiter = tokio::spawn(async move { mars_w.wait_until_idle(None, None).await });
         for _ in 0..4 {
@@ -545,7 +547,6 @@ async fn wait_until_idle_inflight_reset_bounds_and_wakeups() {
             .expect("mark_acknowledged must wake wait_until_idle via reset_notify")
             .unwrap()
             .unwrap();
-        drop(parked);
         drop(guard);
     }
 
@@ -575,6 +576,37 @@ async fn wait_until_idle_inflight_reset_bounds_and_wakeups() {
             Err(Error::ConnectionClosed(_))
         ));
         drop(guard);
+    }
+
+    // 4. Dropping an unsent `ResetCarrierGuard` re-arms `Armed` and wakes a parked
+    //    `wait_until_idle` with `Ok(())` via `reset_notify`.
+    {
+        let (_mux, mars, _server) = make_mars();
+        mars.try_prepare_reset(false).unwrap();
+        let op = mars.admit_request(None, true, None, None).await.unwrap();
+        let AdmittedMarsOp {
+            reset_guard, token, ..
+        } = op;
+        drop(token);
+        assert_eq!(mars.active_request_count(), 0);
+        let guard = reset_guard.unwrap();
+
+        let mars_w = Arc::clone(&mars);
+        let rearm_waiter = tokio::spawn(async move { mars_w.wait_until_idle(None, None).await });
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!rearm_waiter.is_finished());
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(5), rearm_waiter)
+            .await
+            .expect("dropping unsent ResetCarrierGuard must wake wait_until_idle via reset_notify")
+            .unwrap()
+            .unwrap();
+        assert!(
+            mars.reset_pending(),
+            "unsent carrier drop must re-arm reset"
+        );
     }
 }
 
@@ -684,7 +716,7 @@ async fn session_cache_checkout_checkin_client_reuse_settings_and_arena_release(
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unified_disposal_dispositions_and_zero_fin_on_retire() {
     // 1. Clean peer `FIN` (`DropClean`) preserves active txn and session recovery!
     for via_checkin in [false, true] {
@@ -793,12 +825,17 @@ async fn unified_disposal_dispositions_and_zero_fin_on_retire() {
         }
     }
 
-    // 3. `Retire` (active unsettled request `Attention` AND parked fatal token):
+    // 3. `Retire` (active unsettled request `Attention`, parked fatal tokens, and
+    //    clean-transport client-level retiring clauses across `drop` and `checkin_client`):
     //    aborts mux BEFORE dropping transport so ZERO `SMUX_FIN` reaches wire.
-    for kind in [
-        "unsettled_attention",
-        "parked_fatal_error",
-        "parked_done_srverror",
+    for (kind, via_checkin) in [
+        ("unsettled_attention", false),
+        ("parked_fatal_error", false),
+        ("parked_done_srverror", false),
+        ("transaction_response_pending", false),
+        ("transaction_response_pending", true),
+        ("reset_awaiting_ack", false),
+        ("reset_awaiting_ack", true),
     ] {
         let (mux, mars, mut server) = make_mars();
         let op = mars.admit_request(None, true, None, None).await.unwrap();
@@ -829,14 +866,24 @@ async fn unified_disposal_dispositions_and_zero_fin_on_retire() {
                 );
                 drop(client);
             }
-            "parked_fatal_error" | "parked_done_srverror" => {
+            "parked_fatal_error"
+            | "parked_done_srverror"
+            | "transaction_response_pending"
+            | "reset_awaiting_ack" => {
                 client.set_mars_dirty_clause_for_test(kind);
-                drop(client);
+                if via_checkin {
+                    mars.checkin_client(client);
+                } else {
+                    drop(client);
+                }
             }
             _ => unreachable!(),
         }
         drop(op);
-        assert!(mars.is_dead(), "{kind}: must retire BrokenUnrecoverable");
+        assert!(
+            mars.is_dead(),
+            "{kind} (via_checkin={via_checkin}): must retire BrokenUnrecoverable"
+        );
         driver_ended(&mux).await;
         assert_no_fin_until_eof(&mut server, sid, kind).await;
     }
