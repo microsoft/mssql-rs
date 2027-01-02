@@ -1668,7 +1668,7 @@ async fn reset_gate_refusal_credit_drop_and_dirty_rx_failure_latch() {
             let mux = SmpMultiplexer::start(Box::new(stream), INITIAL_SMP_WINDOW);
             let mut rec = RecoveryContext::new();
             rec.session_recovery_negotiated = true;
-            rec.client_context = Some(Box::new(ClientContext {
+            rec.client_context = Some(Arc::new(ClientContext {
                 connect_retry_count: 1,
                 ..Default::default()
             }));
@@ -2550,7 +2550,7 @@ async fn build_session_client_propagates_transaction_descriptor_fresh_and_cached
 /// Regression for dirty cached entries on BOTH stale pop (`checkout_cached_or_open`)
 /// and full-cache eviction (`reconcile_session_disposal` `InvalidateAndDrop` and
 /// `Retire` arms).
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn dirty_cached_entry_invalidates_or_retires_on_stale_pop_and_eviction() {
     // 1. Stale pop (`checkout_cached_or_open`): clean cached session receives an
     //    `ENVCHANGE` DATA frame while idle -> `InvalidateAndDrop` without txn,
@@ -2627,6 +2627,7 @@ async fn dirty_cached_entry_invalidates_or_retires_on_stale_pop_and_eviction() {
         let oldest = ungrown[0].sid();
         let grown = mux.open_session().unwrap();
         retrieve_fast(&mut server, &grown, 1, 64).await;
+        assert_eq!(grown.granted_growth(), 192);
         for session in ungrown {
             mars.checkin_session(NetworkTransport::from_smp_session(
                 session,
@@ -2656,7 +2657,7 @@ async fn dirty_cached_entry_invalidates_or_retires_on_stale_pop_and_eviction() {
             driver_ended(&mux).await;
             assert_no_fin_until_eof(&mut server, oldest, "eviction_invalidate_txn").await;
         } else {
-            assert!(!mars.is_dead());
+            assert!(!mars.is_dead() && !mux.is_dead());
             assert!(mars.with_env(SharedEnvState::is_uncertain));
             assert!(mars.session_recovery_disabled());
         }
@@ -2671,6 +2672,7 @@ async fn dirty_cached_entry_invalidates_or_retires_on_stale_pop_and_eviction() {
         let oldest = ungrown[0].sid();
         let grown = mux.open_session().unwrap();
         retrieve_fast(&mut server, &grown, 1, 64).await;
+        assert_eq!(grown.granted_growth(), 192);
         for session in ungrown {
             mars.checkin_session(NetworkTransport::from_smp_session(
                 session,
@@ -2691,7 +2693,7 @@ async fn dirty_cached_entry_invalidates_or_retires_on_stale_pop_and_eviction() {
     }
 }
 
-/// Regression for `is_clean_peer_fin_without_payload()` (`smp_io.rs:937-941`):
+/// Regression for `is_clean_peer_fin_without_payload()`:
 /// when the server sends a complete `EOM` response followed immediately by
 /// `SMUX_FIN`, a fully read response MUST dispose cleanly (`DropClean`) while a
 /// partly read response (`get_remaining_byte_count() > 0`) MUST invalidate
@@ -2781,7 +2783,10 @@ async fn peer_fin_after_eom_response_preserves_state_when_fully_read_and_invalid
                 _ => unreachable!(),
             }
 
-            assert!(!mars.is_dead(), "{exit_kind}/{partly_read}");
+            assert!(
+                !mars.is_dead() && !mux.is_dead(),
+                "{exit_kind}/{partly_read}"
+            );
             if partly_read {
                 assert!(
                     mars.with_env(SharedEnvState::is_uncertain) && mars.session_recovery_disabled(),

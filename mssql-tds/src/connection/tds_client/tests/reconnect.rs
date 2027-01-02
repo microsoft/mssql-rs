@@ -166,7 +166,7 @@ async fn check_and_reconnect_skips_when_retry_count_zero() {
     let mut client = create_test_client();
     client.recovery_context.session_recovery_negotiated = true;
     if let Some(ref mut ctx) = client.recovery_context.client_context {
-        ctx.connect_retry_count = 0;
+        Arc::make_mut(ctx).connect_retry_count = 0;
     }
 
     // Should skip even with dead transport because retry count is 0

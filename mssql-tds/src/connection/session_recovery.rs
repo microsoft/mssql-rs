@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::connection::client_context::ClientContext;
 use crate::connection::execution_context::ExecutionContext;
 use crate::core::{NegotiatedEncryptionSetting, TdsResult, Version};
@@ -17,9 +19,10 @@ pub(crate) struct RecoveryContext {
     pub validation_failed: bool,
     /// Accumulated session state for reconnection.
     pub session_state_table: Box<SessionStateTable>,
-    /// Clone of the original connection configuration, needed for reconnection.
-    /// Boxed to avoid inflating async future state machines (ClientContext is ~17KB).
-    pub client_context: Option<Box<ClientContext>>,
+    /// Shared snapshot of the original connection configuration, needed for
+    /// reconnection and shared read-only with MARS child clients (e.g., Always
+    /// Encrypted settings and key-store providers) without cloning ~17KB per child.
+    pub client_context: Option<Arc<ClientContext>>,
     /// TDS version from the initial LoginAckToken.
     pub original_tds_version: Option<TdsVersion>,
     /// Server program version from the initial LoginAckToken.
@@ -69,6 +72,15 @@ impl RecoveryContext {
         }
     }
 
+    /// Creates a non-reconnecting recovery context for a MARS child client
+    /// sharing the parent connection's immutable [`ClientContext`] (`Arc`).
+    pub fn for_mars_child(client_context: Option<Arc<ClientContext>>) -> Self {
+        Self {
+            client_context,
+            ..Self::new()
+        }
+    }
+
     /// Initialize recovery context with connection-time settings.
     /// Called after a successful login to capture the original connection parameters
     /// needed for reconnection validation and orchestration, and to seed the
@@ -79,7 +91,7 @@ impl RecoveryContext {
         negotiated_settings: &crate::handler::handler_factory::NegotiatedSettings,
         login_session_state_tokens: &[SessionStateToken],
     ) {
-        self.client_context = Some(Box::new(client_context));
+        self.client_context = Some(Arc::new(client_context));
         self.original_tds_version = negotiated_settings.login_ack_tds_version;
         self.original_server_version = negotiated_settings.login_ack_server_version;
         self.original_encryption_level = Some(

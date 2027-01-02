@@ -1204,11 +1204,13 @@ impl TdsClient {
     }
 
     /// Creates a child [`TdsClient`] bound to a logical `[MC-SMP]` session on
-    /// `mars` without allocating a fresh login `RecoveryContext` snapshot.
+    /// `mars`, sharing the parent's immutable `ClientContext` (`Arc`) without
+    /// duplicating connection recovery state.
     pub(crate) fn new_mars_session(
         transport: AnyTransport,
         negotiated_settings: NegotiatedSettings,
         execution_context: ExecutionContext,
+        client_context: Option<Arc<crate::connection::client_context::ClientContext>>,
         mars: Arc<crate::connection::mars::MarsConnection>,
     ) -> Self {
         Self {
@@ -1216,7 +1218,7 @@ impl TdsClient {
             shared_server_spid: None,
             negotiated_settings,
             execution_context,
-            recovery_context: Box::new(RecoveryContext::new()),
+            recovery_context: Box::new(RecoveryContext::for_mars_child(client_context)),
             mars: Some(mars),
             mars_state: Some(Box::new(MarsClientState::new_child())),
             reset_state: ResetAckState::Idle,

@@ -838,7 +838,7 @@ impl MarsConnection {
 
     /// Returns a child [`TdsClient`] to the session cache if clean, or runs
     /// unified disposal (`DropClean`, `InvalidateAndDrop`, or `Retire`).
-    pub(super) fn checkin_client(&self, mut client: Box<TdsClient>) {
+    pub(crate) fn checkin_client(&self, mut client: Box<TdsClient>) {
         client.disarm_mars_drop();
         if client.negotiated_settings.case_sensitive_collation_seen {
             lock_unpoisoned(&self.shared_env).record_case_sensitive_collation();
@@ -900,10 +900,14 @@ impl MarsConnection {
         let synced_version = self.sync_env_into_settings(&mut ns);
         let mut exec = ExecutionContext::new();
         exec.set_transaction_descriptor(self.current_transaction_descriptor());
+        let client_context = lock_unpoisoned(&self.shared_recovery)
+            .client_context
+            .clone();
         let mut client = Box::new(TdsClient::new_mars_session(
             AnyTransport::network(transport),
             ns,
             exec,
+            client_context,
             Arc::clone(self),
         ));
         client.set_mars_synced_env_version(Some(synced_version));

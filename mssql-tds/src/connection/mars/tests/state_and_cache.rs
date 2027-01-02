@@ -2178,6 +2178,7 @@ async fn cached_sessions_hold_no_receive_arena_across_both_checkin_paths() {
                 AnyTransport::network(transport),
                 ns,
                 ExecutionContext::new(),
+                None,
                 Arc::clone(&mars),
             ));
             mars.checkin_client(client);
@@ -2376,7 +2377,7 @@ async fn admission_sees_an_end_of_stream_that_arrived_while_a_response_streamed(
     let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
     let mut rec = RecoveryContext::new();
     rec.session_recovery_negotiated = true;
-    rec.client_context = Some(Box::new(ClientContext {
+    rec.client_context = Some(Arc::new(ClientContext {
         connect_retry_count: 1,
         ..Default::default()
     }));
@@ -2435,7 +2436,7 @@ async fn sessions_holding_part_of_a_message_are_not_cached_and_retire_without_fi
     let ns = create_test_negotiated_settings_internal();
     let mut rec = RecoveryContext::new();
     rec.session_recovery_negotiated = true;
-    rec.client_context = Some(Box::new(ClientContext {
+    rec.client_context = Some(Arc::new(ClientContext {
         connect_retry_count: 1,
         ..Default::default()
     }));

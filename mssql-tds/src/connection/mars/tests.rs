@@ -59,7 +59,7 @@ pub(super) fn recoverable_mars() -> (Arc<MarsConnection>, tokio::io::DuplexStrea
     let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
     let mut rec = RecoveryContext::new();
     rec.session_recovery_negotiated = true;
-    rec.client_context = Some(Box::new(ClientContext {
+    rec.client_context = Some(Arc::new(ClientContext {
         connect_retry_count: 1,
         ..Default::default()
     }));

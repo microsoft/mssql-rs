@@ -1377,7 +1377,7 @@ async fn reconnect_count_is_the_total_number_of_attempts_not_additional_retries(
     };
     let mut client = create_test_client();
     client.recovery_context.session_recovery_negotiated = true;
-    let context = client.recovery_context.client_context.as_mut().unwrap();
+    let context = Arc::make_mut(client.recovery_context.client_context.as_mut().unwrap());
     context
         .prepare_datasource(&format!("tcp:{},{}", address.ip(), address.port()))
         .unwrap();
@@ -1407,7 +1407,7 @@ async fn recovery_without_time_for_the_next_retry_reports_timeout() {
     let mut client = create_test_client();
     client.transport.mark_known_dead();
     client.recovery_context.session_recovery_negotiated = true;
-    let context = client.recovery_context.client_context.as_mut().unwrap();
+    let context = Arc::make_mut(client.recovery_context.client_context.as_mut().unwrap());
     context
         .prepare_datasource(&format!("tcp:{},{}", address.ip(), address.port()))
         .unwrap();
@@ -1438,7 +1438,7 @@ async fn bulk_load_recovery_uses_remaining_lookahead_budget() {
     let mut client = create_test_client();
     client.transport.close_transport().await.unwrap();
     client.recovery_context.session_recovery_negotiated = true;
-    let context = client.recovery_context.client_context.as_mut().unwrap();
+    let context = Arc::make_mut(client.recovery_context.client_context.as_mut().unwrap());
     context
         .prepare_datasource(&format!("tcp:{},{}", address.ip(), address.port()))
         .unwrap();

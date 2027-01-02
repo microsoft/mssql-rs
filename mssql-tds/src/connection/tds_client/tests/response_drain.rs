@@ -360,12 +360,7 @@ async fn streamed_write_chunk_send_failure_aborts_stream() {
     assert!(matches!(end, UsageError(_)));
 
     // A zero login budget proves recovery is reached without opening a socket.
-    client
-        .recovery_context
-        .client_context
-        .as_mut()
-        .unwrap()
-        .connect_timeout = 0;
+    Arc::make_mut(client.recovery_context.client_context.as_mut().unwrap()).connect_timeout = 0;
     let retry = client
         .execute("SELECT 1".to_string(), ())
         .await
