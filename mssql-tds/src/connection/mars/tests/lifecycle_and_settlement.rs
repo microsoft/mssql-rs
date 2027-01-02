@@ -787,6 +787,7 @@ async fn reset_carrier_guard_dispatch_gate_and_settle_carrier_guard() {
         assert!(!mars.reset_pending());
         mars.checkin_client(client);
         drop(op);
+        assert!(!mars.is_dead());
     }
 }
 
@@ -1357,10 +1358,22 @@ async fn try_prepare_reset_and_try_revoke_enforce_pool_isolation_generation_and_
         server.write_all(&pkt).await.unwrap();
         let mut cli_b = send_task.await.unwrap();
         let mut guard_b = op_b.reset_guard;
+        assert!(
+            cli_b.mars_reset_was_acknowledged(),
+            "real-wire ENVCHANGE(18) reply must mark reset acknowledged on carrier client"
+        );
         settle_carrier_guard(&mut cli_b, &mut guard_b);
         mars.checkin_client(cli_b);
         drop(guard_b);
         drop(op_b.token);
+        assert!(
+            !mars.reset_pending(),
+            "acknowledged carrier must clear pending reset"
+        );
+        assert!(
+            !mars.is_dead(),
+            "acknowledged carrier must leave MARS connection live"
+        );
     }
 
     // 2. `try_prepare_reset(false)` then `try_prepare_reset(true)` MUST NOT
@@ -1419,10 +1432,22 @@ async fn try_prepare_reset_and_try_revoke_enforce_pool_isolation_generation_and_
         server.write_all(&pkt).await.unwrap();
         let mut cli = send_task.await.unwrap();
         let mut guard = op.reset_guard;
+        assert!(
+            cli.mars_reset_was_acknowledged(),
+            "real-wire ENVCHANGE(18) reply after try_revoke_if_idle must mark reset acknowledged"
+        );
         settle_carrier_guard(&mut cli, &mut guard);
         mars.checkin_client(cli);
         drop(guard);
         drop(op.token);
+        assert!(
+            !mars.reset_pending(),
+            "acknowledged carrier after try_revoke_if_idle must clear pending reset"
+        );
+        assert!(
+            !mars.is_dead(),
+            "acknowledged carrier after try_revoke_if_idle must leave MARS connection live"
+        );
     }
 
     // 3. Fresh `try_prepare_reset(true)` preserves active txn descriptor while
@@ -2060,6 +2085,153 @@ fn admit_request_rechecks_cancel_and_deadline_after_multiplexer_lock_contention(
                 mars.awaits_recovery() && !mars.is_dead(),
                 "BrokenIdle({allow_recovery}/{bound_kind}): rejected admission must leave BrokenIdle unchanged"
             );
+        }
+    }
+}
+
+/// Regression for both `SmpDriver::drop` dirty-RX latches (`driver.rs`):
+/// tearing down the runtime before the driver publishes MUST latch
+/// `had_truncated_rx_on_failure()` and produce `BrokenUnrecoverable` both when
+/// a partial frame sits in `io.rx` and when `SmpReadCell` is held across drop,
+/// while an empty unheld `io.rx` control still reaches recoverable `BrokenIdle`.
+#[test]
+fn smp_driver_drop_latches_dirty_rx_for_partial_frame_and_held_cell_vs_empty_control() {
+    for mode in ["partial_rx", "held_cell", "clean_empty_control"] {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (mars, mux, server) = rt.block_on(async {
+            let (mars, mut server) = recoverable_mars();
+            let mux = Arc::clone(&mars.multiplexer.lock().unwrap());
+            let net = mars.checkout_session().unwrap();
+            let sid = net.smp_session_for_test().sid();
+            let mut syn = [0u8; SMP_HEADER_SIZE];
+            server.read_exact(&mut syn).await.unwrap();
+            mars.checkin_session(net);
+
+            if mode == "partial_rx" {
+                let mut h = [0u8; SMP_HEADER_SIZE];
+                SmpHeader::data(sid, 16, 1, INITIAL_SMP_WINDOW)
+                    .unwrap()
+                    .encode(&mut h);
+                server.write_all(&h[..8]).await.unwrap();
+                let dl = std::time::Instant::now() + Duration::from_secs(5);
+                while mux.read_cell().unwrap().lock_io().rx().len() < 8 {
+                    assert!(std::time::Instant::now() < dl, "{mode}");
+                    tokio::task::yield_now().await;
+                }
+            }
+
+            // Keep `server` open so the driver has NOT published before drop.
+            assert!(!mars.is_dead() && !mars.awaits_recovery());
+            (mars, mux, server)
+        });
+
+        if mode == "held_cell" {
+            let cell = mux.read_cell().unwrap();
+            let held = cell.try_lock_io().unwrap();
+            drop(rt);
+            drop(held);
+            drop(cell);
+        } else {
+            drop(rt);
+        }
+
+        if mode == "clean_empty_control" {
+            assert!(
+                !mux.had_truncated_rx_on_failure() && mars.awaits_recovery() && !mars.is_dead(),
+                "clean empty-io.rx driver drop must remain recoverable BrokenIdle"
+            );
+        } else {
+            assert!(
+                mux.had_truncated_rx_on_failure() && mars.is_dead() && !mars.awaits_recovery(),
+                "{mode}: driver drop with partial/contended RX must produce BrokenUnrecoverable"
+            );
+        }
+        drop(server);
+    }
+}
+
+/// Regression for `is_clean_physically_dead_without_payload()` across all three
+/// disposal exits (`checkin_session`, `checkin_client`, `drop(client)`):
+/// disposing a clean session after a clean physical EOF (`BrokenIdle`) MUST
+/// preserve `awaits_recovery()` and keep `session_recovery_disabled() == false`,
+/// whereas disposing a dead session that still holds unread payload MUST
+/// invalidate recovery and retire `BrokenIdle` to `BrokenUnrecoverable`.
+#[tokio::test]
+async fn clean_dead_session_disposal_preserves_broken_idle_while_unread_payload_retires() {
+    for exit_kind in ["checkin_session", "checkin_client", "drop_client"] {
+        for with_unread_payload in [false, true] {
+            let (mars, mut server) = recoverable_mars();
+            let mux = Arc::clone(&mars.multiplexer.lock().unwrap());
+
+            let (sid, net_opt, client_opt) = if exit_kind == "checkin_session" {
+                let net = mars.checkout_session().unwrap();
+                let sid = net.smp_session_for_test().sid();
+                (sid, Some(net), None)
+            } else {
+                let client = mars.build_session_client(None).unwrap();
+                let sid = client
+                    .transport
+                    .as_network()
+                    .unwrap()
+                    .smp_session_for_test()
+                    .sid();
+                (sid, None, Some(client))
+            };
+            let mut syn = [0u8; SMP_HEADER_SIZE];
+            server.read_exact(&mut syn).await.unwrap();
+
+            if with_unread_payload {
+                let pkt = tds_tabular_packet(&tds_done_token(0x0000, 0));
+                let mut h = [0u8; SMP_HEADER_SIZE];
+                SmpHeader::data(sid, pkt.len(), 1, INITIAL_SMP_WINDOW)
+                    .unwrap()
+                    .encode(&mut h);
+                server.write_all(&h).await.unwrap();
+                server.write_all(&pkt).await.unwrap();
+                assert!(mux.see_arrived().await);
+            }
+
+            // Clean physical EOF drives the idle connection (`active_requests == 0`,
+            // empty `io.rx`, empty `session_cache`) to `BrokenIdle`.
+            drop(server);
+            driver_ended(&mux).await;
+            assert!(
+                mars.awaits_recovery() && !mars.is_dead() && !mars.session_recovery_disabled(),
+                "{exit_kind} (unread={with_unread_payload}): precondition BrokenIdle"
+            );
+
+            let net_ref = net_opt
+                .as_ref()
+                .or_else(|| client_opt.as_ref().and_then(|c| c.transport.as_network()))
+                .unwrap();
+            assert_eq!(net_ref.smp_settlement(), SmpSettlement::Close);
+            assert_eq!(
+                net_ref.is_clean_physically_dead_without_payload(),
+                !with_unread_payload,
+                "{exit_kind} (unread={with_unread_payload}): clean-dead predicate"
+            );
+
+            match exit_kind {
+                "checkin_session" => mars.checkin_session(net_opt.unwrap()),
+                "checkin_client" => mars.checkin_client(client_opt.unwrap()),
+                "drop_client" => drop(client_opt.unwrap()),
+                _ => unreachable!(),
+            }
+
+            if with_unread_payload {
+                assert!(
+                    mars.is_dead() && !mars.awaits_recovery() && mars.session_recovery_disabled(),
+                    "{exit_kind}: dead session with unread payload must disable recovery and retire BrokenIdle"
+                );
+            } else {
+                assert!(
+                    mars.awaits_recovery() && !mars.is_dead() && !mars.session_recovery_disabled(),
+                    "{exit_kind}: clean dead session disposal must preserve BrokenIdle and recovery"
+                );
+            }
         }
     }
 }
