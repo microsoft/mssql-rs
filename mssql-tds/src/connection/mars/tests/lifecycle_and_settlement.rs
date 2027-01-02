@@ -957,7 +957,13 @@ fn partly_read_child_disposal_survives_concurrent_sibling_rx() {
                             Ok(Ok(Some(buf))) => {
                                 sib_bytes.fetch_add(buf.len(), Ordering::Relaxed);
                             }
-                            Ok(Ok(None)) => break,
+                            Ok(Ok(None)) => {
+                                assert!(
+                                    stop_sib.load(Ordering::Acquire),
+                                    "{exit_kind}: sibling RX hit unexpected EOF before stop"
+                                );
+                                break;
+                            }
                             Ok(Err(e)) => panic!(
                                 "{exit_kind}: sibling RX failed under partly-read child disposal: {e:?}"
                             ),
@@ -973,6 +979,7 @@ fn partly_read_child_disposal_survives_concurrent_sibling_rx() {
                 tokio::task::yield_now().await;
             }
 
+            let sib_before = sib_bytes.load(Ordering::Relaxed);
             const ITERS: usize = 200;
             for i in 0..ITERS {
                 let op = tokio::time::timeout(
@@ -1031,16 +1038,37 @@ fn partly_read_child_disposal_survives_concurrent_sibling_rx() {
             }
             assert!(!mars.is_dead());
             assert!(mars.session_recovery_disabled());
-            assert!(sib_bytes.load(Ordering::Relaxed) > 256 * 1024);
+            assert!(
+                !sib_task.is_finished(),
+                "{exit_kind}: sibling RX task ended during disposal"
+            );
+            assert!(
+                !writer_task.is_finished(),
+                "{exit_kind}: server writer task ended during disposal"
+            );
+            assert!(
+                !reader_task.is_finished(),
+                "{exit_kind}: server reader task ended during disposal"
+            );
+            let sib_after = sib_bytes.load(Ordering::Relaxed);
+            assert!(
+                sib_after > sib_before,
+                "{exit_kind}: sibling made no RX progress during disposal ({sib_after} <= {sib_before})"
+            );
+            assert!(sib_after > 256 * 1024);
 
             stop_sib.store(true, Ordering::Release);
             sib_wndw_notify.notify_one();
             sib_task.abort();
             writer_task.abort();
             reader_task.abort();
-            let _ = sib_task.await;
-            let _ = writer_task.await;
-            let _ = reader_task.await;
+            for task in [sib_task, writer_task, reader_task] {
+                if let Err(e) = task.await
+                    && e.is_panic()
+                {
+                    std::panic::resume_unwind(e.into_panic());
+                }
+            }
             drop(sib_op);
             drop(mars);
             drop(mux);
@@ -1327,7 +1355,7 @@ async fn try_prepare_reset_and_try_revoke_enforce_pool_isolation_generation_and_
         assert_eq!(cli_b.execution_context.get_transaction_descriptor(), 0);
 
         let send_task = tokio::spawn(async move {
-            let _ = cli_b.execute("SELECT 1".to_string(), ()).await;
+            cli_b.execute("SELECT 1".to_string(), ()).await.unwrap();
             cli_b
         });
         let mut syn = [0u8; SMP_HEADER_SIZE];
@@ -1404,7 +1432,7 @@ async fn try_prepare_reset_and_try_revoke_enforce_pool_isolation_generation_and_
         );
         let mut cli = mars.build_admitted_client(&op).unwrap();
         let send_task = tokio::spawn(async move {
-            let _ = cli.execute("SELECT 1".to_string(), ()).await;
+            cli.execute("SELECT 1".to_string(), ()).await.unwrap();
             cli
         });
         let mut syn = [0u8; SMP_HEADER_SIZE];
