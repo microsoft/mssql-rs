@@ -106,6 +106,10 @@ async fn mars_lifecycle_physical_failure_and_w1_4_w1_5_seam() {
         assert!(mars.awaits_recovery());
         assert!(!mars.is_dead());
         assert_eq!(mars.current_generation(), 1);
+        tokio::time::timeout(Duration::from_secs(5), mars.wait_until_idle(None, None))
+            .await
+            .expect("wait_until_idle must return on BrokenIdle")
+            .unwrap();
 
         let seam = mars.admit_request(None, true, None, None).await;
         assert!(
@@ -442,6 +446,10 @@ async fn wait_until_idle_reset_prepare_revoke_and_internal_transaction() {
     assert_eq!(gen_after_reset, gen_after_revoke + 1);
     assert!(mars.reset_pending());
     assert_eq!(mars.current_transaction_descriptor(), 0);
+    tokio::time::timeout(Duration::from_secs(5), mars.wait_until_idle(None, None))
+        .await
+        .expect("wait_until_idle must return on Live with Armed reset and 0 active requests")
+        .unwrap();
 
     // `wait_until_idle` returns `Err(ConnectionClosed)` on `BrokenUnrecoverable`.
     mars.mark_unrecoverable();
