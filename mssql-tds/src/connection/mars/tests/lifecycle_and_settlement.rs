@@ -234,7 +234,7 @@ async fn mars_lifecycle_physical_failure_and_w1_4_w1_5_seam() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn admit_request_until_gates_cancel_deadline_stale_gen_and_idle_catchup() {
     // 1. Concurrent admission + stale generation rejection.
     {
@@ -284,7 +284,7 @@ async fn admit_request_until_gates_cancel_deadline_stale_gen_and_idle_catchup() 
         ));
 
         // Sub-millisecond deadline expiry while parked.
-        let dl = tokio::time::Instant::now() + Duration::from_millis(5);
+        let dl = tokio::time::Instant::now() + Duration::from_micros(500);
         let timed = mars.admit_request_until(None, true, Some(dl), None).await;
         assert!(matches!(timed, Err(Error::TimeoutError(_))));
 
@@ -1454,21 +1454,23 @@ async fn try_prepare_reset_and_try_revoke_enforce_pool_isolation_generation_and_
     }
 }
 
-/// Regressions for Copilot Round-31 High threads:
-/// 1. `thread:5119397804`: outbound write/flush failure while an 8-byte partial
-///    frame sits in `io.rx` MUST latch `had_truncated_rx_on_failure()` in
-///    `SmpDriver::poll_loop` and produce `BrokenUnrecoverable` (never `BrokenIdle`).
-/// 2. `thread:5119397868`: queued `RESETCONNECTION` refused at `SmpDriver::stamp_cmd`
-///    with zero wire bytes (`was_refused_unstamped()`) re-arms `Reset` cleanly
-///    on `ResetCarrierGuard::drop` without killing healthy siblings, while a
+/// Regressions for `CarrierDispatchGate` and dirty-RX failure latching:
+/// 1. Outbound write/flush failure while an 8-byte partial frame sits in
+///    `io.rx` (and a rejected payloadless `ACK` coalesced with `DATA(ERROR 20)`)
+///    latches `had_truncated_rx_on_failure()` in `SmpDriver::poll_loop` and
+///    produces `BrokenUnrecoverable` (never `BrokenIdle`).
+/// 2. Queued `RESETCONNECTION` refused at `SmpDriver::stamp_cmd` with zero
+///    wire bytes (`was_refused_unstamped()`) re-arms `Reset` cleanly on
+///    `ResetCarrierGuard::drop` without killing healthy siblings, while a
 ///    still-`Pending` queued reset remains fail-closed.
-/// 3. `thread:5119397913`: dropping `send(&reset_pkt)` while parked waiting for
-///    SMP send-window credit rolls back `CarrierDispatchGate` via RAII so
-///    dropping `ResetCarrierGuard` re-arms `Reset` cleanly instead of retiring.
-/// 4. `thread:5119397885`: `rearm_withdrawn_reset` on a MARS child never
-///    publishes `reset_withdrawn` ahead of a validated withdrawal drain.
+/// 3. Dropping `send(&reset_pkt)` while parked waiting for SMP send-window
+///    credit rolls back `CarrierDispatchGate` via RAII so dropping
+///    `ResetCarrierGuard` re-arms `Reset` cleanly instead of retiring.
+/// 4. `mux.abort()` with buffered partial `io.rx` or a contended `SmpReadCell`
+///    latches `had_truncated_rx_on_failure()` before `mark_dead` invokes the
+///    physical failure hook, while clean empty-`io.rx` abort stays `BrokenIdle`.
 #[tokio::test]
-async fn reset_gate_refusal_credit_drop_withdrawal_and_write_failure_rx_latch() {
+async fn reset_gate_refusal_credit_drop_and_dirty_rx_failure_latch() {
     // 1. `thread:5119397804`: outbound write error with 8-byte partial frame in
     //    `io.rx` -> `BrokenUnrecoverable` (NOT `BrokenIdle`)!
     {
@@ -1745,9 +1747,9 @@ async fn reset_gate_refusal_credit_drop_withdrawal_and_write_failure_rx_latch() 
         let mut syn = [0u8; SMP_HEADER_SIZE];
         server.read_exact(&mut syn).await.unwrap();
 
-        // Exhaust all 4 packets of initial SMP send credit (`INITIAL_SMP_WINDOW = 4`),
-        // replying with a clean EOM DONE for each so `net` caches cleanly with 0 send credit!
-        let done_pkt = tds_tabular_packet(&tds_done_token(0x0000, 0));
+        // Exhaust all 4 packets of initial SMP send credit (`INITIAL_SMP_WINDOW = 4`)
+        // directly on the raw SMP session so `net` stays clean (`response_owed = false`)
+        // and caches with 0 send credit remaining.
         let mut req_norm = tds_tabular_packet(b"q");
         req_norm[0] = PacketType::SqlBatch as u8;
         let sess = net.smp_session_for_test();
@@ -1757,7 +1759,6 @@ async fn reset_gate_refusal_credit_drop_withdrawal_and_write_failure_rx_latch() 
             assert_eq!(hdr.flags, SmpFlags::Data);
             assert_eq!(hdr.seqnum, seq);
         }
-        let _ = done_pkt;
         assert!(net.is_smp_clean());
         mars.checkin_session(net);
 
@@ -1851,22 +1852,34 @@ async fn reset_gate_refusal_credit_drop_withdrawal_and_write_failure_rx_latch() 
         }
         drop(server);
     }
+}
 
-    // 5. `thread:5119588692`: contention on `mars.multiplexer` while
-    //    `active_requests > 0` MUST recheck cancellation and absolute deadline
-    //    after acquiring `multiplexer` without incrementing `active_requests`!
+/// Deterministic contention test (paused clock): while `active_requests > 0`
+/// and another caller holds `mars.multiplexer`, `admit_request_until` MUST
+/// recheck both cancellation and the absolute deadline after acquiring
+/// `mars.multiplexer` without incrementing `active_requests`.
+#[test]
+fn admit_request_rechecks_cancel_and_deadline_after_multiplexer_lock_contention() {
     for bound_kind in ["cancel", "deadline"] {
-        let (_mux, mars, _server) = make_mars();
-        let active_op = mars.admit_request(None, true, None, None).await.unwrap();
-        assert_eq!(mars.active_request_count(), 1);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let (_mux, mars, _server, active_op, deadline) = rt.block_on(async {
+            let (mux, mars, server) = make_mars();
+            let active_op = mars.admit_request(None, true, None, None).await.unwrap();
+            assert_eq!(mars.active_request_count(), 1);
+            let deadline = (bound_kind == "deadline")
+                .then(|| tokio::time::Instant::now() + Duration::from_millis(20));
+            (mux, mars, server, active_op, deadline)
+        });
 
         let mux_guard = mars.multiplexer.lock().unwrap();
         let cancel = CancelHandle::new();
         let child_cancel = cancel.child_handle();
         let mars_w = Arc::clone(&mars);
-        let handle = tokio::runtime::Handle::current();
-        let deadline = (bound_kind == "deadline")
-            .then(|| tokio::time::Instant::now() + Duration::from_millis(20));
+        let handle = rt.handle().clone();
         let worker = std::thread::spawn(move || {
             handle.block_on(async {
                 mars_w
@@ -1880,8 +1893,8 @@ async fn reset_gate_refusal_credit_drop_withdrawal_and_write_failure_rx_latch() 
             })
         });
 
-        // Wait deterministically until `worker` has acquired `lifecycle` and is
-        // parked on `mars.multiplexer.lock()`!
+        // Wait deterministically until `worker` has passed the pre-lock check,
+        // acquired `lifecycle`, and parked on `mars.multiplexer.lock()`.
         let dl = std::time::Instant::now() + Duration::from_secs(5);
         while !mars.lifecycle.is_locked_for_test() {
             assert!(std::time::Instant::now() < dl, "{bound_kind}");
@@ -1890,7 +1903,7 @@ async fn reset_gate_refusal_credit_drop_withdrawal_and_write_failure_rx_latch() 
         if bound_kind == "cancel" {
             cancel.cancel();
         } else {
-            std::thread::sleep(Duration::from_millis(40));
+            rt.block_on(tokio::time::advance(Duration::from_millis(25)));
         }
         drop(mux_guard);
 
@@ -1911,6 +1924,8 @@ async fn reset_gate_refusal_credit_drop_withdrawal_and_write_failure_rx_latch() 
             1,
             "{bound_kind}: rejected admission must not increment active_requests"
         );
-        drop(active_op);
+        rt.block_on(async {
+            drop(active_op);
+        });
     }
 }

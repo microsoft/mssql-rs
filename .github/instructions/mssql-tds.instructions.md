@@ -389,16 +389,19 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   asserting timeout with zero post-expiry polls of the inner future, falsified by removing the
   per-poll clock check.
 - Keep MARS session disposal single-owner and free of hot-path `SmpReadCell` contention: never
-  lock `SmpReadCell` or retire the shared connection on `SmpSettlement::Discard` / non-active
-  `Close` when a sibling may be reading concurrently, and record sticky dirty-RX evidence before
-  returning `Err` on rejected nonempty `[MC-SMP]` `DATA` frames (driver and inline paths) so
-  advancing `io.rx` never lets an idle connection enter `BrokenIdle` after discarding uninspected
-  payload. *Audit question:* can disposing a partly read child kill a healthy MARS connection while
-  a sibling streams data, or can rejecting a nonempty `DATA` frame leave `io.rx` and `recv_queue`
-  empty and enter `BrokenIdle`? *Required test shape:* a real multi-threaded concurrent-sibling-RX
-  stress test (zero hooks/locks) across `drop(client)`, `checkin_client`, and `checkin_session`,
-  plus rejected nonempty `DATA` (`SEQNUM`, unknown `SID`, regressed `WNDW`, post-`FIN`) vs clean
-  EOF / payloadless `ACK` controls on driver and inline paths.
+  wait on `SmpReadCell` during `SmpSettlement::Discard` / non-active `Close` disposal while
+  siblings may read concurrently, retire on `Discard` only when an active transaction is open or
+  the connection is `BrokenIdle` (otherwise invalidate shared state and drop the session), exit
+  admitted operations in strict order (`settle_carrier_guard` → dispose client → drop
+  `AdmittedMarsOp`), and record sticky dirty-RX evidence before returning `Err` on rejected
+  nonempty `[MC-SMP]` `DATA` frames (driver and inline paths) so advancing `io.rx` never lets an
+  idle connection enter `BrokenIdle` after discarding uninspected payload. *Audit question:* can
+  disposing a partly read child kill a healthy MARS connection while a sibling streams data, or
+  can rejecting a nonempty `DATA` frame leave `io.rx` and `recv_queue` empty and enter
+  `BrokenIdle`? *Required test shape:* a real multi-threaded concurrent-sibling-RX stress test
+  (zero hooks/locks) across `drop(client)`, `checkin_client`, and `checkin_session`, plus
+  rejected nonempty `DATA` (`SEQNUM`, unknown `SID`, regressed `WNDW`, post-`FIN`) vs clean EOF /
+  payloadless `ACK` controls on driver and inline paths.
 
 ## Testing & Validation
 

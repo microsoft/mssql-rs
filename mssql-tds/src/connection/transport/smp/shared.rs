@@ -368,8 +368,7 @@ impl CarrierDispatchGate {
             .is_ok()
     }
 
-    /// Marks the carrier released after a validated withdrawal or confirmed
-    /// zero-byte stamp refusal.
+    /// Marks the carrier released after a confirmed zero-byte stamp refusal.
     pub(crate) fn force_released(&self) {
         self.state.store(CARRIER_RELEASED, Ordering::Release);
     }

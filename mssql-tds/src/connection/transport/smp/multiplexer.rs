@@ -344,7 +344,7 @@ impl SmpMultiplexer {
     /// Inspects `SmpReadCell` *before* invoking `mark_dead` (which runs the
     /// one-shot physical failure hook) so any partial frame buffered in `io.rx`
     /// or held in-flight read latches `truncated_rx_on_failure` ahead of
-    /// `BrokenIdle` eligibility evaluation (`thread:5119588654`).
+    /// `BrokenIdle` eligibility evaluation.
     pub(crate) fn abort(&self) {
         if let Some(cell) = self.io.upgrade() {
             match cell.try_lock_io() {

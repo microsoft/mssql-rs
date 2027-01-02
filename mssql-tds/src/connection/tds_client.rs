@@ -727,9 +727,9 @@ impl MarsClientState {
         } = self;
         *is_child_session = true;
         *request_interval = None;
-        // Clear sync tag on cache check-in (`thread:5119397952`) so next
-        // checkout re-syncs `shared_env` even if this request mutated local
-        // `negotiated_settings` without bumping `shared_env`.
+        // Clear sync tag on cache check-in so next checkout re-syncs
+        // `shared_env` even if this request mutated local `negotiated_settings`
+        // without bumping `shared_env`.
         *synced_env_version = None;
         *reset_acked = false;
         *disposed = false;

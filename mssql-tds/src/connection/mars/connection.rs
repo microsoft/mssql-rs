@@ -988,11 +988,10 @@ impl MarsConnection {
                         reset,
                     } => {
                         Self::check_generation(caller_generation, *generation)?;
-                        Self::check_bounds(deadline, cancel_handle, WHAT)?;
                         let mux = Arc::clone(&lock_unpoisoned(&self.multiplexer));
-                        // Recheck bounds after the blocking `multiplexer` lock
-                        // (`thread:5119588692`) so cancellation or expiry during
-                        // contention never admits on the `active_requests != 0` path.
+                        // Recheck bounds after the blocking `multiplexer` lock so
+                        // cancellation or expiry during contention never admits
+                        // on the `active_requests != 0` path.
                         Self::check_bounds(deadline, cancel_handle, WHAT)?;
                         if mux.is_dead() {
                             Step::WaitFailure(mux)

@@ -375,9 +375,9 @@ impl Drop for ResetCarrierGuard {
         if self.gate.try_seal_released() {
             self.rearm_or_retire();
         } else if self.gate.was_refused_unstamped() {
-            // Confirmed zero-byte refusal at `SmpDriver::stamp_cmd` or peer FIN
-            // (`thread:5119397868`): safe to re-arm while keeping `Pending` and
-            // stamped-without-ACK strictly fail-closed.
+            // Confirmed zero-byte refusal at `SmpDriver::stamp_cmd` or peer FIN:
+            // safe to re-arm while keeping `Pending` and stamped-without-ACK
+            // strictly fail-closed.
             self.gate.force_released();
             self.rearm_or_retire();
         } else {
@@ -403,6 +403,9 @@ pub(super) fn settle_carrier_guard(client: &mut TdsClient, guard: &mut Option<Re
 ///
 /// Field order is load-bearing: `reset_guard` drops before `token` so an
 /// unacknowledged carrier settles while `active_requests` is still nonzero.
+/// Callers finishing an operation must exit in order: settle `reset_guard`
+/// (`settle_carrier_guard`), dispose the session client (`checkin_client` or
+/// `drop(client)`), and finally drop `AdmittedMarsOp`.
 #[allow(dead_code)]
 #[derive(Debug)]
 pub(crate) struct AdmittedMarsOp {
