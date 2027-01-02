@@ -407,8 +407,41 @@ async fn wait_until_idle_reset_prepare_revoke_and_internal_transaction() {
         mars.claim_internal_transaction(1),
         Err(Error::UsageError(_))
     ));
+    let _ = mars.txn_state.lock().unwrap().apply_envchange(
+        EnvChangeTokenSubType::BeginTransaction,
+        0,
+        0xCAFE_BEEF,
+        true,
+    );
+    let gen_before_lease = mars.current_generation();
     let idle_owner = mars.claim_internal_transaction(0).unwrap();
+    // While the internal transaction lease is held (even with `active_requests == 0`),
+    // both `try_revoke_if_idle` and `try_prepare_reset` MUST reject without advancing
+    // generation, arming reset, or clearing transaction state.
+    assert!(matches!(
+        mars.try_revoke_if_idle(),
+        Err(Error::UsageError(_))
+    ));
+    assert!(matches!(
+        mars.try_prepare_reset(false),
+        Err(Error::UsageError(_))
+    ));
+    assert!(matches!(
+        mars.try_prepare_reset(true),
+        Err(Error::UsageError(_))
+    ));
+    assert_eq!(mars.current_generation(), gen_before_lease);
+    assert!(!mars.reset_pending());
+    assert_eq!(mars.current_transaction_descriptor(), 0xCAFE_BEEF);
+
     drop(idle_owner);
+    // Once the lease is released, both pool transitions succeed cleanly.
+    let gen_after_revoke = mars.try_revoke_if_idle().unwrap();
+    assert_eq!(gen_after_revoke, gen_before_lease + 1);
+    let gen_after_reset = mars.try_prepare_reset(false).unwrap();
+    assert_eq!(gen_after_reset, gen_after_revoke + 1);
+    assert!(mars.reset_pending());
+    assert_eq!(mars.current_transaction_descriptor(), 0);
 
     // `wait_until_idle` returns `Err(ConnectionClosed)` on `BrokenUnrecoverable`.
     mars.mark_unrecoverable();
@@ -1927,5 +1960,78 @@ fn admit_request_rechecks_cancel_and_deadline_after_multiplexer_lock_contention(
         rt.block_on(async {
             drop(active_op);
         });
+    }
+
+    // `BrokenIdle` contention: recheck bounds after acquiring `mars.multiplexer`
+    // before mutating `BrokenIdle` to `BrokenUnrecoverable` (`allow_recovery = false`)
+    // or returning the W1-5 recovery error (`allow_recovery = true`).
+    for allow_recovery in [false, true] {
+        for bound_kind in ["cancel", "deadline"] {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            let (mars, deadline) = rt.block_on(async {
+                let (mars, server) = recoverable_mars();
+                let mux = Arc::clone(&mars.multiplexer.lock().unwrap());
+                drop(server);
+                driver_ended(&mux).await;
+                assert!(mars.awaits_recovery() && !mars.is_dead());
+                let deadline = (bound_kind == "deadline")
+                    .then(|| tokio::time::Instant::now() + Duration::from_millis(20));
+                (mars, deadline)
+            });
+
+            let mux_guard = mars.multiplexer.lock().unwrap();
+            let cancel = CancelHandle::new();
+            let child_cancel = cancel.child_handle();
+            let mars_w = Arc::clone(&mars);
+            let handle = rt.handle().clone();
+            let worker = std::thread::spawn(move || {
+                handle.block_on(async {
+                    mars_w
+                        .admit_request_until(
+                            None,
+                            allow_recovery,
+                            deadline,
+                            (bound_kind == "cancel").then_some(&child_cancel),
+                        )
+                        .await
+                })
+            });
+
+            let dl = std::time::Instant::now() + Duration::from_secs(5);
+            while !mars.lifecycle.is_locked_for_test() {
+                assert!(
+                    std::time::Instant::now() < dl,
+                    "BrokenIdle({allow_recovery}/{bound_kind})"
+                );
+                std::thread::yield_now();
+            }
+            if bound_kind == "cancel" {
+                cancel.cancel();
+            } else {
+                rt.block_on(tokio::time::advance(Duration::from_millis(25)));
+            }
+            drop(mux_guard);
+
+            let res = worker.join().unwrap();
+            if bound_kind == "cancel" {
+                assert!(
+                    matches!(res, Err(Error::OperationCancelledError(_))),
+                    "BrokenIdle({allow_recovery}): cancel during multiplexer contention must fail cancelled, got {res:?}"
+                );
+            } else {
+                assert!(
+                    matches!(res, Err(Error::TimeoutError(_))),
+                    "BrokenIdle({allow_recovery}): deadline expiry during multiplexer contention must time out, got {res:?}"
+                );
+            }
+            assert!(
+                mars.awaits_recovery() && !mars.is_dead(),
+                "BrokenIdle({allow_recovery}/{bound_kind}): rejected admission must leave BrokenIdle unchanged"
+            );
+        }
     }
 }

@@ -354,9 +354,10 @@ impl MarsConnection {
         )
     }
 
-    /// Atomically verifies quiescence (`active_requests == 0` and no reset in
-    /// flight), then bumps `generation` to revoke all idle stale request
-    /// handles while preserving any already-armed reset (`ResetPhase::Armed`).
+    /// Atomically verifies quiescence (`active_requests == 0`, no reset in
+    /// flight, and no active internal transaction lease), then bumps
+    /// `generation` to revoke all idle stale request handles while preserving
+    /// any already-armed reset (`ResetPhase::Armed`).
     pub(crate) fn try_revoke_if_idle(&self) -> TdsResult<u64> {
         let mut lc = self.lifecycle.lock();
         match &mut *lc {
@@ -377,6 +378,12 @@ impl MarsConnection {
                             .to_string(),
                     ));
                 }
+                if lock_unpoisoned(&self.internal_txn).upgrade().is_some() {
+                    return Err(Error::UsageError(
+                        "Cannot recycle/revoke MARS connection while an internal transaction is active"
+                            .to_string(),
+                    ));
+                }
                 *generation = generation.wrapping_add(1).max(1);
                 Ok(*generation)
             }
@@ -393,8 +400,9 @@ impl MarsConnection {
         }
     }
 
-    /// Atomically verifies quiescence (`active_requests == 0`), bumps
-    /// `generation` to revoke prior handles, arms `RESETCONNECTION` (or
+    /// Atomically verifies quiescence (`active_requests == 0`, no reset in
+    /// flight, and no active internal transaction lease), bumps `generation`
+    /// to revoke prior handles, arms `RESETCONNECTION` (or
     /// `RESETCONNECTIONSKIPTRAN` without downgrading an already-armed full
     /// `Reset`), and clears `txn_state` (full reset only), `shared_recovery`
     /// session-state deltas, `shared_prepared`, and `shared_env` under
@@ -423,6 +431,12 @@ impl MarsConnection {
                 if matches!(reset, ResetPhase::InFlight(_)) {
                     return Err(Error::UsageError(
                         "Cannot prepare RESETCONNECTION while another reset is in flight"
+                            .to_string(),
+                    ));
+                }
+                if lock_unpoisoned(&self.internal_txn).upgrade().is_some() {
+                    return Err(Error::UsageError(
+                        "Cannot prepare RESETCONNECTION while an internal transaction is active"
                             .to_string(),
                     ));
                 }
@@ -902,11 +916,7 @@ impl MarsConnection {
     ) -> TdsResult<Box<TdsClient>> {
         let mut client = self.build_session_client(Some(admitted.token.interval()))?;
         if let Some(guard) = admitted.reset_guard.as_ref() {
-            client.arm_mars_reset_carrier(
-                guard.mode(),
-                guard.dispatch_gate(),
-                guard.dispatched_hook(),
-            );
+            client.arm_mars_reset_carrier(guard.mode(), guard.dispatch_gate());
         }
         Ok(client)
     }
@@ -1022,11 +1032,14 @@ impl MarsConnection {
                     }
                     ConnectionLifecycleState::BrokenIdle { generation } => {
                         Self::check_generation(caller_generation, *generation)?;
+                        let mux = Arc::clone(&lock_unpoisoned(&self.multiplexer));
+                        // Recheck bounds after the blocking `multiplexer` lock so
+                        // cancellation or expiry during contention neither mutates
+                        // `BrokenIdle` into `BrokenUnrecoverable` nor returns a
+                        // recovery error.
                         Self::check_bounds(deadline, cancel_handle, WHAT)?;
-                        let mux = lock_unpoisoned(&self.multiplexer);
                         if !allow_recovery || mux.is_retired() || mux.had_truncated_rx_on_failure()
                         {
-                            drop(mux);
                             lc.publish_unrecoverable();
                             drop(lc);
                             self.reset_notify.notify_waiters();

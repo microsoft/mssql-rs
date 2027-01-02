@@ -316,13 +316,6 @@ impl ResetCarrierGuard {
         Arc::clone(&self.gate)
     }
 
-    pub(crate) fn dispatched_hook(&self) -> Arc<dyn Fn() + Send + Sync> {
-        let gate = Arc::clone(&self.gate);
-        Arc::new(move || {
-            let _ = gate.try_claim_dispatch();
-        })
-    }
-
     pub(crate) fn mark_acknowledged(&mut self) {
         if self.acknowledged {
             return;

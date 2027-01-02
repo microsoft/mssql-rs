@@ -1276,13 +1276,11 @@ impl TdsClient {
         &mut self,
         mode: ResetConnectionMode,
         gate: Arc<crate::connection::transport::smp::shared::CarrierDispatchGate>,
-        dispatched_hook: Arc<dyn Fn() + Send + Sync>,
     ) {
         self.reset_state = ResetAckState::Armed(mode);
         self.transport.as_writer().set_reset_mode(mode);
         if let Some(net) = self.transport.as_network_mut() {
             net.set_reset_dispatch_gate(Some(gate));
-            net.set_on_reset_enqueued(Some(dispatched_hook));
         }
     }
 
