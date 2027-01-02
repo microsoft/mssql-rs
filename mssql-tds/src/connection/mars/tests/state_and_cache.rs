@@ -2095,6 +2095,8 @@ async fn a_grown_session_displaces_the_oldest_entry_of_a_full_cache() {
 
     let fin = next_fin_or_data(&mut server).await;
     assert_eq!((fin.flags, fin.sid), (SmpFlags::Fin, oldest));
+    assert!(!mars.with_env(SharedEnvState::is_uncertain));
+    assert!(!mars.session_recovery_disabled());
     assert_eq!(
         (mars.cached_session_count(), mux.growth_pool_available()),
         (DEFAULT_MARS_SESSION_CACHE_CAPACITY, 768)

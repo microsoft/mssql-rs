@@ -236,9 +236,51 @@ async fn mars_lifecycle_physical_failure_and_w1_4_w1_5_seam() {
         driver_ended(&mux).await;
         assert!(mars.is_dead());
     }
+
+    // 4. Admission never proceeds on a dead multiplexer or a `BrokenUnrecoverable` connection.
+    {
+        let (mux, mars, _server) = make_mars();
+        let _held = mars.admit_request(None, true, None, None).await.unwrap();
+        mux.request_retire();
+        let racing = tokio::time::timeout(
+            Duration::from_secs(5),
+            mars.admit_request(None, true, None, None),
+        )
+        .await
+        .expect("admission must wait for the published failure");
+        assert!(
+            matches!(racing, Err(Error::ConnectionClosed(_))),
+            "{racing:?}"
+        );
+        assert!(mars.is_dead());
+        let closed = tokio::time::timeout(
+            Duration::from_secs(5),
+            mars.admit_request(None, true, None, None),
+        )
+        .await
+        .expect("admission must not park on BrokenUnrecoverable");
+        assert!(
+            matches!(closed, Err(Error::ConnectionClosed(_))),
+            "{closed:?}"
+        );
+    }
+
+    // 5. Physical failure reported as retired while already `BrokenIdle` promotes to `BrokenUnrecoverable`.
+    {
+        let (mars, server) = recoverable_mars();
+        drop(server);
+        let mux = Arc::clone(&mars.multiplexer.lock().unwrap());
+        driver_ended(&mux).await;
+        assert!(mars.awaits_recovery());
+        mars.on_physical_transport_failure(&|| true);
+        assert!(mars.is_dead() && !mars.awaits_recovery());
+    }
 }
 
 #[tokio::test(start_paused = true)]
+// `SmpDriver` acquires `read_cell` via non-blocking `try_lock`, so holding it
+// across awaits on a `current_thread` test runtime cannot deadlock.
+#[allow(clippy::await_holding_lock)]
 async fn admit_request_until_gates_cancel_deadline_stale_gen_and_idle_catchup() {
     // 1. Concurrent admission + stale generation rejection.
     {
@@ -294,7 +336,7 @@ async fn admit_request_until_gates_cancel_deadline_stale_gen_and_idle_catchup() 
         assert!(
             tokio::time::Instant::now() >= dl
                 && tokio::time::Instant::now() <= dl + Duration::from_millis(1),
-            "inner deadline must fire within one timer tick of `dl`"
+            "admission deadline must fire within one timer tick of `dl`"
         );
 
         // Parked sibling wakes cleanly once carrier acknowledges reset.
@@ -317,7 +359,8 @@ async fn admit_request_until_gates_cancel_deadline_stale_gen_and_idle_catchup() 
         drop(carrier);
     }
 
-    // 3. Idle `ReuseProbe::Busy` routes through `Step::CatchUp` and preserves
+    // 3. Idle `ReuseProbe::Busy` routes through `Step::CatchUp`: enforces
+    //    deadline (`<= dl + 1ms`) and cancellation while parked, then preserves
     //    `BrokenIdle` on closed peer without incrementing `active_requests`.
     {
         let (mars, server) = recoverable_mars();
@@ -325,6 +368,47 @@ async fn admit_request_until_gates_cancel_deadline_stale_gen_and_idle_catchup() 
         let cell = mux.read_cell().unwrap();
         let held = cell.try_lock_io().unwrap();
         drop(server);
+
+        // Sub-millisecond deadline while parked in `Step::CatchUp`.
+        let dl = tokio::time::Instant::now() + Duration::from_micros(500);
+        let timed = tokio::time::timeout(
+            Duration::from_secs(5),
+            mars.admit_request_until(None, true, Some(dl), None),
+        )
+        .await
+        .expect("catch-up deadline must fire");
+        assert!(
+            matches!(&timed, Err(Error::TimeoutError(TimeoutErrorType::String(m))) if m.contains("reading what arrived")),
+            "{timed:?}"
+        );
+        assert!(
+            tokio::time::Instant::now() >= dl
+                && tokio::time::Instant::now() <= dl + Duration::from_millis(1),
+            "catch-up deadline must fire within one timer tick of `dl`"
+        );
+
+        // Cancellation while parked in `Step::CatchUp`.
+        let cancel = CancelHandle::new();
+        let child_cancel = cancel.child_handle();
+        let mars_c = Arc::clone(&mars);
+        let cancel_task = tokio::spawn(async move {
+            mars_c
+                .admit_request_until(None, true, None, Some(&child_cancel))
+                .await
+        });
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!cancel_task.is_finished());
+        cancel.cancel();
+        let cancelled = tokio::time::timeout(Duration::from_secs(5), cancel_task)
+            .await
+            .expect("catch-up cancel must wake")
+            .unwrap();
+        assert!(
+            matches!(&cancelled, Err(Error::OperationCancelledError(m)) if m.contains("reading what arrived")),
+            "{cancelled:?}"
+        );
 
         let admit = mars.admit_request_until(None, true, None, None);
         tokio::pin!(admit);
@@ -336,6 +420,96 @@ async fn admit_request_until_gates_cancel_deadline_stale_gen_and_idle_catchup() 
         let res = admit.await;
         assert!(matches!(&res, Err(Error::SessionNotRecoverable(m)) if m.contains("W1-5")));
         assert!(mars.awaits_recovery());
+    }
+
+    // 4. Unpublished multiplexer retirement (`mux.is_dead()` while `Live`):
+    //    `admit_request_until` enters `Step::WaitFailure` and enforces deadline
+    //    (`<= dl + 1ms`) and cancellation, rejects `checkout_session` /
+    //    `try_prepare_reset`, wakes with `ConnectionClosed` once published, and
+    //    subsequent admission on `BrokenUnrecoverable` returns `ConnectionClosed`.
+    {
+        let (mux, mars, _server) = make_mars();
+        let cell = mux.read_cell().unwrap();
+        let held_io = cell.try_lock_io().unwrap();
+        mux.request_retire();
+        assert!(mux.is_dead() && !mars.is_dead());
+
+        // `try_prepare_reset` and `checkout_session` reject a dead multiplexer while `Live`.
+        assert!(matches!(
+            mars.try_prepare_reset(false),
+            Err(Error::ConnectionClosed(_))
+        ));
+        assert!(matches!(
+            mars.checkout_session(),
+            Err(Error::ConnectionClosed(_))
+        ));
+
+        // Sub-millisecond deadline while parked in `Step::WaitFailure`.
+        let dl = tokio::time::Instant::now() + Duration::from_micros(500);
+        let timed = tokio::time::timeout(
+            Duration::from_secs(5),
+            mars.admit_request_until(None, true, Some(dl), None),
+        )
+        .await
+        .expect("unpublished-failure deadline must fire");
+        assert!(
+            matches!(&timed, Err(Error::TimeoutError(TimeoutErrorType::String(m))) if m.contains("awaiting the MARS connection failure")),
+            "{timed:?}"
+        );
+        assert!(
+            tokio::time::Instant::now() >= dl
+                && tokio::time::Instant::now() <= dl + Duration::from_millis(1),
+            "unpublished-failure deadline must fire within one timer tick of `dl`"
+        );
+
+        // Cancellation while parked in `Step::WaitFailure`.
+        let cancel = CancelHandle::new();
+        let child_cancel = cancel.child_handle();
+        let mars_c = Arc::clone(&mars);
+        let cancel_task = tokio::spawn(async move {
+            mars_c
+                .admit_request_until(None, true, None, Some(&child_cancel))
+                .await
+        });
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!cancel_task.is_finished());
+        cancel.cancel();
+        let cancelled = tokio::time::timeout(Duration::from_secs(5), cancel_task)
+            .await
+            .expect("unpublished-failure cancel must wake")
+            .unwrap();
+        assert!(
+            matches!(&cancelled, Err(Error::OperationCancelledError(m)) if m.contains("awaiting the MARS connection failure")),
+            "{cancelled:?}"
+        );
+
+        // Parked waiter wakes with `ConnectionClosed` once driver publishes failure.
+        let mars_w = Arc::clone(&mars);
+        let waiter =
+            tokio::spawn(async move { mars_w.admit_request(None, true, None, None).await });
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!waiter.is_finished());
+        drop(held_io);
+        mux.request_retire();
+        let published = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("published failure must wake waiter")
+            .unwrap();
+        assert!(matches!(published, Err(Error::ConnectionClosed(_))));
+        assert!(mars.is_dead());
+
+        // Subsequent admission on `BrokenUnrecoverable` returns `ConnectionClosed` immediately.
+        let closed = tokio::time::timeout(
+            Duration::from_secs(5),
+            mars.admit_request(None, true, None, None),
+        )
+        .await
+        .expect("admission must not park on BrokenUnrecoverable");
+        assert!(matches!(closed, Err(Error::ConnectionClosed(_))));
     }
 }
 
@@ -456,12 +630,29 @@ async fn wait_until_idle_reset_prepare_revoke_and_internal_transaction() {
         .expect("wait_until_idle must return on Live with Armed reset and 0 active requests")
         .unwrap();
 
-    // `wait_until_idle` returns `Err(ConnectionClosed)` on `BrokenUnrecoverable`.
+    // `wait_until_idle` and lifecycle mutators reject `BrokenUnrecoverable`.
     mars.mark_unrecoverable();
+    assert_eq!(mars.active_request_count(), 0);
     assert!(matches!(
         tokio::time::timeout(Duration::from_secs(5), mars.wait_until_idle(None, None))
             .await
             .expect("wait_until_idle must return on BrokenUnrecoverable"),
+        Err(Error::ConnectionClosed(_))
+    ));
+    assert!(matches!(
+        mars.claim_internal_transaction(0),
+        Err(Error::ConnectionClosed(_))
+    ));
+    assert!(matches!(
+        mars.try_revoke_if_idle(),
+        Err(Error::ConnectionClosed(_))
+    ));
+    assert!(matches!(
+        mars.try_prepare_reset(false),
+        Err(Error::ConnectionClosed(_))
+    ));
+    assert!(matches!(
+        mars.checkout_session(),
         Err(Error::ConnectionClosed(_))
     ));
 }
@@ -476,6 +667,9 @@ async fn wait_until_idle_reset_prepare_revoke_and_internal_transaction() {
 /// 4. Dropping an unsent `ResetCarrierGuard` re-arms `Armed` and wakes a parked
 ///    `wait_until_idle` with `Ok(())` via `reset_notify`.
 #[tokio::test(start_paused = true)]
+// `SmpDriver` acquires `read_cell` via non-blocking `try_lock`, so holding it
+// across awaits on a `current_thread` test runtime cannot deadlock.
+#[allow(clippy::await_holding_lock)]
 async fn wait_until_idle_inflight_reset_bounds_and_wakeups() {
     // 1. Idle connection rejects expired deadline & cancelled handle at entry.
     {
@@ -505,6 +699,17 @@ async fn wait_until_idle_inflight_reset_bounds_and_wakeups() {
         drop(token);
         assert_eq!(mars.active_request_count(), 0);
         let mut guard = reset_guard.unwrap();
+
+        // While `ResetPhase::InFlight` (even with 0 active requests), revoke and
+        // prepare-reset must both reject with `UsageError`.
+        assert!(matches!(
+            mars.try_revoke_if_idle(),
+            Err(Error::UsageError(_))
+        ));
+        assert!(matches!(
+            mars.try_prepare_reset(false),
+            Err(Error::UsageError(_))
+        ));
 
         // Sub-millisecond deadline while parked on InFlight reset.
         let dl = tokio::time::Instant::now() + Duration::from_micros(500);
@@ -612,6 +817,42 @@ async fn wait_until_idle_inflight_reset_bounds_and_wakeups() {
             mars.reset_pending(),
             "unsent carrier drop must re-arm reset"
         );
+    }
+
+    // 5. Dropping an unsent `ResetCarrierGuard` while `mux.is_dead()` retires
+    //    `MarsConnection`, clears the session cache, and wakes a parked `wait_until_idle`
+    //    with `ConnectionClosed`.
+    {
+        let (mux, mars, _server) = make_mars();
+        mars.try_prepare_reset(false).unwrap();
+        let op = mars.admit_request(None, true, None, None).await.unwrap();
+        let AdmittedMarsOp {
+            reset_guard, token, ..
+        } = op;
+        drop(token);
+        let guard = reset_guard.unwrap();
+
+        let cell = mux.read_cell().unwrap();
+        let held_io = cell.try_lock_io().unwrap();
+        mux.request_retire();
+        assert!(mux.is_dead() && !mars.is_dead());
+
+        let mars_w = Arc::clone(&mars);
+        let retire_waiter = tokio::spawn(async move { mars_w.wait_until_idle(None, None).await });
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!retire_waiter.is_finished());
+        drop(guard);
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), retire_waiter)
+                .await
+                .expect("unsent carrier drop on dead mux must wake wait_until_idle")
+                .unwrap(),
+            Err(Error::ConnectionClosed(_))
+        ));
+        assert!(mars.is_dead());
+        drop(held_io);
     }
 }
 

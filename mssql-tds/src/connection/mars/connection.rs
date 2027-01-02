@@ -596,7 +596,7 @@ impl MarsConnection {
         }
     }
 
-    // Runs under the caller's single lifecycle lock; atomic retirement is structural (no lock-counter hook).
+    // Runs under the caller's single lifecycle lock; atomic retirement is structural (no test checks lock counts).
     fn invalidate_skipped_response_locked(
         &self,
         lc: &mut LifecycleGuard<'_>,
@@ -1018,6 +1018,7 @@ impl MarsConnection {
                             match mux.probe_arrived() {
                                 ReuseProbe::Clean => {
                                     Self::check_bounds(deadline, cancel_handle, WHAT)?;
+                                    // Defensive recheck if the multiplexer dies right after ReuseProbe::Clean (no pause hook isolates it).
                                     if mux.is_dead() {
                                         Step::WaitFailure(mux)
                                     } else {
