@@ -392,9 +392,10 @@ async fn bounded_wait_enforces_bias_cancellation_deadline_and_completion() {
     sender.await.unwrap();
 
     // Pending future times out once the deadline elapses.
+    let dl = tokio::time::Instant::now() + Duration::from_millis(100);
     let err = bounded_wait(
         std::future::pending::<()>(),
-        Some(tokio::time::Instant::now() + Duration::from_millis(100)),
+        Some(dl),
         None,
         "pending timeout",
     )
@@ -404,6 +405,11 @@ async fn bounded_wait_enforces_bias_cancellation_deadline_and_completion() {
         &err,
         Error::TimeoutError(TimeoutErrorType::String(msg)) if msg == "Timed out pending timeout"
     ));
+    assert!(
+        tokio::time::Instant::now() >= dl
+            && tokio::time::Instant::now() <= dl + Duration::from_millis(1),
+        "pending timeout must fire within one timer tick of `dl`"
+    );
 
     // Pending future stops when cancelled mid-wait.
     let cancel = CancelHandle::new();

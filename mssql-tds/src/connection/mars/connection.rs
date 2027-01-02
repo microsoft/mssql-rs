@@ -537,6 +537,7 @@ impl MarsConnection {
             settled.as_mut().enable();
             let state = {
                 let lc = self.lifecycle.lock();
+                // Defensive recheck after mutex wait; pinned as a pair with the entry check (no pause hook isolates it).
                 Self::check_bounds(deadline, cancel, WHAT)?;
                 *lc
             };
@@ -595,6 +596,7 @@ impl MarsConnection {
         }
     }
 
+    // Runs under the caller's single lifecycle lock; atomic retirement is structural (no lock-counter hook).
     fn invalidate_skipped_response_locked(
         &self,
         lc: &mut LifecycleGuard<'_>,

@@ -642,6 +642,7 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   falsified branches and render earlier coverage claims stale. *Audit question:* for every
   deleted or consolidated test, does a surviving test still fail when each guard the removed test
   pinned is mutated independently? *Required test shape:* inventory every guard assertion in a
-  removed or merged test, carry each non-redundant assertion into a surviving test (or record an
-  explicit tracking disposition if a removed test hook made an internal duplicate unreachable),
-  and re-run targeted mutant falsification on the consolidated suite.
+  removed or merged test, carry each non-redundant assertion into a surviving test (or, if
+  removing a test hook leaves an internal duplicate guard not isolatable by a remaining test, note
+  that in a comment next to the guard or in a linked issue), and re-run targeted mutant
+  falsification on the consolidated suite.

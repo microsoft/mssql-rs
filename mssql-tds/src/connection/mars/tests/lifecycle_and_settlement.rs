@@ -291,6 +291,11 @@ async fn admit_request_until_gates_cancel_deadline_stale_gen_and_idle_catchup() 
         let dl = tokio::time::Instant::now() + Duration::from_micros(500);
         let timed = mars.admit_request_until(None, true, Some(dl), None).await;
         assert!(matches!(timed, Err(Error::TimeoutError(_))));
+        assert!(
+            tokio::time::Instant::now() >= dl
+                && tokio::time::Instant::now() <= dl + Duration::from_millis(1),
+            "inner deadline must fire within one timer tick of `dl`"
+        );
 
         // Parked sibling wakes cleanly once carrier acknowledges reset.
         let mars_w = Arc::clone(&mars);
@@ -502,8 +507,7 @@ async fn wait_until_idle_inflight_reset_bounds_and_wakeups() {
         let mut guard = reset_guard.unwrap();
 
         // Sub-millisecond deadline while parked on InFlight reset.
-        let start = tokio::time::Instant::now();
-        let dl = start + Duration::from_micros(500);
+        let dl = tokio::time::Instant::now() + Duration::from_micros(500);
         assert!(matches!(
             tokio::time::timeout(Duration::from_secs(5), mars.wait_until_idle(Some(dl), None))
                 .await
@@ -511,8 +515,9 @@ async fn wait_until_idle_inflight_reset_bounds_and_wakeups() {
             Err(Error::TimeoutError(_))
         ));
         assert!(
-            tokio::time::Instant::now() < start + Duration::from_secs(5),
-            "inner deadline must fire before outer timeout"
+            tokio::time::Instant::now() >= dl
+                && tokio::time::Instant::now() <= dl + Duration::from_millis(1),
+            "inner deadline must fire within one timer tick of `dl`"
         );
 
         // Cancellation while parked on InFlight reset.
