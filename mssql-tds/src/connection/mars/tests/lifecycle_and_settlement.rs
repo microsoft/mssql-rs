@@ -979,7 +979,6 @@ fn partly_read_child_disposal_survives_concurrent_sibling_rx() {
                 tokio::task::yield_now().await;
             }
 
-            let sib_before = sib_bytes.load(Ordering::Relaxed);
             const ITERS: usize = 200;
             for i in 0..ITERS {
                 let op = tokio::time::timeout(
@@ -1050,19 +1049,24 @@ fn partly_read_child_disposal_survives_concurrent_sibling_rx() {
                 !reader_task.is_finished(),
                 "{exit_kind}: server reader task ended during disposal"
             );
-            let sib_after = sib_bytes.load(Ordering::Relaxed);
-            assert!(
-                sib_after > sib_before,
-                "{exit_kind}: sibling made no RX progress during disposal ({sib_after} <= {sib_before})"
-            );
-            assert!(sib_after > 256 * 1024);
+            // Verify the streaming sibling continues receiving fresh frames
+            // AFTER all 200 partly-read child disposals complete.
+            let resume_from = sib_bytes.load(Ordering::Relaxed);
+            let resume_dl = std::time::Instant::now() + Duration::from_secs(5);
+            while sib_bytes.load(Ordering::Relaxed) < resume_from + 2 * 64 * 4096 {
+                assert!(
+                    std::time::Instant::now() < resume_dl,
+                    "{exit_kind}: sibling stalled after disposal"
+                );
+                tokio::task::yield_now().await;
+            }
 
             stop_sib.store(true, Ordering::Release);
             sib_wndw_notify.notify_one();
-            sib_task.abort();
-            writer_task.abort();
-            reader_task.abort();
+            // Abort and join `sib_task` first while `reader_task`/`writer_task`
+            // keep the peer stream open so teardown cannot race an EOF error.
             for task in [sib_task, writer_task, reader_task] {
+                task.abort();
                 if let Err(e) = task.await
                     && e.is_panic()
                 {
@@ -1289,12 +1293,16 @@ async fn try_prepare_reset_and_try_revoke_enforce_pool_isolation_generation_and_
     {
         let (_mux, mars, mut server) = make_mars();
         // Seed Borrower A state.
-        let _ = mars.txn_state.lock().unwrap().apply_envchange(
-            EnvChangeTokenSubType::BeginTransaction,
-            0,
-            0xAAAA_BBBB,
-            true,
-        );
+        mars.txn_state
+            .lock()
+            .unwrap()
+            .apply_envchange(
+                EnvChangeTokenSubType::BeginTransaction,
+                0,
+                0xAAAA_BBBB,
+                true,
+            )
+            .unwrap();
         {
             let mut env = mars.shared_env.lock().unwrap();
             env.begin_batch_mutation();
@@ -2259,6 +2267,195 @@ async fn clean_dead_session_disposal_preserves_broken_idle_while_unread_payload_
                     mars.awaits_recovery() && !mars.is_dead() && !mars.session_recovery_disabled(),
                     "{exit_kind}: clean dead session disposal must preserve BrokenIdle and recovery"
                 );
+            }
+        }
+    }
+}
+
+/// Regression for `SmpSettlement::Tail` disposal (`tail_holds_payload()`):
+/// across all three disposal exits (`checkin_session`, `checkin_client`,
+/// `drop_client`) with and without an open transaction:
+/// - nothing after final `DONE` and a queued empty 8-byte `TabularResult` `EOM`
+///   header MUST classify as `DropClean` (preserving liveness, env, recovery,
+///   and open transactions);
+/// - trailing `ENVCHANGE` in the same non-EOM packet, in a second queued
+///   packet, or a malformed/oversized tail header MUST classify as
+///   `InvalidateAndDrop` (invalidating env + disabling recovery without txn,
+///   and retiring `BrokenUnrecoverable` when a transaction is open).
+#[tokio::test]
+async fn tail_disposal_preserves_empty_framing_tails_and_invalidates_or_retires_trailing_payload() {
+    use crate::io::token_stream::ParserContext;
+
+    for exit_kind in ["checkin_session", "checkin_client", "drop_client"] {
+        for with_txn in [false, true] {
+            for case in [
+                "nothing_after_done",
+                "empty_eom_queued",
+                "empty_eom_coalesced_pending_bytes",
+                "envchange_same_packet",
+                "envchange_second_packet",
+                "envchange_coalesced_pending_bytes",
+                "non_eom_empty_header_queued",
+                "ninth_byte_after_empty_eom",
+                "wrong_packet_type_header",
+                "oversized_len_hi_partial_header",
+                "oversized_len_lo_partial_header",
+            ] {
+                let (mars, mut server) = recoverable_mars();
+                let mux = Arc::clone(&mars.multiplexer.lock().unwrap());
+                if with_txn {
+                    mars.txn_state
+                        .lock()
+                        .unwrap()
+                        .apply_envchange(
+                            EnvChangeTokenSubType::BeginTransaction,
+                            0,
+                            0xDEAD_BEEF,
+                            true,
+                        )
+                        .unwrap();
+                }
+
+                let (sid, mut net_opt, mut client_opt) = if exit_kind == "checkin_session" {
+                    let net = mars.checkout_session().unwrap();
+                    let sid = net.smp_session_for_test().sid();
+                    (sid, Some(net), None)
+                } else {
+                    let client = mars.build_session_client(None).unwrap();
+                    let sid = client
+                        .transport
+                        .as_network()
+                        .unwrap()
+                        .smp_session_for_test()
+                        .sid();
+                    (sid, None, Some(client))
+                };
+                let mut syn = [0u8; SMP_HEADER_SIZE];
+                server.read_exact(&mut syn).await.unwrap();
+
+                let net_mut = net_opt
+                    .as_mut()
+                    .or_else(|| {
+                        client_opt
+                            .as_mut()
+                            .and_then(|c| c.transport.as_network_mut())
+                    })
+                    .unwrap();
+                let mut req = tds_tabular_packet(b"q");
+                req[0] = PacketType::SqlBatch as u8;
+                net_mut.send(&req).await.unwrap();
+                let (req_hdr, _) = read_peer_frame(&mut server).await;
+                assert_eq!(req_hdr.flags, SmpFlags::Data);
+
+                let mut body = tds_done_token(0x0000, 0).to_vec();
+                if case == "envchange_same_packet" {
+                    body.extend_from_slice(&tds_envchange_reset());
+                }
+                let mut first_pkt = tds_tabular_packet(&body);
+                first_pkt[1] = 0x00; // non-EOM
+                if case == "empty_eom_coalesced_pending_bytes" {
+                    first_pkt.extend_from_slice(&tds_tabular_packet(&[]));
+                } else if case == "envchange_coalesced_pending_bytes" {
+                    first_pkt.extend_from_slice(&tds_tabular_packet(&tds_envchange_reset()));
+                }
+                let mut h1 = [0u8; SMP_HEADER_SIZE];
+                SmpHeader::data(sid, first_pkt.len(), 1, INITIAL_SMP_WINDOW)
+                    .unwrap()
+                    .encode(&mut h1);
+                server.write_all(&h1).await.unwrap();
+                server.write_all(&first_pkt).await.unwrap();
+
+                let token = net_mut
+                    .receive_token(&ParserContext::None(()), None, None)
+                    .await
+                    .unwrap();
+                assert!(matches!(token, crate::token::tokens::Tokens::Done(_)));
+
+                let second_bytes: Option<Vec<u8>> = match case {
+                    "nothing_after_done"
+                    | "envchange_same_packet"
+                    | "empty_eom_coalesced_pending_bytes"
+                    | "envchange_coalesced_pending_bytes" => None,
+                    "empty_eom_queued" => Some(tds_tabular_packet(&[])),
+                    "envchange_second_packet" => Some(tds_tabular_packet(&tds_envchange_reset())),
+                    "non_eom_empty_header_queued" => {
+                        let mut p = tds_tabular_packet(&[]);
+                        p[1] = 0x00;
+                        Some(p)
+                    }
+                    "ninth_byte_after_empty_eom" => {
+                        let mut p = tds_tabular_packet(&[]);
+                        p.push(0x00);
+                        Some(p)
+                    }
+                    "wrong_packet_type_header" => {
+                        let mut p = tds_tabular_packet(&[]);
+                        p[0] = PacketType::SqlBatch as u8;
+                        Some(p)
+                    }
+                    "oversized_len_hi_partial_header" => Some(vec![0x04, 0x01, 0x01, 0x08]),
+                    "oversized_len_lo_partial_header" => Some(vec![0x04, 0x01, 0x00, 0x10]),
+                    _ => unreachable!(),
+                };
+                if let Some(bytes) = second_bytes {
+                    let mut h2 = [0u8; SMP_HEADER_SIZE];
+                    SmpHeader::data(sid, bytes.len(), 2, INITIAL_SMP_WINDOW)
+                        .unwrap()
+                        .encode(&mut h2);
+                    server.write_all(&h2).await.unwrap();
+                    server.write_all(&bytes).await.unwrap();
+                    assert!(mux.see_arrived().await);
+                }
+
+                assert_eq!(net_mut.smp_settlement(), SmpSettlement::Tail);
+                let expects_payload = !matches!(
+                    case,
+                    "nothing_after_done" | "empty_eom_queued" | "empty_eom_coalesced_pending_bytes"
+                );
+                if matches!(
+                    case,
+                    "empty_eom_queued" | "empty_eom_coalesced_pending_bytes"
+                ) {
+                    // Proves naive `has_unread_smp_data()` would false-positive
+                    // on a queued or coalesced empty 8-byte EOM header.
+                    assert!(net_mut.has_unread_smp_data());
+                }
+                assert_eq!(
+                    net_mut.tail_holds_payload(),
+                    expects_payload,
+                    "{exit_kind}/{with_txn}/{case}: tail_holds_payload()"
+                );
+
+                match exit_kind {
+                    "checkin_session" => mars.checkin_session(net_opt.unwrap()),
+                    "checkin_client" => mars.checkin_client(client_opt.unwrap()),
+                    "drop_client" => drop(client_opt.unwrap()),
+                    _ => unreachable!(),
+                }
+
+                if !expects_payload {
+                    assert!(
+                        !mars.is_dead()
+                            && !mars.with_env(SharedEnvState::is_uncertain)
+                            && !mars.session_recovery_disabled(),
+                        "{exit_kind}/{with_txn}/{case}: empty tail must DropClean"
+                    );
+                } else if with_txn {
+                    assert!(
+                        mars.is_dead()
+                            && mars.with_env(SharedEnvState::is_uncertain)
+                            && mars.session_recovery_disabled(),
+                        "{exit_kind}/{with_txn}/{case}: non-empty tail with open txn must Retire"
+                    );
+                } else {
+                    assert!(
+                        !mars.is_dead()
+                            && mars.with_env(SharedEnvState::is_uncertain)
+                            && mars.session_recovery_disabled(),
+                        "{exit_kind}/{with_txn}/{case}: non-empty tail without txn must InvalidateAndDrop"
+                    );
+                }
+                drop(server);
             }
         }
     }

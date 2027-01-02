@@ -1036,6 +1036,9 @@ impl CachedMarsSession {
 pub(crate) fn classify_transport_for_disposal(net: &NetworkTransport) -> MarsSessionDisposition {
     match net.smp_settlement() {
         SmpSettlement::Clean => MarsSessionDisposition::Cacheable,
+        SmpSettlement::Tail if net.tail_holds_payload() => {
+            MarsSessionDisposition::InvalidateAndDrop
+        }
         SmpSettlement::Ended | SmpSettlement::Tail => MarsSessionDisposition::DropClean,
         SmpSettlement::Close
             if net.is_clean_peer_fin_without_payload()

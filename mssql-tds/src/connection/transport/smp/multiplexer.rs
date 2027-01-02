@@ -522,6 +522,20 @@ impl SmpSession {
         (core.state() == SmpSessionState::FinReceived).then(|| f(core.recv_queue()))
     }
 
+    /// Inspects queued inbound `DATA` payloads regardless of session state
+    /// without touching `SmpReadCell` (cold `SmpSettlement::Tail` disposal).
+    pub(crate) fn inspect_recv_queue<R>(
+        &self,
+        f: impl FnOnce(&std::collections::VecDeque<Bytes>) -> R,
+    ) -> R {
+        let core = self
+            .entry
+            .core
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        f(core.recv_queue())
+    }
+
     /// Receive-window growth this session holds, borrowed from its connection's
     /// pool, in packets.
     pub(crate) fn granted_growth(&self) -> u32 {

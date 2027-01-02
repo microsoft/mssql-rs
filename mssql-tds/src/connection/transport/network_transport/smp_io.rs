@@ -963,6 +963,79 @@ impl NetworkTransport {
             || self.has_unframed_smp_bytes()
     }
 
+    /// True when a session in `SmpSettlement::Tail` holds any unread TDS
+    /// payload rather than at most a single empty `TabularResult` `EOM`
+    /// framing header (`MS-TDS 2.2.3.1`: type `0x04`, `EOM` status bit `0x01`,
+    /// big-endian length `0x0008`, zero payload bytes). Inspects only the
+    /// transport's own buffers and `SmpSessionCore`'s receive queue (never
+    /// touches `SmpReadCell`).
+    pub(crate) fn tail_holds_payload(&self) -> bool {
+        if self.tds_read_buffer.get_remaining_byte_count() > 0
+            || self.attention_settlement.is_some()
+        {
+            return true;
+        }
+        let Some(TransportIo::Smp(smp)) = self.stream.as_ref() else {
+            return false;
+        };
+        let mut header = [0u8; PacketWriter::PACKET_HEADER_SIZE];
+        let mut seen = 0usize;
+        let mut feed = |slice: &[u8]| -> bool {
+            if slice.is_empty() {
+                return false;
+            }
+            if seen + slice.len() > PacketWriter::PACKET_HEADER_SIZE {
+                return true;
+            }
+            header[seen..seen + slice.len()].copy_from_slice(slice);
+            seen += slice.len();
+            false
+        };
+
+        if self.tds_read_buffer.pending_bytes > 0 {
+            let start = self.tds_read_buffer.pending_bytes_offset;
+            let Some(end) = start.checked_add(self.tds_read_buffer.pending_bytes) else {
+                return true;
+            };
+            let Some(pending) = self.tds_read_buffer.working_buffer.get(start..end) else {
+                return true;
+            };
+            if feed(pending) {
+                return true;
+            }
+        }
+        if smp.pending_offset < smp.pending.len() && feed(&smp.pending[smp.pending_offset..]) {
+            return true;
+        }
+        let overflowed = smp.session.inspect_recv_queue(|recv_queue| {
+            for frame in recv_queue {
+                if feed(frame) {
+                    return true;
+                }
+            }
+            false
+        });
+        if overflowed {
+            return true;
+        }
+        if seen == 0 {
+            return false;
+        }
+        if header[0] != PacketType::TabularResult as u8 {
+            return true;
+        }
+        if seen >= 2 && (header[1] & (PacketStatusFlags::Eom as u8)) == 0 {
+            return true;
+        }
+        if seen >= 3 && header[2] != 0 {
+            return true;
+        }
+        if seen >= 4 && header[3] != PacketWriter::PACKET_HEADER_SIZE as u8 {
+            return true;
+        }
+        false
+    }
+
     /// Clears `reset_dispatched` when the queued `RESETCONNECTION` frame that
     /// set it was refused without reaching the wire (at `SmpDriver::stamp_cmd`
     /// or linearized on peer `FIN`), including after stream detach.

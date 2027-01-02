@@ -2624,7 +2624,8 @@ async fn checkin_session_handles_non_live_ended_discard_close_and_active_txn_inv
         let sid = transport.smp_session_for_test().sid();
         let mut syn = [0u8; SMP_HEADER_SIZE];
         server.read_exact(&mut syn).await.unwrap();
-        // Send a request so `response_owed` is true, then answer with non-EOM DONE + empty EOM.
+        // Send a request so `response_owed` is true, then answer with a non-EOM DONE packet
+        // (leaving the empty EOM framing tail unread).
         let req = tds_tabular_packet(b"q");
         transport.send(&req).await.unwrap();
         let _ = next_fin_or_data(&mut server).await;
