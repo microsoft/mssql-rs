@@ -1204,6 +1204,13 @@ impl MarsSessionCache {
             .iter()
             .any(CachedMarsSession::has_unread_smp_data)
     }
+
+    #[cfg(test)]
+    pub(super) fn mark_oldest_unsettled_for_test(&mut self) {
+        if let Some(CachedMarsSession::Transport(net)) = self.sessions.first_mut() {
+            net.note_awaiting_bulk_load();
+        }
+    }
 }
 
 /// Readies a transport to idle in the session cache: nothing left to read,

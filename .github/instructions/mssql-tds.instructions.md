@@ -411,7 +411,7 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   trailing packet pass partial-header checks as a clean framing tail? *Required test shape:* cross
   0-, 1-, 2-, 3-, and 4-byte prefixes, split and coalesced empty 8-byte `EOM` headers, and trailing
   payload packets across every disposal exit with and without an open transaction, falsifying the
-  minimum-prefix guard.
+  length check for 1–3 byte prefixes.
 
 ## Testing & Validation
 

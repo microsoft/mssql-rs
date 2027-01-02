@@ -545,6 +545,16 @@ async fn session_cache_checkout_checkin_client_reuse_settings_and_arena_release(
     }
     assert_eq!(mars.cached_session_count(), cap);
     assert!(!mars.is_dead());
+
+    // Cached `TdsClient` (`cli2` still in `session_cache`) must have cleared
+    // its `Arc<MarsConnection>` back-link (`*mars = None`) so dropping the last
+    // external handle drops `MarsConnection` without a reference cycle.
+    let weak_mars = Arc::downgrade(&mars);
+    drop(mars);
+    assert!(
+        weak_mars.upgrade().is_none(),
+        "a cached client must not keep MarsConnection alive"
+    );
 }
 
 #[tokio::test]
@@ -2476,6 +2486,315 @@ async fn tail_disposal_preserves_empty_framing_tails_and_invalidates_or_retires_
                 }
                 drop(server);
             }
+        }
+    }
+}
+
+/// Regression for `build_session_client`: BOTH the fresh-client path
+/// (`TdsClient::new_mars_session`) and the cached-client path
+/// (`reattach_cached_mars_client`) MUST copy the shared transaction descriptor
+/// into the child's `execution_context`.
+#[tokio::test]
+async fn build_session_client_propagates_transaction_descriptor_fresh_and_cached() {
+    let (_mux, mars, mut server) = make_mars();
+    mars.txn_state
+        .lock()
+        .unwrap()
+        .apply_envchange(
+            EnvChangeTokenSubType::BeginTransaction,
+            0,
+            0x1234_5678,
+            true,
+        )
+        .unwrap();
+
+    // Fresh client path (`session_cache` empty).
+    let cli_fresh = mars.build_session_client(None).unwrap();
+    let sid = cli_fresh
+        .transport
+        .as_network()
+        .unwrap()
+        .smp_session_for_test()
+        .sid();
+    let mut syn = [0u8; SMP_HEADER_SIZE];
+    server.read_exact(&mut syn).await.unwrap();
+    assert_eq!(
+        cli_fresh.execution_context.get_transaction_descriptor(),
+        0x1234_5678,
+        "fresh build_session_client must copy shared transaction descriptor"
+    );
+
+    mars.checkin_client(cli_fresh);
+    assert_eq!(mars.cached_session_count(), 1);
+
+    // Cached client path (`reattach_cached_mars_client` after `prepare_for_mars_cache`
+    // reset `execution_context` to descriptor 0).
+    let cli_cached = mars.build_session_client(None).unwrap();
+    assert_eq!(
+        cli_cached
+            .transport
+            .as_network()
+            .unwrap()
+            .smp_session_for_test()
+            .sid(),
+        sid
+    );
+    assert_eq!(
+        cli_cached.execution_context.get_transaction_descriptor(),
+        0x1234_5678,
+        "cached build_session_client must re-copy shared transaction descriptor"
+    );
+    mars.checkin_client(cli_cached);
+}
+
+/// Regression for dirty cached entries on BOTH stale pop (`checkout_cached_or_open`)
+/// and full-cache eviction (`reconcile_session_disposal` `InvalidateAndDrop` and
+/// `Retire` arms).
+#[tokio::test]
+async fn dirty_cached_entry_invalidates_or_retires_on_stale_pop_and_eviction() {
+    // 1. Stale pop (`checkout_cached_or_open`): clean cached session receives an
+    //    `ENVCHANGE` DATA frame while idle -> `InvalidateAndDrop` without txn,
+    //    `Retire` with zero `SMUX_FIN` when an open transaction exists.
+    for with_txn in [false, true] {
+        let (mux, mars, mut server) = make_mars();
+        if with_txn {
+            mars.txn_state
+                .lock()
+                .unwrap()
+                .apply_envchange(
+                    EnvChangeTokenSubType::BeginTransaction,
+                    0,
+                    0xCAFE_1111,
+                    true,
+                )
+                .unwrap();
+        }
+        let net1 = mars.checkout_session().unwrap();
+        let sid1 = net1.smp_session_for_test().sid();
+        let mut syn = [0u8; SMP_HEADER_SIZE];
+        server.read_exact(&mut syn).await.unwrap();
+        mars.checkin_session(net1);
+        assert_eq!(mars.cached_session_count(), 1);
+
+        let env_pkt = tds_tabular_packet(&tds_envchange_reset());
+        let mut h = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::data(sid1, env_pkt.len(), 1, INITIAL_SMP_WINDOW)
+            .unwrap()
+            .encode(&mut h);
+        server.write_all(&h).await.unwrap();
+        server.write_all(&env_pkt).await.unwrap();
+        assert!(mux.see_arrived().await);
+
+        let res = mars.checkout_session();
+        if with_txn {
+            assert!(
+                matches!(res, Err(Error::ConnectionClosed(_))),
+                "stale pop with open txn must fail ConnectionClosed, got {res:?}"
+            );
+            assert!(mars.is_dead());
+            assert!(mars.with_env(SharedEnvState::is_uncertain));
+            assert!(mars.session_recovery_disabled());
+            driver_ended(&mux).await;
+            assert_no_fin_until_eof(&mut server, sid1, "stale_pop_txn").await;
+        } else {
+            let net2 = res.unwrap();
+            assert_ne!(net2.smp_session_for_test().sid(), sid1);
+            assert!(!mars.is_dead());
+            assert!(mars.with_env(SharedEnvState::is_uncertain));
+            assert!(mars.session_recovery_disabled());
+            drop(net2);
+        }
+    }
+
+    // 2. Full-cache eviction `InvalidateAndDrop` arm (with and without open txn).
+    for with_txn in [false, true] {
+        let (mux, mars, mut server) = growing_mars(1024);
+        if with_txn {
+            mars.txn_state
+                .lock()
+                .unwrap()
+                .apply_envchange(
+                    EnvChangeTokenSubType::BeginTransaction,
+                    0,
+                    0xCAFE_2222,
+                    true,
+                )
+                .unwrap();
+        }
+        let ungrown: Vec<_> = (0..DEFAULT_MARS_SESSION_CACHE_CAPACITY)
+            .map(|_| mux.open_session().unwrap())
+            .collect();
+        let oldest = ungrown[0].sid();
+        let grown = mux.open_session().unwrap();
+        retrieve_fast(&mut server, &grown, 1, 64).await;
+        for session in ungrown {
+            mars.checkin_session(NetworkTransport::from_smp_session(
+                session,
+                &test_template(),
+            ));
+        }
+        assert_eq!(
+            mars.cached_session_count(),
+            DEFAULT_MARS_SESSION_CACHE_CAPACITY
+        );
+
+        let env_pkt = tds_tabular_packet(&tds_envchange_reset());
+        let mut h = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::data(oldest, env_pkt.len(), 1, INITIAL_SMP_WINDOW)
+            .unwrap()
+            .encode(&mut h);
+        server.write_all(&h).await.unwrap();
+        server.write_all(&env_pkt).await.unwrap();
+        assert!(mux.see_arrived().await);
+
+        mars.checkin_session(NetworkTransport::from_smp_session(grown, &test_template()));
+
+        if with_txn {
+            assert!(mars.is_dead());
+            assert!(mars.with_env(SharedEnvState::is_uncertain));
+            assert!(mars.session_recovery_disabled());
+            driver_ended(&mux).await;
+            assert_no_fin_until_eof(&mut server, oldest, "eviction_invalidate_txn").await;
+        } else {
+            assert!(!mars.is_dead());
+            assert!(mars.with_env(SharedEnvState::is_uncertain));
+            assert!(mars.session_recovery_disabled());
+        }
+    }
+
+    // 3. Full-cache eviction `Retire` arm (unsettled oldest entry displaced by grown session).
+    {
+        let (mux, mars, mut server) = growing_mars(1024);
+        let ungrown: Vec<_> = (0..DEFAULT_MARS_SESSION_CACHE_CAPACITY)
+            .map(|_| mux.open_session().unwrap())
+            .collect();
+        let oldest = ungrown[0].sid();
+        let grown = mux.open_session().unwrap();
+        retrieve_fast(&mut server, &grown, 1, 64).await;
+        for session in ungrown {
+            mars.checkin_session(NetworkTransport::from_smp_session(
+                session,
+                &test_template(),
+            ));
+        }
+        mars.session_cache
+            .lock()
+            .unwrap()
+            .mark_oldest_unsettled_for_test();
+
+        mars.checkin_session(NetworkTransport::from_smp_session(grown, &test_template()));
+
+        assert!(mars.is_dead());
+        assert_eq!(mars.cached_session_count(), 0);
+        driver_ended(&mux).await;
+        assert_no_fin_until_eof(&mut server, oldest, "eviction_retire").await;
+    }
+}
+
+/// Regression for `is_clean_peer_fin_without_payload()` (`smp_io.rs:937-941`):
+/// when the server sends a complete `EOM` response followed immediately by
+/// `SMUX_FIN`, a fully read response MUST dispose cleanly (`DropClean`) while a
+/// partly read response (`get_remaining_byte_count() > 0`) MUST invalidate
+/// shared env and disable recovery (`InvalidateAndDrop`) across all three
+/// disposal exits (`checkin_session`, `checkin_client`, `drop_client`).
+#[tokio::test]
+async fn peer_fin_after_eom_response_preserves_state_when_fully_read_and_invalidates_when_partly_read()
+ {
+    use crate::io::token_stream::ParserContext;
+
+    for exit_kind in ["checkin_session", "checkin_client", "drop_client"] {
+        for partly_read in [false, true] {
+            let (mars, mut server) = recoverable_mars();
+            let mux = Arc::clone(&mars.multiplexer.lock().unwrap());
+            let (sid, mut net_opt, mut client_opt) = if exit_kind == "checkin_session" {
+                let net = mars.checkout_session().unwrap();
+                let sid = net.smp_session_for_test().sid();
+                (sid, Some(net), None)
+            } else {
+                let client = mars.build_session_client(None).unwrap();
+                let sid = client
+                    .transport
+                    .as_network()
+                    .unwrap()
+                    .smp_session_for_test()
+                    .sid();
+                (sid, None, Some(client))
+            };
+            let mut syn = [0u8; SMP_HEADER_SIZE];
+            server.read_exact(&mut syn).await.unwrap();
+
+            let net_mut = net_opt
+                .as_mut()
+                .or_else(|| {
+                    client_opt
+                        .as_mut()
+                        .and_then(|c| c.transport.as_network_mut())
+                })
+                .unwrap();
+            let mut req = tds_tabular_packet(b"q");
+            req[0] = PacketType::SqlBatch as u8;
+            net_mut.send(&req).await.unwrap();
+            let (req_hdr, _) = read_peer_frame(&mut server).await;
+            assert_eq!(req_hdr.flags, SmpFlags::Data);
+
+            // Server sends a complete EOM response containing two DONE tokens
+            // followed immediately by `SMUX_FIN`.
+            let mut body = tds_done_token(0x0001, 0).to_vec(); // DONE_MORE
+            body.extend_from_slice(&tds_done_token(0x0000, 0)); // final DONE
+            let resp_pkt = tds_tabular_packet(&body);
+            let mut h_data = [0u8; SMP_HEADER_SIZE];
+            SmpHeader::data(sid, resp_pkt.len(), 1, INITIAL_SMP_WINDOW)
+                .unwrap()
+                .encode(&mut h_data);
+            let mut h_fin = [0u8; SMP_HEADER_SIZE];
+            SmpHeader::fin(sid, 1, INITIAL_SMP_WINDOW).encode(&mut h_fin);
+            server.write_all(&h_data).await.unwrap();
+            server.write_all(&resp_pkt).await.unwrap();
+            server.write_all(&h_fin).await.unwrap();
+            assert!(mux.see_arrived().await);
+
+            if partly_read {
+                // Reading 1 byte frames the EOM packet (`response_owed = false`,
+                // `!smp_request_may_be_active()`), leaving unread payload bytes.
+                let _ = TdsPacketReader::read_byte(net_mut).await.unwrap();
+                assert_eq!(net_mut.smp_settlement(), SmpSettlement::Close);
+                assert!(!net_mut.is_clean_peer_fin_without_payload());
+            } else {
+                let t1 = net_mut
+                    .receive_token(&ParserContext::None(()), None, None)
+                    .await
+                    .unwrap();
+                let t2 = net_mut
+                    .receive_token(&ParserContext::None(()), None, None)
+                    .await
+                    .unwrap();
+                assert!(matches!(t1, crate::token::tokens::Tokens::Done(_)));
+                assert!(matches!(t2, crate::token::tokens::Tokens::Done(_)));
+                assert_eq!(net_mut.smp_settlement(), SmpSettlement::Ended);
+                assert!(net_mut.is_clean_peer_fin_without_payload());
+            }
+
+            match exit_kind {
+                "checkin_session" => mars.checkin_session(net_opt.unwrap()),
+                "checkin_client" => mars.checkin_client(client_opt.unwrap()),
+                "drop_client" => drop(client_opt.unwrap()),
+                _ => unreachable!(),
+            }
+
+            assert!(!mars.is_dead(), "{exit_kind}/{partly_read}");
+            if partly_read {
+                assert!(
+                    mars.with_env(SharedEnvState::is_uncertain) && mars.session_recovery_disabled(),
+                    "{exit_kind}: partly read EOM + peer FIN must InvalidateAndDrop"
+                );
+            } else {
+                assert!(
+                    !mars.with_env(SharedEnvState::is_uncertain)
+                        && !mars.session_recovery_disabled(),
+                    "{exit_kind}: fully read EOM + peer FIN must DropClean"
+                );
+            }
+            drop(server);
         }
     }
 }
